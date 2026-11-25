@@ -124,6 +124,7 @@ Clients should therefore handle:
 | `scope_forbidden` | `403` | `router` | `X-Hivenet-Scope` (or a redirect token's scope) is wider than the client key's `scope_max` |
 | `routing_strategy_forbidden` | `403` | `router` | `X-Hivenet-Routing-Strategy` names a strategy the client key does not allow |
 | `model_not_found` | `404` | `router` | The model is not registered or is deliberately hidden from the caller |
+| `insufficient_credits` | `402` | `router` | The [billing service](/security/billing) says this account may not use inference now: no credits left, blocked, or this router's share during a billing outage is spent. Also the in-stream frame of a stream billing stopped |
 | `model_redirected` | `307` | `router` | Another site serves the model: repeat the request at the `Location` URL ([Cross-site redirect](/routing/cross-site-redirect)) |
 | Not guaranteed | `413` | Server | The request body exceeds `HIVENET_ROUTER_MAX_REQUEST_BYTES` |
 | `rate_limit_exceeded` | `429` | `router` | RPM, serverless per-key occupancy, ITPM, or OTPM limit exhausted |
@@ -134,6 +135,7 @@ Clients should therefore handle:
 | `agent_disconnected` | `503` | `router` | The selected agent could not be reached |
 | `backend_unavailable` | `503` | `backend` | Backend was unreachable, loading, overloaded, or temporarily unavailable |
 | `queue_full` | `503` | `router` | The router’s global pending-request channel remained full |
+| `billing_unavailable` | `503` | `router` | The [billing service](/security/billing) cannot be reached and the router has no recent answer for this account (fail closed); retry after `Retry-After` |
 | `model_waking` | `503` | `router` | A model scaled to zero on this site did not wake within the hold budget, too many requests already wait for it, or it woke but the admission gate had no room for a released request before its hold budget ended ([Hold at zero](/routing/hold-at-zero)) |
 | `backend_error` | `500` or `502` | `router` or `backend` | Unexpected internal, backend, provider, or response-format failure |
 | `request_timeout` | `504` | `router` | The router-side request deadline expired |
@@ -441,6 +443,33 @@ The message differs in each case; see [`model_waking`](/routing/hold-at-zero#mod
 ```
 
 `retry_after` repeats the `Retry-After` header, in seconds. Retry after that delay. To have the retry recognized as the same request, send a UUID of your own in `X-Client-Request-ID` (or `X-Request-ID`) and resend the same one; the router ignores an ID that is not a UUID. If the router already sent keepalive bytes to the held request, the status on the wire is `200` and this error is written in the body instead: as a final SSE event for a streaming request, as the JSON envelope after leading spaces otherwise.
+
+## Billing errors
+
+Only on a router with a [billing service](/security/billing) configured.
+
+### `insufficient_credits`
+
+```text
+HTTP 402
+```
+
+The account may not use inference now. The message ends with the reason: `no_credits` (balance spent; the router may stop the account itself once the balance is low), `outage_cap` (the billing service is unreachable and this router's share of the last known balance is spent), or a reason the billing service sends (for example `suspended`). Do not retry until the account has credits; a top-up unblocks it within seconds.
+
+A stream that billing stops mid-generation ends with a terminal error frame instead (HTTP `200` on the wire). The tokens streamed before it are billed.
+
+```text
+data: {"error":{"code":"insufficient_credits","message":"inference stopped: no_credits","type":"billing_error"}}
+```
+
+### `billing_unavailable`
+
+```text
+HTTP 503
+Retry-After: 5
+```
+
+The billing service cannot be reached and the router has never seen this account, or its last answer is older than the stale ceiling. Accounts the router already knows keep working during a short billing outage. Retry after `Retry-After`.
 
 ## Request-size rejection
 

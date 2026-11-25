@@ -149,6 +149,23 @@ type PendingRequest struct {
 	// handler releases it on every other path.
 	DailyHold       TokenHold
 	HeldInputTokens int
+
+	// Usage meters this request for the billing service, or nil when billing
+	// is off. Set by the handler before enqueue; the handler also ends it.
+	Usage UsageMeter
+}
+
+// UsageMeter is the processor's view of a billed request (internal/billing):
+// it reports streamed output as it grows and lets billing stop the backend
+// call. Implementations are safe for concurrent use.
+type UsageMeter interface {
+	// Bind registers the cancel func of the backend call; billing calls it
+	// to cut the request (at once if it was already cut).
+	Bind(cancel context.CancelFunc)
+	// Progress reports the output tokens streamed so far.
+	Progress(outputTokens int)
+	// Cut reports why billing stopped the request ("" if it did not).
+	Cut() string
 }
 
 // TokenHold is tokens held on a request's daily budgets until it is known

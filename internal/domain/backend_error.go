@@ -19,6 +19,7 @@ var knownErrorCodes = map[ErrorCode]bool{
 	ErrCodeRequestTimeout: true, ErrCodeRateLimitExceeded: true, ErrCodeTokenLimitExceeded: true,
 	ErrCodeInputTooLong: true, ErrCodeConcurrencyLimit: true, ErrCodeModelRedirected: true,
 	ErrCodeModelWaking: true, ErrCodeRoutingStrategyForbidden: true, ErrCodeScopeForbidden: true,
+	ErrCodeInsufficientCredits: true, ErrCodeBillingUnavailable: true,
 }
 
 // KnownErrorCode reports whether code is one the router or an agent
