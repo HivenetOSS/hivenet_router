@@ -332,6 +332,28 @@ type Config struct {
 	// Flag: --cache-salt-secret-file   Env: HIVENET_ROUTER_CACHE_SALT_SECRET
 	CacheSaltSecret string
 
+	// Billing service (internal/billing): when BillingURLs is set, every
+	// inference request is admitted by the billing service and its usage is
+	// drained to it; the billed user is the API key's tenant. Off when empty.
+	//   BillingURLs          comma-separated base URLs of the service replicas
+	//   BillingPolicloud     stamped on usage records
+	//   BillingSpoolDir      outage buffer on local disk ("" = memory only)
+	//   BillingTTL           re-ask about an allowed user after this (45s)
+	//   BillingStaleCeiling  service unreachable: serve a cached user at most this long (2h)
+	//   BillingInputPrice / BillingOutputPrice  cost of a token, in the service's
+	//                        balance unit, until the service sends its prices
+	// Env: HIVENET_ROUTER_BILLING_URL, HIVENET_ROUTER_BILLING_POLICLOUD,
+	// HIVENET_ROUTER_BILLING_SPOOL_DIR, HIVENET_ROUTER_BILLING_TTL,
+	// HIVENET_ROUTER_BILLING_STALE_CEILING, HIVENET_ROUTER_BILLING_INPUT_PRICE,
+	// HIVENET_ROUTER_BILLING_OUTPUT_PRICE. The router id is RouterID.
+	BillingURLs         []string
+	BillingPolicloud    string
+	BillingSpoolDir     string
+	BillingTTL          time.Duration
+	BillingStaleCeiling time.Duration
+	BillingInputPrice   float64
+	BillingOutputPrice  float64
+
 	// EnvErrors collects invalid environment values that LoadFromEnv could
 	// not apply and that must stop startup (see the key-store settings).
 	EnvErrors []error
@@ -627,6 +649,7 @@ func LoadFromEnv() *Config {
 		}
 	}
 	cfg.SyncSite = os.Getenv("HIVENET_ROUTER_SYNC_SITE")
+	loadBillingEnv(cfg)
 	cfg.AdvertiseGRPCAddr = os.Getenv("HIVENET_ROUTER_ADVERTISE_GRPC_ADDR")
 	if v := os.Getenv("HIVENET_ROUTER_SYNC_MIN_ROUTERS"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -889,5 +912,44 @@ func DefaultAgentConfig() *AgentConfig {
 		HardwareSampleInterval: 2 * time.Second,
 		EngineSampleInterval:   500 * time.Millisecond,
 		RoutingSignalInterval:  500 * time.Millisecond,
+	}
+}
+
+// loadBillingEnv reads the billing service settings (see Config.BillingURLs).
+func loadBillingEnv(cfg *Config) {
+	for _, u := range strings.Split(os.Getenv("HIVENET_ROUTER_BILLING_URL"), ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			cfg.BillingURLs = append(cfg.BillingURLs, u)
+		}
+	}
+	cfg.BillingPolicloud = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_BILLING_POLICLOUD"))
+	cfg.BillingSpoolDir = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_BILLING_SPOOL_DIR"))
+	for env, dst := range map[string]*time.Duration{
+		"HIVENET_ROUTER_BILLING_TTL":           &cfg.BillingTTL,
+		"HIVENET_ROUTER_BILLING_STALE_CEILING": &cfg.BillingStaleCeiling,
+	} {
+		v := strings.TrimSpace(os.Getenv(env))
+		if v == "" {
+			continue
+		}
+		if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("%s=%q: must be a duration > 0", env, v))
+		} else {
+			*dst = d
+		}
+	}
+	for env, dst := range map[string]*float64{
+		"HIVENET_ROUTER_BILLING_INPUT_PRICE":  &cfg.BillingInputPrice,
+		"HIVENET_ROUTER_BILLING_OUTPUT_PRICE": &cfg.BillingOutputPrice,
+	} {
+		v := strings.TrimSpace(os.Getenv(env))
+		if v == "" {
+			continue
+		}
+		if f, err := strconv.ParseFloat(v, 64); err != nil || f < 0 {
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("%s=%q: must be a number >= 0", env, v))
+		} else {
+			*dst = f
+		}
 	}
 }

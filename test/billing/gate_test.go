@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Hive Computing Services SA
+
+package billing_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"hivenet_router/internal/billing"
+)
+
+// fakeService is a billing service: users and their states, the usage it
+// received, a push stream, and switches to make it fail.
+type fakeService struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu      sync.Mutex
+	users   map[string]billing.Snapshot
+	usage   []billing.UsageRecord
+	lookups int
+	subs    map[string]bool
+	push    chan billing.Snapshot
+
+	down atomic.Bool // every endpoint answers 503 (push stream closes)
+}
+
+func newFakeService(t *testing.T) *fakeService {
+	f := &fakeService{t: t, users: map[string]billing.Snapshot{}, subs: map[string]bool{},
+		push: make(chan billing.Snapshot, 64)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if f.down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		id := r.PathValue("id")
+		f.mu.Lock()
+		f.lookups++
+		s, ok := f.users[id]
+		f.subs[id] = true
+		f.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(s)
+	})
+	mux.HandleFunc("POST /subs", func(w http.ResponseWriter, r *http.Request) {
+		if f.down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		var req billing.SubsRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var out billing.SubsResponse
+		f.mu.Lock()
+		for _, id := range req.Add {
+			if s, ok := f.users[id]; ok {
+				out.States = append(out.States, s)
+			}
+		}
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("POST /usage", func(w http.ResponseWriter, r *http.Request) {
+		if f.down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		var b billing.UsageBatch
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		f.usage = append(f.usage, b.Records...)
+		f.mu.Unlock()
+	})
+	mux.HandleFunc("GET /push", func(w http.ResponseWriter, r *http.Request) {
+		if f.down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		fl.Flush()
+		hb := time.NewTicker(50 * time.Millisecond)
+		defer hb.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case s := <-f.push:
+				b, _ := json.Marshal(s)
+				fmt.Fprintf(w, "data: %s\n\n", b)
+				fl.Flush()
+			case <-hb.C:
+				if f.down.Load() {
+					return
+				}
+				fmt.Fprint(w, ": hb\n")
+				fl.Flush()
+			}
+		}
+	})
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeService) set(s billing.Snapshot) {
+	f.mu.Lock()
+	f.users[s.UserID] = s
+	f.mu.Unlock()
+}
+
+func (f *fakeService) records() []billing.UsageRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]billing.UsageRecord(nil), f.usage...)
+}
+
+func (f *fakeService) finals() map[string]billing.UsageRecord {
+	out := map[string]billing.UsageRecord{}
+	for _, r := range f.records() {
+		if r.Final {
+			out[r.RequestID] = r
+		}
+	}
+	return out
+}
+
+func (f *fakeService) lookupCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lookups
+}
+
+// price: one output token costs 1, input tokens are free, so spend = output tokens.
+var price = billing.Price{Input: 0, Output: 1}
+
+func newGate(t *testing.T, f *fakeService, mod func(*billing.Config)) *billing.Gate {
+	t.Helper()
+	cfg := billing.Config{
+		URLs: []string{f.srv.URL}, RouterID: "r1", Policloud: "pc1",
+		DrainInterval: 50 * time.Millisecond, PushIdle: 2 * time.Second,
+		LookupTimeout: 300 * time.Millisecond, PostTimeout: 300 * time.Millisecond,
+		DefaultPrice: price,
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	g, err := billing.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Start()
+	t.Cleanup(g.Close)
+	return g
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func admit(t *testing.T, g *billing.Gate, user, id string) (*billing.Ticket, billing.Decision) {
+	t.Helper()
+	return g.Admit(context.Background(), user, "k1", "m1", id, 0)
+}
+
+// TestAdmitAllowedAndBlocked: the lookup answer decides, and is cached.
+func TestAdmitAllowedAndBlocked(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 100, Subscribers: 1, Version: 1})
+	f.set(billing.Snapshot{UserID: "bob", Authorized: false, Reason: "no_credits", Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+
+	tk, d := admit(t, g, "alice", "req-1")
+	if !d.Admitted() || tk == nil {
+		t.Fatalf("alice refused: %+v", d)
+	}
+	tk.Finish(10, 5, true, billing.OutcomeOK)
+	if _, d := admit(t, g, "alice", "req-2"); !d.Admitted() {
+		t.Fatalf("alice refused on the cached answer: %+v", d)
+	}
+	if n := f.lookupCount(); n != 1 {
+		t.Fatalf("lookups = %d, want 1 (the second request is answered from the cache)", n)
+	}
+	tk, d = admit(t, g, "bob", "req-3")
+	if d.Admitted() || tk != nil || d.Status != http.StatusPaymentRequired || d.Reason != "no_credits" {
+		t.Fatalf("bob: got %+v, want 402 no_credits", d)
+	}
+	eventually(t, "the final record", func() bool {
+		r, ok := f.finals()["req-1"]
+		return ok && r.InputTokens == 10 && r.OutputTokens == 5 && r.Exact && r.Outcome == billing.OutcomeOK && r.UserID == "alice"
+	})
+}
+
+// TestBlockPushCutsRunningStream: a block pushed by the service refuses new
+// requests and cuts the running one, which is billed as aborted.
+func TestBlockPushCutsRunningStream(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 100, Subscribers: 1, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+
+	tk, d := admit(t, g, "alice", "req-1")
+	if !d.Admitted() {
+		t.Fatal(d)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	tk.Bind(cancel)
+	tk.Progress(3)
+
+	f.push <- billing.Snapshot{UserID: "alice", Event: "block", Authorized: false, Reason: "no_credits", Version: 2}
+	select {
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("running stream not cut after the block push")
+	}
+	if tk.Cut() != "no_credits" {
+		t.Fatalf("cut reason %q", tk.Cut())
+	}
+	if _, d := admit(t, g, "alice", "req-2"); d.Status != http.StatusPaymentRequired {
+		t.Fatalf("new request after the block: %+v", d)
+	}
+	tk.Finish(10, 3, false, billing.OutcomeOK)
+	eventually(t, "aborted final", func() bool {
+		r, ok := f.finals()["req-1"]
+		return ok && r.Outcome == billing.OutcomeAborted && r.Reason == "no_credits" && r.OutputTokens == 3
+	})
+}
+
+// TestStaleVersionIgnored: a push older than the cached state changes nothing.
+func TestStaleVersionIgnored(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 100, Subscribers: 1, Version: 5})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+	admit(t, g, "alice", "req-1")
+	f.push <- billing.Snapshot{UserID: "alice", Event: "block", Authorized: false, Version: 4}
+	f.push <- billing.Snapshot{UserID: "alice", Event: "amount", Authorized: true, Amount: 50, Subscribers: 1, Version: 6}
+	time.Sleep(200 * time.Millisecond)
+	if _, d := admit(t, g, "alice", "req-2"); !d.Admitted() {
+		t.Fatalf("an older block overwrote a newer state: %+v", d)
+	}
+}
+
+// TestLowBalanceLocalStop: once the service says low, the router stops the
+// user at the pushed amount itself, cutting the running stream.
+func TestLowBalanceLocalStop(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+
+	tk, d := admit(t, g, "alice", "req-1")
+	if !d.Admitted() {
+		t.Fatal(d)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	tk.Bind(cancel)
+	tk.Progress(9)
+	if ctx.Err() != nil {
+		t.Fatal("cut before the amount was reached")
+	}
+	tk.Progress(10)
+	if ctx.Err() == nil || tk.Cut() != "no_credits" {
+		t.Fatalf("not cut at the amount (cut=%q)", tk.Cut())
+	}
+	if _, d := admit(t, g, "alice", "req-2"); d.Status != http.StatusPaymentRequired {
+		t.Fatalf("new request past the amount: %+v", d)
+	}
+}
+
+// TestHealthyBalanceNoLocalStop: without low, spending past the amount is
+// left to the service (its block), not stopped locally.
+func TestHealthyBalanceNoLocalStop(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+	tk, _ := admit(t, g, "alice", "req-1")
+	tk.Progress(50)
+	if tk.Cut() != "" {
+		t.Fatalf("healthy user cut locally: %q", tk.Cut())
+	}
+}
+
+// TestOutageCap: with the service down, a cached user spends at most this
+// router's share (amount / subscribers); the stream crossing it is cut.
+func TestOutageCap(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 100, Subscribers: 4, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+	if _, d := admit(t, g, "alice", "warm"); !d.Admitted() {
+		t.Fatal(d)
+	}
+
+	f.down.Store(true)
+	eventually(t, "outage noticed", func() bool { return !g.Reachable() })
+
+	tk, d := admit(t, g, "alice", "req-1")
+	if !d.Admitted() {
+		t.Fatalf("cached user refused at the start of the outage: %+v", d)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	tk.Bind(cancel)
+	tk.Progress(24)
+	if ctx.Err() != nil {
+		t.Fatal("cut below the share")
+	}
+	tk.Progress(25) // share = 100 / 4
+	if ctx.Err() == nil || tk.Cut() != "outage_cap" {
+		t.Fatalf("not cut at the share (cut=%q)", tk.Cut())
+	}
+	if _, d := admit(t, g, "alice", "req-2"); d.Status != http.StatusPaymentRequired || d.Reason != "outage_cap" {
+		t.Fatalf("new request past the share: %+v", d)
+	}
+}
+
+// TestFailClosed: a user the router has never seen is refused (503) while
+// the service is down.
+func TestFailClosed(t *testing.T) {
+	f := newFakeService(t)
+	f.down.Store(true)
+	g := newGate(t, f, nil)
+	tk, d := admit(t, g, "carol", "req-1")
+	if tk != nil || d.Status != http.StatusServiceUnavailable || d.Reason != "billing_unavailable" {
+		t.Fatalf("got %+v, want 503 billing_unavailable", d)
+	}
+}
+
+// TestStaleCeiling: past the ceiling a cached user is refused too.
+func TestStaleCeiling(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 100, Subscribers: 1, Version: 1})
+	g := newGate(t, f, func(c *billing.Config) { c.StaleCeiling = 300 * time.Millisecond })
+	eventually(t, "push stream", g.Reachable)
+	admit(t, g, "alice", "warm")
+	f.down.Store(true)
+	eventually(t, "outage noticed", func() bool { return !g.Reachable() })
+	time.Sleep(400 * time.Millisecond)
+	if _, d := admit(t, g, "alice", "req-1"); d.Status != http.StatusServiceUnavailable {
+		t.Fatalf("past the stale ceiling: %+v", d)
+	}
+}
+
+// TestDrainBuffersAndCompactsInOutage: usage produced while the service is
+// down is kept (latest running count per stream, finals) and shipped when it
+// is back, with nothing lost.
+func TestDrainBuffersAndCompactsInOutage(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 1e9, Subscribers: 1, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+	admit(t, g, "alice", "warm")
+
+	f.down.Store(true)
+	eventually(t, "outage noticed", func() bool { return !g.Reachable() })
+	running, _ := admit(t, g, "alice", "run-1")
+	for i := 1; i <= 20; i++ {
+		running.Progress(i * 10)
+		time.Sleep(15 * time.Millisecond)
+	}
+	done, _ := admit(t, g, "alice", "fin-1")
+	done.Progress(5)
+	done.Finish(7, 6, true, billing.OutcomeOK)
+
+	before := len(f.records())
+	f.down.Store(false)
+	eventually(t, "drain recovered", func() bool {
+		r, ok := f.finals()["fin-1"]
+		return ok && r.OutputTokens == 6
+	})
+	var runningRecs int
+	var last int
+	for _, r := range f.records()[before:] {
+		if r.RequestID == "run-1" && !r.Final {
+			runningRecs++
+			last = max(last, r.OutputTokens)
+		}
+	}
+	if last != 200 {
+		t.Fatalf("latest running count shipped = %d, want 200", last)
+	}
+	if runningRecs > 3 {
+		t.Fatalf("%d running records for one stream after the outage, want it compacted", runningRecs)
+	}
+}
+
+// TestSpoolReplayClosesDeadStreams: the outage buffer survives a crash; a
+// stream running when the old process died is closed as aborted. The crash
+// is simulated by copying the first router's spool, as it is on disk at that
+// moment, into the directory a second router starts from.
+func TestSpoolReplayClosesDeadStreams(t *testing.T) {
+	dir1, dir2 := t.TempDir(), t.TempDir()
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 1e9, Subscribers: 1, Version: 1})
+
+	g1 := newGate(t, f, func(c *billing.Config) { c.SpoolDir = dir1 })
+	eventually(t, "push stream", g1.Reachable)
+	admit(t, g1, "alice", "warm")
+	f.down.Store(true)
+	eventually(t, "outage noticed", func() bool { return !g1.Reachable() })
+	tk, _ := admit(t, g1, "alice", "run-1")
+	tk.Progress(42)
+	fin, _ := admit(t, g1, "alice", "fin-1")
+	fin.Finish(3, 4, true, billing.OutcomeOK)
+	eventually(t, "spool written", func() bool {
+		b, _ := os.ReadFile(filepath.Join(dir1, "usage.spool"))
+		return strings.Contains(string(b), `"fin-1"`) && strings.Contains(string(b), `"run-1"`)
+	})
+	b, err := os.ReadFile(filepath.Join(dir1, "usage.spool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "usage.spool"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// a second service sees only what the restarted router ships
+	f2 := newFakeService(t)
+	g2 := newGate(t, f2, func(c *billing.Config) { c.SpoolDir = dir2; c.RouterID = "r1-restarted" })
+	eventually(t, "replayed records shipped", func() bool {
+		fs := f2.finals()
+		r, ok := fs["run-1"]
+		return ok && r.Outcome == billing.OutcomeAborted && r.Reason == "router_restart" &&
+			r.OutputTokens == 42 && fs["fin-1"].OutputTokens == 4
+	})
+	eventually(t, "spool emptied after the ship", func() bool {
+		st, err := os.Stat(filepath.Join(dir2, "usage.spool"))
+		return err == nil && st.Size() == 0
+	})
+	_ = g2
+}
+
+// TestReplicaFailover: a lookup that fails on one replica is retried on the
+// next.
+func TestReplicaFailover(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 1, Subscribers: 1, Version: 1})
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "nope", http.StatusInternalServerError)
+	}))
+	defer dead.Close()
+	g := newGate(t, f, func(c *billing.Config) { c.URLs = []string{dead.URL, f.srv.URL} })
+	if _, d := admit(t, g, "alice", "req-1"); !d.Admitted() {
+		t.Fatalf("lookup did not fail over: %+v", d)
+	}
+}
+
+// TestDiscardBillsNothing: a request that never reached a backend sends no
+// usage and returns its admission spend.
+func TestDiscardBillsNothing(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 1})
+	g := newGate(t, f, func(c *billing.Config) { c.DefaultPrice = billing.Price{Input: 1, Output: 1} })
+	eventually(t, "push stream", g.Reachable)
+	tk, d := g.Admit(context.Background(), "alice", "k1", "m1", "req-1", 9)
+	if !d.Admitted() {
+		t.Fatal(d)
+	}
+	tk.Discard()
+	if _, d := g.Admit(context.Background(), "alice", "k1", "m1", "req-2", 9); !d.Admitted() {
+		t.Fatalf("the discarded request's spend was kept: %+v", d)
+	}
+	time.Sleep(200 * time.Millisecond)
+	for _, r := range f.records() {
+		if r.RequestID == "req-1" {
+			t.Fatalf("a discarded request was drained: %+v", r)
+		}
+	}
+}
+
+// TestResyncAfterReconnect: after the push stream drops, the router re-sends
+// its users and takes the newer states it missed.
+func TestResyncAfterReconnect(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 100, Subscribers: 1, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+	admit(t, g, "alice", "warm")
+
+	f.down.Store(true)
+	eventually(t, "outage noticed", func() bool { return !g.Reachable() })
+	// blocked while the router could not hear it
+	f.set(billing.Snapshot{UserID: "alice", Authorized: false, Reason: "no_credits", Version: 2})
+	f.down.Store(false)
+	eventually(t, "resynced block", func() bool {
+		_, d := admit(t, g, "alice", "probe-"+fmt.Sprint(time.Now().UnixNano()))
+		return d.Status == http.StatusPaymentRequired && strings.Contains(d.Reason, "no_credits")
+	})
+}

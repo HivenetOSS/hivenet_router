@@ -15,6 +15,7 @@ import (
 
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/auth"
+	"hivenet_router/internal/billing"
 	"hivenet_router/internal/domain"
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/redirect"
@@ -304,6 +305,9 @@ type Handlers struct {
 	wakeCfg WakeConfig
 	// isolation holds the tenant-isolation switches (see SetIsolation).
 	isolation Isolation
+
+	// billing is the billing service client; nil = billing off.
+	billing *billing.Gate
 }
 
 // NewHandlers initializes a Handlers instance with all required dependencies.
@@ -510,6 +514,18 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 		h.onRequestReceived(MetricContext{TenantID: m.tenantID, KeyID: m.keyID, DeploymentID: m.deploymentID})
 	}
 
+	// Billing (off unless configured): refused users are answered here,
+	// before any budget is charged. The ticket meters the request and is
+	// ended once the response is written, whatever the exit path.
+	var billed *billing.Ticket
+	if !countOnly {
+		var ok bool
+		if billed, ok = h.admitBilling(c, req.Model, m, inputEstimate); !ok {
+			return
+		}
+		defer finishBilling(c, billed)
+	}
+
 	// Per-key rate caps before the daily-budget charge: reserveInputBudget
 	// deducts daily tokens, so charging it only after the cheaper per-minute
 	// caps means a rate rejection never spends a tenant's daily budget.
@@ -562,6 +578,9 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 	pending.HeldInputTokens = heldInput
 	if len(reservation) > 0 {
 		pending.Reservation = reservation // processor grows it as undeclared output streams
+	}
+	if billed != nil {
+		pending.Usage = billed // processor reports streamed output; billing may cut it
 	}
 
 	if !h.enqueueRequest(c, pending, m.requestID, req.Model) {
@@ -1362,6 +1381,7 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	// Whether the backend reported real usage, captured before the estimate
 	// fallback below overwrites it — only an exact count feeds the estimator.
 	usageExact := resp.Usage.TotalTokens > 0
+	c.Set(ctxKeyUsageExact, usageExact)
 	// Fall back to local estimation only if the engine omitted usage.
 	if resp.Usage.TotalTokens == 0 && len(resp.Choices) > 0 && resp.Choices[0].Message != nil {
 		promptTokens := domain.EstimateTokens(domain.GetMessageSlice(req.Messages))
@@ -1422,6 +1442,7 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	if pt := pending.StreamedPromptTokens.Load(); pt > 0 {
 		c.Set(auditKeyInputTokens, pt)
 	}
+	c.Set(ctxKeyUsageExact, pending.StreamedPromptExact.Load())
 	if ct := pending.StreamedCompletionTokens.Load(); ct > 0 {
 		c.Set(auditKeyOutputTokens, ct)
 	}
