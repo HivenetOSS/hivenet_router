@@ -621,7 +621,7 @@ The handler:
 - reserves the replica-scaled B2 occupancy budget and `max_inflight` backstop
 - on serverless policies, applies the key's B4 occupancy share and token-per-minute caps
 - checks the worst-case input plus requested output against the daily budget
-- charges admitted prompt tokens
+- holds that worst case on the daily budget until the response, then charges the tokens the backend reports
 - preserves the original request bytes and headers
 
 The effective B2 pool limits are:
