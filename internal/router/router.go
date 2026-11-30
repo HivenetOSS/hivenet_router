@@ -988,6 +988,7 @@ func (r *Router) startHTTPServer() {
 		tokenizer.NewEstimator(),
 	)
 	handlers.SetHealthyInScope(r.agents.CountHealthyByModelInScope)
+	handlers.SetImageEstimator(tokenizer.NewImageEstimator(r.cfg.ImageTokensDefault), r.metrics.ImageTokenEstimate)
 	// Admission, wake and quota are sized per pool: a reserved pool's
 	// replicas never count for the shared pool, and the reverse.
 	r.metrics.RegisterPoolReplicas(r.agents.HealthyByPool)
@@ -1350,12 +1351,14 @@ func newRedirector(cfg *config.Config, apiProv auth.Provider, m *metrics.RouterM
 		return nil, fmt.Errorf("cross-site redirect: %w", err)
 	}
 	rd := &redirect.Redirector{
-		Self:       cfg.SiteID,
-		Map:        redirect.NewMap(domains),
-		Signer:     signer,
-		Replay:     redirect.NewReplayGuard(),
-		OnRedirect: m.Redirect,
-		OnReject:   m.RedirectRejected,
+		Self:           cfg.SiteID,
+		Map:            redirect.NewMap(domains),
+		Signer:         signer,
+		Replay:         redirect.NewReplayGuard(),
+		Spill:          cfg.RedirectOverloadSpill,
+		OnRedirect:     m.Redirect,
+		OnReject:       m.RedirectRejected,
+		OnSpillSkipped: m.OverloadSpillSkipped,
 	}
 	m.RegisterSiblingMap(
 		func() float64 { return float64(rd.Map.Version()) },
