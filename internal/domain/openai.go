@@ -223,17 +223,36 @@ func (u *Usage) ClampCached() bool {
 // occupancy true-up, and estimator learning. Marshaling is unchanged (OpenAI
 // names); TotalTokens is synthesized when absent so "usage present" checks
 // (TotalTokens > 0) hold for both dialects.
+// AnthropicPromptTokens returns the whole prompt of an Anthropic-shaped usage
+// object. In that shape input_tokens EXCLUDES the prompt tokens read from or
+// written to the prompt cache (Anthropic's convention, also vLLM's /v1/messages
+// since v0.24/v0.26): prompt = input_tokens + cache_read_input_tokens +
+// cache_creation_input_tokens. ok is false when none of the three is present.
+func AnthropicPromptTokens(input, cacheRead, cacheCreation *int) (int, bool) {
+	if input == nil && cacheRead == nil && cacheCreation == nil {
+		return 0, false
+	}
+	total := 0
+	for _, v := range []*int{input, cacheRead, cacheCreation} {
+		if v != nil && *v > 0 {
+			total += *v
+		}
+	}
+	return total, true
+}
+
 func (u *Usage) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-		InputTokens      int `json:"input_tokens"`
-		OutputTokens     int `json:"output_tokens"`
+		PromptTokens     int  `json:"prompt_tokens"`
+		CompletionTokens int  `json:"completion_tokens"`
+		TotalTokens      int  `json:"total_tokens"`
+		InputTokens      *int `json:"input_tokens"`
+		OutputTokens     int  `json:"output_tokens"`
 		Details          *struct {
 			CachedTokens *int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
-		CacheRead *int `json:"cache_read_input_tokens"`
+		CacheRead     *int `json:"cache_read_input_tokens"`
+		CacheCreation *int `json:"cache_creation_input_tokens"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -246,8 +265,10 @@ func (u *Usage) UnmarshalJSON(data []byte) error {
 	u.PromptTokens = raw.PromptTokens
 	u.CompletionTokens = raw.CompletionTokens
 	u.TotalTokens = raw.TotalTokens
-	if u.PromptTokens == 0 && raw.InputTokens > 0 {
-		u.PromptTokens = raw.InputTokens
+	if u.PromptTokens == 0 {
+		if p, ok := AnthropicPromptTokens(raw.InputTokens, raw.CacheRead, raw.CacheCreation); ok {
+			u.PromptTokens = p
+		}
 	}
 	if u.CompletionTokens == 0 && raw.OutputTokens > 0 {
 		u.CompletionTokens = raw.OutputTokens

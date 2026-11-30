@@ -100,7 +100,7 @@ The timestamp and values above are examples.
 The count is always the engine's own report, read from the response:
 
 - non-streamed responses: `usage.prompt_tokens_details.cached_tokens`, or `usage.cache_read_input_tokens` on `/v1/messages`
-- streamed chat completions: the final usage chunk, so the request must set `"stream_options": {"include_usage": true}`
+- streamed chat completions: the final usage chunk, which the client asks for with `"stream_options": {"include_usage": true}` or the engine always sends (vLLM `--enable-force-include-usage`)
 - streamed `/v1/messages`: `cache_read_input_tokens` in `message_start` or `message_delta`
 
 The engine must be configured to report it: vLLM with `--enable-prompt-tokens-details`, SGLang with `--enable-cache-report`. Without a report, `cached_source` is `unknown` and `cached_input_tokens` is `0`, so the whole input is billed at the full price. The router never substitutes its own estimate, including the prediction of [prefix-aware routing](/routing/prefix-aware-routing).
@@ -108,7 +108,7 @@ The engine must be configured to report it: vLLM with `--enable-prompt-tokens-de
 A count above `input_tokens` (or below `0`) is bounded to `input_tokens` (or `0`) and counted in `hivenet_cached_input_clamped_total`. Embedding and reranking requests record `0` and `unknown`: their engines report no cache hits.
 
 <Info>
-On `/v1/messages`, Hivenet Router reads `input_tokens` as the whole prompt and `cache_read_input_tokens` as the cached part of it. An engine that reports `input_tokens` without the cached tokens, as the Anthropic API does, has its cached count bounded to `input_tokens`.
+On `/v1/messages`, `input_tokens` in the engine's usage excludes the prompt tokens read from or written to the cache (the Anthropic convention, which vLLM follows since v0.24). Hivenet Router records the whole prompt as `input_tokens` on the audit line: the engine's `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. `cached_input_tokens` is `cache_read_input_tokens`.
 </Info>
 
 ### Request IDs
