@@ -209,11 +209,12 @@ const countTokensPath = "/v1/messages/count_tokens"
 const spillProbe = 50 * time.Millisecond
 
 // mayOverloadSpill reports whether the overload spill may redirect this
-// request: the spill is on and there is an admission gate; it uses capacity
-// (not count_tokens); it arrived at its first site (a redirected request is
-// served where it was sent: a key stays on its two home sites); it is for the
-// shared pool; it was not held while its model woke (the siblings were cold);
-// and the spill has not already found no target for it.
+// request: the spill is on and there is an admission gate; it is a chat
+// request that uses capacity (not count_tokens, embeddings or rerank, which
+// have no occupancy budget); it arrived at its first site (a redirected
+// request is never spilled again); it is for the shared pool; it was not held
+// while its model woke (the siblings were cold); and the spill has not
+// already found no target for it.
 func (h *Handlers) mayOverloadSpill(c *gin.Context) bool {
 	if h.redirect == nil || !h.redirect.Spill || h.admission == nil {
 		return false
@@ -221,7 +222,8 @@ func (h *Handlers) mayOverloadSpill(c *gin.Context) bool {
 	if _, released := c.Get(ctxKeyHoldDeadline); released {
 		return false
 	}
-	return c.Request.URL.Path != countTokensPath && redirectInfo(c) == nil &&
+	path := c.Request.URL.Path
+	return endpointKinds[path] == redirect.KindChat && path != countTokensPath && redirectInfo(c) == nil &&
 		requestPool(c) == domain.SharedPool && !c.GetBool(ctxKeySpillTried)
 }
 

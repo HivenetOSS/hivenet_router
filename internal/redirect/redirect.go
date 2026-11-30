@@ -410,7 +410,7 @@ type candidate struct {
 // removed before the home set is taken: the model is not served here. For the
 // overload spill (homeIncludesSelf) the home set is taken over every placement
 // in scope, this site included, and only then this site and the origin are
-// removed, so a key is only ever served by its two home sites: landing on one
+// removed, so a spill only ever targets one of the key's two home sites: landing on one
 // of them leaves the other as the only target, and with a single site in
 // scope there is none. Caller holds m.mu.
 func (m *Map) ranked(req TargetRequest, homeIncludesSelf bool) []candidate {

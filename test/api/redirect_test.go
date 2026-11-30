@@ -515,6 +515,41 @@ func TestRedirect_OverloadSpill(t *testing.T) {
 		}
 	})
 
+	t.Run("stale hint: target lost its agents, one more hop, never back", func(t *testing.T) {
+		// a spilled to b on a fresh hint, but b lost its agents since the
+		// last push. b handles the token as a miss: on to c (hop 2), never
+		// back to a. Documented in the limitations; the map writer's duty
+		// to flip warm/load at the next push bounds the window.
+		b := newSite(t, "b", nil, testKeys(t))
+		push(t, spillDoc(nil, fresh), b)
+		tok := testSigner(t).Sign(redirect.Claims{KeyID: "key-1", RequestID: "11111111-2222-3333-4444-555555555555", Model: "m",
+			Scope: "EU", From: "a", Site: "b", Path: chatPath, Hop: 1, BodySHA: redirect.BodySHA(chatBody)}, time.Now())
+		loc, c := locationToken(t, send(b, chatPath+"?rt="+tok, chatBody, nil))
+		if loc.Host != "c.example.com" || c.Hop != 2 || c.From != "a" {
+			t.Fatalf("Location %s claims %+v: want c at hop 2, from a", loc, c)
+		}
+		if !reflect.DeepEqual(b.redirs, []string{"m→c@2"}) {
+			t.Errorf("redirects %v, want one miss at hop 2", b.redirs)
+		}
+	})
+
+	t.Run("dedicated replicas are never spilled", func(t *testing.T) {
+		// key-1 is reserved for acme: its request stays on acme's replicas
+		// here even though the shared pool is full and b has room.
+		ctrl := admission.NewController(1, 0)
+		a := newSiteAdmission(t, "a", map[string]int{"m": 1}, reservedKeys(t), api.Isolation{}, ctrl)
+		push(t, spillDoc(nil, fresh), a)
+		saturate(t, ctrl)
+		done := sendAsync(a, chatPath, chatBody, bearer())
+		p := serveOne(t, a)
+		if w := <-done; w.Code != http.StatusOK || w.Header().Get("Location") != "" || p.Pool != "acme" {
+			t.Fatalf("status %d Location %q pool %q, want 200 on acme and no redirect", w.Code, w.Header().Get("Location"), p.Pool)
+		}
+		if len(a.redirs) != 0 || len(a.skipped) != 0 {
+			t.Errorf("redirects %v skipped %v, want none", a.redirs, a.skipped)
+		}
+	})
+
 	t.Run("a redirected request is not spilled again", func(t *testing.T) {
 		ctrl := admission.NewController(1, 0)
 		b := newSiteAdmission(t, "b", map[string]int{"m": 1}, testKeys(t), api.Isolation{}, ctrl)
