@@ -450,3 +450,62 @@ func TestBoundedSyncReachesUnderlying(t *testing.T) {
 		t.Fatal("Sync did not reach the underlying writer — zapcore.AddSync would make it a no-op")
 	}
 }
+
+// TestBoundedCloseCountsStuckLineOnce: a line the drain is stuck on when the
+// close window expires is counted exactly once (Close counts it; a late
+// failure of the stuck write must not count it again), and Sync afterwards
+// does not wait another full timeout.
+func TestBoundedCloseCountsStuckLineOnce(t *testing.T) {
+	underlying := newBlockingWriter()
+	b := NewBoundedLossless(underlying, 8)
+	if _, err := b.Write([]byte("a")); err != nil {
+		t.Fatalf("Write a: %v", err)
+	}
+	if _, err := b.Write([]byte("b")); err != nil {
+		t.Fatalf("Write b: %v", err)
+	}
+	// Let the drain pick up "a" and park on the stalled sink; "b" stays queued.
+	time.Sleep(20 * time.Millisecond)
+
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := b.DroppedLines(); got != 2 {
+		t.Fatalf("DroppedLines = %d after Close, want 2 (stuck + queued, each once)", got)
+	}
+
+	start := time.Now()
+	if err := b.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Sync after Close waited %v — Close did not account for the stuck line", elapsed)
+	}
+
+	// Release the stuck write: it succeeds, but the line was already counted.
+	underlying.releaseForever()
+	time.Sleep(50 * time.Millisecond)
+	if got := b.DroppedLines(); got != 2 {
+		t.Fatalf("DroppedLines = %d after the stuck write returned, want 2 (double count)", got)
+	}
+}
+
+// TestBoundedCloseRetriesTransientError: a transient error during the final
+// flush must be retried within the close window, not dropped immediately.
+func TestBoundedCloseRetriesTransientError(t *testing.T) {
+	underlying := &flakyWriter{}
+	b := NewBoundedLossless(underlying, 8)
+	if _, err := b.Write([]byte("audit\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	got := underlying.written()
+	if len(got) != 1 || got[0] != "audit\n" {
+		t.Fatalf("underlying got %q, want [\"audit\\n\"] — the final flush gave up on the first error", got)
+	}
+	if b.DroppedLines() != 0 {
+		t.Fatalf("DroppedLines = %d, want 0", b.DroppedLines())
+	}
+}

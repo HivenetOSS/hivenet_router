@@ -165,13 +165,11 @@ func SyncAuditLog() {
 	if w := auditBounded.Load(); w != nil {
 		_ = w.Close()
 	}
-	// BoundedWriter implements zapcore.WriteSyncer, so this drains the queue
-	// and fsyncs the underlying file instead of being replaced by AddSync's
-	// no-op Sync.
+	// BoundedWriter implements zapcore.WriteSyncer: this drains the queue and
+	// fsyncs the underlying file (both bounded by syncTimeout, so a hung disk
+	// cannot block shutdown).
 	_ = auditLogger().Sync()
 	if auditLogFile != nil {
-		// Belt-and-suspenders: fsync even if the zap core ever changes.
-		_ = auditLogFile.Sync()
 		_ = auditLogFile.Close()
 	}
 }

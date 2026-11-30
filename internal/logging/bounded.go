@@ -48,7 +48,7 @@ const DefaultMaxBytes = 8 << 20
 const closeFlushTimeout = 5 * time.Second
 
 // syncTimeout bounds how long Sync waits for the drain goroutine to catch
-// up with a stalled underlying writer.
+// up, and how long the underlying fsync may take.
 const syncTimeout = 5 * time.Second
 
 // errorReportInterval rate-limits the drain's "sink write failed" line, so a
@@ -58,14 +58,22 @@ const errorReportInterval = 10 * time.Second
 // losslessRetryMax caps the backoff between lossless write retries.
 const losslessRetryMax = time.Second
 
+// logLine is one queued line. counted is set exactly once, under the writer
+// mutex, by whichever path accounts for it first (written, dropped, or
+// abandoned by Close), so a line stuck at shutdown is never counted twice.
+type logLine struct {
+	data    []byte
+	counted bool // guarded by BoundedWriter.mu
+}
+
 // BoundedWriter is an io.Writer that never blocks. Lines are copied into an
 // in-memory queue; a dedicated drain goroutine writes them to the underlying
 // writer — it is the only goroutine allowed to block on a stalled pipe.
 //
 // Lossy mode drops and counts a line when the queue (or byte budget) is full.
 // Lossless mode never drops and never blocks Write: the drain retries a
-// failing write until it succeeds (or the writer closes), and the admission
-// gate keeps the queue from growing without bound.
+// failing write until it succeeds (or the shutdown window expires), and the
+// admission gate keeps the queue from growing without bound.
 //
 // Write is safe to call concurrently with and after Close.
 type BoundedWriter struct {
@@ -74,20 +82,21 @@ type BoundedWriter struct {
 	maxBytes   int64
 	lossless   bool
 
-	mu        sync.Mutex
-	cond      *sync.Cond
-	queue     [][]byte
-	head      int
-	inflight  []byte
-	closed    bool
-	closeOnce sync.Once
+	mu            sync.Mutex
+	cond          *sync.Cond
+	queue         []*logLine
+	head          int
+	inflight      *logLine
+	closed        bool
+	closeDeadline time.Time
+	closeOnce     sync.Once
 
 	droppedBytes atomic.Int64
 	droppedLines atomic.Int64
 	queuedBytes  atomic.Int64
 	writeErrors  atomic.Int64
 	sent         atomic.Int64 // lines enqueued
-	written      atomic.Int64 // lines the drain processed (written or given up)
+	written      atomic.Int64 // lines accounted for (written or dropped)
 	lastReport   atomic.Int64 // UnixNano of the last rate-limited report
 
 	done chan struct{}
@@ -104,8 +113,8 @@ func NewBounded(underlying io.Writer, queueSize int) *BoundedWriter {
 
 // NewBoundedLossless returns a lossless BoundedWriter: Write never blocks and
 // never drops a line; the drain retries a failing write until it succeeds or
-// the writer closes. Use it only where every line must be kept (the audit
-// log); the admission gate is what bounds memory.
+// the shutdown window expires. Use it only where every line must be kept (the
+// audit log); the admission gate is what bounds memory.
 func NewBoundedLossless(underlying io.Writer, queueSize int) *BoundedWriter {
 	return newBounded(underlying, queueSize, 0, true)
 }
@@ -135,8 +144,8 @@ func (b *BoundedWriter) Write(p []byte) (int, error) {
 	if n == 0 {
 		return 0, nil
 	}
-	line := make([]byte, n)
-	copy(line, p)
+	data := make([]byte, n)
+	copy(data, p)
 
 	b.mu.Lock()
 	if b.closed {
@@ -154,7 +163,7 @@ func (b *BoundedWriter) Write(p []byte) (int, error) {
 			return n, nil
 		}
 	}
-	b.queue = append(b.queue, line)
+	b.queue = append(b.queue, &logLine{data: data})
 	b.queuedBytes.Add(int64(n))
 	b.sent.Add(1)
 	b.mu.Unlock()
@@ -167,12 +176,30 @@ func (b *BoundedWriter) recordDrop(n int) {
 	b.droppedLines.Add(1)
 }
 
+// finishLine accounts for line exactly once. It reports whether this call was
+// the one that accounted for it, so a line abandoned by Close and later
+// written (or failed) by the drain is not counted twice.
+func (b *BoundedWriter) finishLine(line *logLine, dropped bool) bool {
+	b.mu.Lock()
+	if line.counted {
+		b.mu.Unlock()
+		return false
+	}
+	line.counted = true
+	b.mu.Unlock()
+	if dropped {
+		b.recordDrop(len(line.data))
+	}
+	b.written.Add(1)
+	return true
+}
+
 // Sync waits up to syncTimeout for the drain goroutine to process every line
 // enqueued so far, then flushes the underlying writer when it supports it (an
-// *os.File is fsynced). It returns promptly for a healthy writer and after the
-// timeout for a stalled one, so it can never hang a caller. The error return
-// makes it a zapcore.WriteSyncer, so zap's Sync reaches the fsync instead of
-// being replaced by zapcore.AddSync's no-op.
+// *os.File is fsynced, bounded by syncTimeout so a hung disk cannot block
+// shutdown). It returns promptly for a healthy writer. The error return makes
+// it a zapcore.WriteSyncer, so zap's Sync reaches the fsync instead of being
+// replaced by zapcore.AddSync's no-op.
 func (b *BoundedWriter) Sync() error {
 	deadline := time.Now().Add(syncTimeout)
 	for {
@@ -187,10 +214,19 @@ func (b *BoundedWriter) Sync() error {
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	if s, ok := b.underlying.(interface{ Sync() error }); ok {
-		return s.Sync()
+	s, ok := b.underlying.(interface{ Sync() error })
+	if !ok {
+		return nil
 	}
-	return nil
+	// A hung disk's fsync never returns: bound it so shutdown can finish.
+	done := make(chan error, 1)
+	go func() { done <- s.Sync() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(syncTimeout):
+		return nil
+	}
 }
 
 // DroppedLines returns how many lines were dropped because the queue or byte
@@ -235,14 +271,15 @@ func (b *BoundedWriter) Ready() bool {
 }
 
 // Close stops accepting new lines and waits up to closeFlushTimeout for the
-// drain goroutine to flush the queue to the underlying writer. When the
-// underlying writer is stalled the remaining queue (and the one line the
-// drain is stuck on) is abandoned and counted, so shutdown cannot hang on a
-// dead pipe. Safe to call multiple times.
+// drain goroutine to flush the queue. During that window the drain keeps
+// retrying a failing lossless write instead of giving up on the first error.
+// Whatever is still queued — or stuck in the drain — when the window expires
+// is counted exactly once. Safe to call multiple times.
 func (b *BoundedWriter) Close() error {
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
 		b.closed = true
+		b.closeDeadline = time.Now().Add(closeFlushTimeout)
 		b.cond.Broadcast()
 		b.mu.Unlock()
 	})
@@ -252,20 +289,22 @@ func (b *BoundedWriter) Close() error {
 	}
 
 	b.mu.Lock()
-	for b.head < len(b.queue) {
-		line := b.queue[b.head]
-		b.queue[b.head] = nil
-		b.head++
-		b.queuedBytes.Add(-int64(len(line)))
-		b.recordDrop(len(line))
-		b.written.Add(1)
-	}
-	if b.inflight != nil {
-		// The drain is parked on this line; account for it too.
-		b.recordDrop(len(b.inflight))
-		b.inflight = nil
-	}
+	remaining := b.queue[b.head:]
+	b.queue = nil
+	b.head = 0
+	inflight := b.inflight
 	b.mu.Unlock()
+
+	for _, line := range remaining {
+		b.queuedBytes.Add(-int64(len(line.data)))
+		b.finishLine(line, true)
+	}
+	if inflight != nil {
+		// The drain is parked on this line (or about to finish it); count it
+		// now so a dead sink's last record is visible, and mark it counted so
+		// the drain does not count it again.
+		b.finishLine(inflight, true)
+	}
 	return nil
 }
 
@@ -288,10 +327,10 @@ func (b *BoundedWriter) drain() {
 		b.head++
 		if b.head*2 >= len(b.queue) {
 			// Compact so the backing array does not grow without bound.
-			b.queue = append([][]byte(nil), b.queue[b.head:]...)
+			b.queue = append([]*logLine(nil), b.queue[b.head:]...)
 			b.head = 0
 		}
-		b.queuedBytes.Add(-int64(len(line)))
+		b.queuedBytes.Add(-int64(len(line.data)))
 		b.inflight = line
 		b.mu.Unlock()
 
@@ -303,33 +342,34 @@ func (b *BoundedWriter) drain() {
 	}
 }
 
-func (b *BoundedWriter) writeLine(line []byte) {
+func (b *BoundedWriter) writeLine(line *logLine) {
 	if b.lossless {
 		b.writeLossless(line)
 		return
 	}
-	if _, err := b.underlying.Write(line); err != nil {
+	if _, err := b.underlying.Write(line.data); err != nil {
 		b.writeErrors.Add(1)
-		b.recordDrop(len(line))
+		b.finishLine(line, true)
 		b.reportError(err)
+		return
 	}
-	b.written.Add(1)
+	b.finishLine(line, false)
 }
 
 // writeLossless writes line, retrying a partial or failed write from the
-// first unwritten byte with backoff. It gives up (and counts the record as
-// lost) only when the writer is closing — the shutdown path, where the queue
-// is abandoned after closeFlushTimeout.
-func (b *BoundedWriter) writeLossless(line []byte) {
+// first unwritten byte with backoff. It keeps retrying while closing until
+// the Close deadline (so a transient error during the final flush still
+// lands), then gives up and counts the record once.
+func (b *BoundedWriter) writeLossless(line *logLine) {
 	off := 0
 	backoff := time.Millisecond
 	for {
-		n, err := b.underlying.Write(line[off:])
+		n, err := b.underlying.Write(line.data[off:])
 		if n > 0 {
 			off += n
 		}
-		if off >= len(line) {
-			b.written.Add(1)
+		if off >= len(line.data) {
+			b.finishLine(line, false)
 			return
 		}
 		if err != nil {
@@ -338,11 +378,10 @@ func (b *BoundedWriter) writeLossless(line []byte) {
 		}
 		b.mu.Lock()
 		closing := b.closed
+		deadline := b.closeDeadline
 		b.mu.Unlock()
-		if closing {
-			b.droppedLines.Add(1)
-			b.droppedBytes.Add(int64(len(line)))
-			b.written.Add(1)
+		if closing && (deadline.IsZero() || !time.Now().Before(deadline)) {
+			b.finishLine(line, true)
 			return
 		}
 		time.Sleep(backoff)

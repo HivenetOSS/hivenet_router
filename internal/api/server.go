@@ -27,6 +27,13 @@ var log = logging.Logger("api")
 // reads the access log. Each Server also owns its writer and closes it.
 var lastAccessWriter atomic.Pointer[bounded.BoundedWriter]
 
+// draining is set on SIGTERM so /ready reports 503 while the process shuts
+// down, letting a load balancer stop routing to it before the listener closes.
+var draining atomic.Bool
+
+// SetDraining marks the process as shutting down for the /ready probe.
+func SetDraining() { draining.Store(true) }
+
 // accessLogSink returns the io.Writer the gin access logger writes to.
 // It is a bounded, non-blocking writer around gin.DefaultWriter:
 // when the container's stdout stops draining (a storage hang can stall the
@@ -141,6 +148,10 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	// balancer can stop sending traffic to this replica. It is registered
 	// before the middleware, like /health, so it is neither gated nor audited.
 	engine.GET("/ready", func(c *gin.Context) {
+		if draining.Load() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "shutting down"})
+			return
+		}
 		if !AuditReady() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "audit log unavailable"})
 			return
