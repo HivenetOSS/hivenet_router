@@ -534,16 +534,48 @@ func TestRedirect_OverloadSpill(t *testing.T) {
 	})
 
 	t.Run("dedicated replicas are never spilled", func(t *testing.T) {
-		// key-1 is reserved for acme: its request stays on acme's replicas
-		// here even though the shared pool is full and b has room.
+		// key-1 is reserved for acme. Both the shared pool and acme's pool
+		// are full and b has room: the request still stays on acme's
+		// replicas here (no queue with park 0, so 429 here, never a 307).
 		ctrl := admission.NewController(1, 0)
-		a := newSiteAdmission(t, "a", map[string]int{"m": 1}, reservedKeys(t), api.Isolation{}, ctrl)
+		a := newSitePolicy(t, "a", map[string]int{"m": 1}, reservedKeys(t), api.Isolation{}, ctrl, &policy.Policy{MaxInflight: 1})
 		push(t, spillDoc(nil, fresh), a)
 		saturate(t, ctrl)
-		done := sendAsync(a, chatPath, chatBody, bearer())
-		p := serveOne(t, a)
-		if w := <-done; w.Code != http.StatusOK || w.Header().Get("Location") != "" || p.Pool != "acme" {
-			t.Fatalf("status %d Location %q pool %q, want 200 on acme and no redirect", w.Code, w.Header().Get("Location"), p.Pool)
+		if ctrl.Admit(context.Background(), domain.PoolKey("m", "acme"), 10, false, 10, 0) == nil {
+			t.Fatal("could not fill acme's pool")
+		}
+		w := send(a, chatPath, chatBody, bearer())
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Location") != "" {
+			t.Fatalf("status %d Location %q, want 429 here and no redirect", w.Code, w.Header().Get("Location"))
+		}
+		if len(a.redirs) != 0 || len(a.skipped) != 0 {
+			t.Errorf("redirects %v skipped %v, want none", a.redirs, a.skipped)
+		}
+	})
+
+	t.Run("embeddings and rerank are never spilled", func(t *testing.T) {
+		// e and r are served on a and on b (FR), b has room, and both are
+		// full here: they have no occupancy budget, so they stay here.
+		ctrl := admission.NewController(1, 0)
+		a := newSiteAdmission(t, "a", map[string]int{"e": 1, "r": 1}, testKeys(t), api.Isolation{}, ctrl)
+		d := fleetDoc(1, placement("e", redirect.KindEmbedding, "a"),
+			placement("r", redirect.KindRerank, "a"), placement("r", redirect.KindRerank, "b"))
+		d.HintsExpireAt = fresh.UTC().Format(time.RFC3339)
+		push(t, d, a)
+		for _, model := range []string{"e", "r"} {
+			if ctrl.Admit(context.Background(), model, 10, false, 10, 0) == nil || !ctrl.Saturated(model) {
+				t.Fatalf("could not saturate %s", model)
+			}
+		}
+		for _, tc := range []struct{ path, body string }{
+			{"/v1/embeddings", `{"model":"e","input":"x"}`},
+			{"/v1/rerank", `{"model":"r","query":"q","documents":["d"]}`},
+		} {
+			done := sendAsync(a, tc.path, []byte(tc.body), bearer())
+			serveOne(t, a)
+			if w := <-done; w.Header().Get("Location") != "" {
+				t.Errorf("%s: Location %q, want no redirect", tc.path, w.Header().Get("Location"))
+			}
 		}
 		if len(a.redirs) != 0 || len(a.skipped) != 0 {
 			t.Errorf("redirects %v skipped %v, want none", a.redirs, a.skipped)
