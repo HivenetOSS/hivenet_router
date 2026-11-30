@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"hivenet_router/internal/auth"
+	"hivenet_router/internal/domain"
 	"hivenet_router/internal/logger"
 )
 
@@ -49,6 +50,20 @@ const (
 	// from: "exact" (the backend's usage) or "estimated" (the router's
 	// estimate, when the backend reported none).
 	auditKeyUsageSource = "audit_usage_source"
+	// auditKeyCachedInputTokens is the part of input_tokens the engine
+	// reported serving from its prefix cache (int64, never above
+	// input_tokens), and auditKeyCachedSource where it comes from: "exact"
+	// (the engine reported it) or "unknown" (it did not: cached_input_tokens
+	// is 0 and the whole input is billed at the full price). Never a router
+	// prediction.
+	auditKeyCachedInputTokens = "audit_cached_input_tokens"
+	auditKeyCachedSource      = "audit_cached_source"
+)
+
+// The audit line's "cached_source" values.
+const (
+	cachedSourceExact   = "exact"
+	cachedSourceUnknown = "unknown"
 )
 
 // The kinds of inference in the audit line's "kind" field.
@@ -64,6 +79,21 @@ func usageSource(exact bool) string {
 		return "exact"
 	}
 	return "estimated"
+}
+
+// setCachedAudit records the cached input of a request on its audit line:
+// the engine's count bounded to the input tokens billed (domain.BoundCached;
+// the processor already bounded it and counted any clamp), or 0 and
+// "unknown" when the engine reported none.
+func setCachedAudit(c *gin.Context, cached int64, known bool, input int64) {
+	if !known {
+		c.Set(auditKeyCachedInputTokens, int64(0))
+		c.Set(auditKeyCachedSource, cachedSourceUnknown)
+		return
+	}
+	n, _ := domain.BoundCached(int(cached), int(input))
+	c.Set(auditKeyCachedInputTokens, int64(n))
+	c.Set(auditKeyCachedSource, cachedSourceExact)
 }
 
 // auditLog writes flat JSON audit lines to a dedicated file
@@ -203,6 +233,7 @@ func AuditMiddleware() gin.HandlerFunc {
 			model, _ := c.Get(auditKeyModel)
 			inTok, _ := c.Get(auditKeyInputTokens)
 			outTok, _ := c.Get(auditKeyOutputTokens)
+			cachedTok, _ := c.Get(auditKeyCachedInputTokens)
 			agentID, _ := c.Get(auditKeyAgentID)
 
 			// 4xx/5xx → error; 2xx/3xx → success (standard HTTP classification).
@@ -242,6 +273,7 @@ func AuditMiddleware() gin.HandlerFunc {
 				zap.Int64("latency_ms", latencyMs),
 				zap.Int64("input_tokens", int64Default(inTok, 0)),
 				zap.Int64("output_tokens", int64Default(outTok, 0)),
+				zap.Int64("cached_input_tokens", int64Default(cachedTok, 0)),
 				zap.String("agent_id", strDefault(agentID, "")),
 				zap.String("error_code", errorCode),
 				zap.String("source_ip", c.ClientIP()),
@@ -254,6 +286,10 @@ func AuditMiddleware() gin.HandlerFunc {
 			// token counts are the backend's or the router's estimate.
 			if kind, ok := c.Get(auditKeyKind); ok {
 				fields = append(fields, zap.String("kind", strDefault(kind, "")))
+				// Whether cached_input_tokens is the engine's count; an
+				// inference request that recorded none bills its whole input.
+				cachedSrc, _ := c.Get(auditKeyCachedSource)
+				fields = append(fields, zap.String("cached_source", strDefault(cachedSrc, cachedSourceUnknown)))
 			}
 			if src, ok := c.Get(auditKeyUsageSource); ok {
 				fields = append(fields, zap.String("usage_source", strDefault(src, "")))

@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Hive Computing Services SA
+
+package e2e
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// startCacheReportBackend serves the stub model on both dialects and reports,
+// for each request, the usage named by the "case:<name>" marker in its
+// prompt: the prompt tokens (always 100), and the cached prompt tokens in the
+// dialect's own field, or none.
+func startCacheReportBackend(t *testing.T) *httptest.Server {
+	t.Helper()
+	// The cached-token fragment of each case, OpenAI and Anthropic shape.
+	openaiDetails := map[string]string{
+		"cached": `,"prompt_tokens_details":{"cached_tokens":64}`,
+		"none":   ``,
+		"over":   `,"prompt_tokens_details":{"cached_tokens":150}`,
+	}
+	anthropicCache := map[string]string{
+		"cached": `,"cache_read_input_tokens":80`,
+		"none":   ``,
+		"over":   `,"cache_read_input_tokens":150`,
+	}
+	caseOf := func(body []byte) string {
+		s := string(body)
+		for name := range openaiDetails {
+			if strings.Contains(s, "case:"+name) {
+				return name
+			}
+		}
+		return "none"
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"object":"list","data":[{"id":%q,"object":"model"}]}`, stubModel)
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		usage := `{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105` + openaiDetails[caseOf(body)] + `}`
+		if strings.Contains(string(body), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n", stubModel)
+			fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n", stubModel)
+			// The final usage chunk (stream_options.include_usage): no choices.
+			fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":%q,\"choices\":[],\"usage\":%s}\n\n", stubModel, usage)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"c","object":"chat.completion","created":1,"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":%s}`, stubModel, usage)
+	})
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		cache := anthropicCache[caseOf(body)]
+		if strings.Contains(string(body), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":%q,\"usage\":{\"input_tokens\":100,\"output_tokens\":1%s}}}\n\n", stubModel, cache)
+			fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+			fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")
+			fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"m","type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":5%s}}`, stubModel, cache)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestCachedInput_AuditAndMetric: the audit line of each request carries the
+// prompt tokens the engine reported serving from its prefix cache
+// (cached_input_tokens, cached_source "exact"), streamed or not, on both
+// dialects; a response without a cache report bills its whole input (0,
+// "unknown"); a cached count above the prompt is bounded to it and counted.
+// hivenet_tenant_cached_input_tokens_total adds up the same counts.
+func TestCachedInput_AuditAndMetric(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	const key = "sk-cached-input"
+	base, rcfg := startRouterWith(t, routerOpts{AuthYAML: writeAuthYAML(testKey{Token: key, Owner: "tenant-cache", Name: "c"}), AdminKey: isoAdminKey})
+	startAgentWith(t, rcfg, startCacheReportBackend(t).URL, filepath.Join(t.TempDir(), "agent.key"), nil)
+	waitFor(t, 30*time.Second, "agent registered and healthy", func() bool { return modelHealthyAs(base, key, stubModel) })
+	metricsURL := "http://127.0.0.1" + rcfg.MetricsPort + "/metrics"
+
+	cases := []struct {
+		name, path, kase string
+		stream           bool
+		cached           float64
+		source           string
+	}{
+		{"openai non-stream, cached_tokens", "/v1/chat/completions", "cached", false, 64, "exact"},
+		{"openai stream, final usage chunk", "/v1/chat/completions", "cached", true, 64, "exact"},
+		{"openai non-stream, no cache report", "/v1/chat/completions", "none", false, 0, "unknown"},
+		{"openai stream, no cache report", "/v1/chat/completions", "none", true, 0, "unknown"},
+		{"openai non-stream, cached above the prompt", "/v1/chat/completions", "over", false, 100, "exact"},
+		{"anthropic non-stream, cache_read_input_tokens", "/v1/messages", "cached", false, 80, "exact"},
+		{"anthropic stream, message_start cache_read_input_tokens", "/v1/messages", "cached", true, 80, "exact"},
+		{"anthropic stream, cached above the prompt", "/v1/messages", "over", true, 100, "exact"},
+	}
+	ids := make([]string, len(cases))
+	var wantSum float64
+	for i, tc := range cases {
+		body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":%t,"messages":[{"role":"user","content":"case:%s"}]}`, stubModel, tc.stream, tc.kase)
+		code, id := postFull(t, base, key, tc.path, body)
+		if code != http.StatusOK || id == "" {
+			t.Fatalf("%s: status %d request ID %q", tc.name, code, id)
+		}
+		ids[i] = id
+		wantSum += tc.cached
+	}
+	waitFor(t, 5*time.Second, "audit lines written", func() bool {
+		lines := auditLines(t)
+		for _, id := range ids {
+			if lines[id] == nil {
+				return false
+			}
+		}
+		return true
+	})
+	lines := auditLines(t)
+	for i, tc := range cases {
+		line := lines[ids[i]]
+		if line["input_tokens"] != float64(100) {
+			t.Errorf("%s: input_tokens %v, want the engine's 100", tc.name, line["input_tokens"])
+		}
+		if line["cached_input_tokens"] != tc.cached {
+			t.Errorf("%s: cached_input_tokens %v, want %v", tc.name, line["cached_input_tokens"], tc.cached)
+		}
+		if line["cached_source"] != tc.source {
+			t.Errorf("%s: cached_source %v, want %q", tc.name, line["cached_source"], tc.source)
+		}
+	}
+
+	// The metric is recorded after the stream drains: wait for the total.
+	var sum map[string]float64
+	waitFor(t, 5*time.Second, "the cached input counter to add up", func() bool {
+		sum, _ = tenantSeries(t, metricsURL, "hivenet_tenant_cached_input_tokens_total")
+		return sum["tenant-cache"] >= wantSum
+	})
+	if sum["tenant-cache"] != wantSum {
+		t.Errorf("hivenet_tenant_cached_input_tokens_total for tenant-cache = %v, want %v", sum["tenant-cache"], wantSum)
+	}
+	clamped, _ := tenantSeries(t, metricsURL, "hivenet_cached_input_clamped_total")
+	if clamped[""] != 2 {
+		t.Errorf("hivenet_cached_input_clamped_total = %v, want 2 (one per count above the prompt)", clamped[""])
+	}
+}

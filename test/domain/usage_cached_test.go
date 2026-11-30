@@ -40,3 +40,31 @@ func TestUsageCachedTokens(t *testing.T) {
 }
 
 func jsonInt(n int) string { b, _ := json.Marshal(n); return string(b) }
+
+// TestUsageClampCached: the cached prompt tokens billed are the engine's
+// count bounded to the prompt it is part of; an out-of-range count is bounded
+// and reported, and an unreported one is 0.
+func TestUsageClampCached(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		usage         domain.Usage
+		cached        int
+		known, clamps bool
+	}{
+		{"within the prompt", domain.Usage{PromptTokens: 100, CachedTokens: 64, CachedKnown: true}, 64, true, false},
+		{"the whole prompt", domain.Usage{PromptTokens: 100, CachedTokens: 100, CachedKnown: true}, 100, true, false},
+		{"reported zero", domain.Usage{PromptTokens: 100, CachedKnown: true}, 0, true, false},
+		{"above the prompt", domain.Usage{PromptTokens: 100, CachedTokens: 150, CachedKnown: true}, 100, true, true},
+		{"negative", domain.Usage{PromptTokens: 100, CachedTokens: -3, CachedKnown: true}, 0, true, true},
+		{"not reported", domain.Usage{PromptTokens: 100}, 0, false, false},
+	} {
+		u := tc.usage
+		clamped := u.ClampCached()
+		if u.CachedTokens != tc.cached || u.CachedKnown != tc.known || clamped != tc.clamps {
+			t.Errorf("%s: cached %d known %v clamped %v, want %d %v %v", tc.name, u.CachedTokens, u.CachedKnown, clamped, tc.cached, tc.known, tc.clamps)
+		}
+		if u.PromptTokens != tc.usage.PromptTokens {
+			t.Errorf("%s: prompt tokens changed to %d", tc.name, u.PromptTokens)
+		}
+	}
+}

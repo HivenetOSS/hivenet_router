@@ -186,6 +186,36 @@ type Usage struct {
 	CachedKnown  bool `json:"-"`
 }
 
+// BoundCached bounds an engine-reported cached prompt count to [0, input]:
+// the cached tokens are part of the prompt, so billing never charges more of
+// them than the prompt it metered. clamped reports that the engine's count
+// was out of range and had to be bounded.
+func BoundCached(cached, input int) (n int, clamped bool) {
+	if input < 0 {
+		input = 0
+	}
+	switch {
+	case cached < 0:
+		return 0, true
+	case cached > input:
+		return input, true
+	}
+	return cached, false
+}
+
+// ClampCached bounds CachedTokens to [0, PromptTokens] in place (BoundCached)
+// when the engine reported it, and reports whether it had to. An unreported
+// count stays 0.
+func (u *Usage) ClampCached() bool {
+	if !u.CachedKnown {
+		u.CachedTokens = 0
+		return false
+	}
+	var clamped bool
+	u.CachedTokens, clamped = BoundCached(u.CachedTokens, u.PromptTokens)
+	return clamped
+}
+
 // UnmarshalJSON also accepts the Anthropic usage shape (input_tokens /
 // output_tokens, no total), normalizing it into the OpenAI-named fields.
 // Without this, every /v1/messages response parsed as zero usage, so the
