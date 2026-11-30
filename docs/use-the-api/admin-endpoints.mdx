@@ -17,6 +17,7 @@ Use these endpoints to inspect agents, models, storage, and routing state; updat
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Public process liveness |
+| `GET` | `/ready` | Public readiness: `503` while the audit sink cannot keep up |
 | `GET` | `/admin/health` | Router and agent health summary |
 | `GET` | `/admin/routing-table` | Complete live agent state |
 | `GET` | `/admin/registration-stream` | Server-sent event feed of agent registration changes |
