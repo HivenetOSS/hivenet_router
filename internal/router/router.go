@@ -166,7 +166,8 @@ type Router struct {
 	// every live SSE subscriber on /admin/registration-stream.
 	// Fired from handleAgentRegister, the libp2p DisconnectedF notifier, the
 	// heartbeat handler (recovery "registered" and backend-unhealthy
-	// "unregistered"), and the heartbeat-timeout reaper.
+	// "unregistered"), the health monitor's missed-heartbeat transition, and
+	// the reaper's removal at RemoveAfter.
 	registrationNotifier *RegistrationNotifier
 
 	// Request queue
@@ -2251,12 +2252,16 @@ func (r *Router) healthMonitor(ctx context.Context) {
 		// A router-side stall (GC, CPU starvation) leaves a long gap between
 		// ticks, so the first tick after it resumes can run before the queued
 		// heartbeats are handled: every agent then looks stale and the whole
-		// fleet would flap to lost. Skip the publish on a late tick; the queued
-		// heartbeats recover the agents (and their health metrics) without a
-		// spurious "unregistered" burst the watcher would have to undo.
+		// fleet would flap to lost. Skip the whole pass on a late tick — do
+		// not even flip: flipping would consume the healthy→unhealthy
+		// transition without publishing, and later ticks would never publish
+		// either. The next on-time tick flips and publishes.
 		late := !lastTick.IsZero() && now.Sub(lastTick) > 2*r.cfg.HealthCheckInterval
 		lastTick = now
 		for _, agent := range r.agents.List() {
+			if late {
+				continue
+			}
 			id := agent.ID
 
 			r.connHealthMu.Lock()
@@ -2294,7 +2299,7 @@ func (r *Router) healthMonitor(ctx context.Context) {
 				// Same event shape as the disconnect handler's and the
 				// reaper's; the watcher's debounce collapses the duplicates
 				// a clean disconnect produces when several emitters fire.
-				if !late && r.registrationNotifier != nil {
+				if r.registrationNotifier != nil {
 					r.registrationNotifier.Publish(domain.RegistrationEvent{
 						EventType:    domain.RegistrationUnregistered,
 						DeploymentID: agent.Metadata.DeploymentID,
