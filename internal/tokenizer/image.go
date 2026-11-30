@@ -218,7 +218,13 @@ func (e *ImageEstimator) Estimate(model, key string, images []domain.ImageInfo) 
 		u += math.Max(pi, ui)
 	}
 	e.mu.Unlock()
-	return int(math.Ceil(p)), int(math.Ceil(u))
+	return ceilTokens(p), ceilTokens(u)
+}
+
+// ceilTokens rounds a token estimate up, ignoring float error: a learned
+// 393 stored as 393.00000000000006 is 393, not 394.
+func ceilTokens(v float64) int {
+	return int(math.Ceil(v - 1e-6))
 }
 
 // Observe learns from an answered request sent with API key key: its images
@@ -236,6 +242,7 @@ func (e *ImageEstimator) Observe(model, key string, images []domain.ImageInfo, t
 	shares := make([]float64, len(images))
 	known := make([]bool, len(images))
 	var knownSum, guessSum float64
+	guesses := 0
 	for i, img := range images {
 		if v, ok := e.cached(model, img); ok {
 			shares[i], known[i] = v, true
@@ -244,12 +251,17 @@ func (e *ImageEstimator) Observe(model, key string, images []domain.ImageInfo, t
 		}
 		shares[i], _ = e.estimateOne(model, key, m, img)
 		guessSum += shares[i]
+		guesses++
 	}
 	total := float64(tokens)
 	if rest := total - knownSum; guessSum > 0 && rest > 0 {
 		// The remembered images are exact: the others share the rest.
 		for i := range shares {
-			if !known[i] {
+			switch {
+			case known[i]:
+			case guesses == 1:
+				shares[i] = rest // exact: rest*x/x is not always rest in float64
+			default:
 				shares[i] = rest * shares[i] / guessSum
 			}
 		}

@@ -4,7 +4,9 @@
 package tokenizer_test
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"testing"
 
 	"hivenet_router/internal/domain"
@@ -12,6 +14,19 @@ import (
 )
 
 func img(w, h int) domain.ImageInfo { return domain.ImageInfo{Width: w, Height: h} }
+
+// sizes returns truth's image sizes smallest first, so a test that learns
+// them does so in the same order on every run.
+func sizes(truth map[domain.ImageInfo]int) []domain.ImageInfo {
+	out := make([]domain.ImageInfo, 0, len(truth))
+	for s := range truth {
+		out = append(out, s)
+	}
+	slices.SortFunc(out, func(a, b domain.ImageInfo) int {
+		return cmp.Or(cmp.Compare(a.Width*a.Height, b.Width*b.Height), cmp.Compare(a.Width, b.Width))
+	})
+	return out
+}
 
 // url is an image of unknown size with an identity, as given by URL.
 func url(id uint64) domain.ImageInfo { return domain.ImageInfo{ID: id} }
@@ -53,10 +68,11 @@ func TestImageEstimator_Default(t *testing.T) {
 func TestImageEstimator_LearnsEachKindOfModel(t *testing.T) {
 	for name, truth := range map[string]map[domain.ImageInfo]int{"qwen2.5-vl": qwen25VL, "internvl3": internVL3, "llava-1.5": llava15} {
 		e := tokenizer.NewImageEstimator(1024)
-		for size, tokens := range truth {
-			e.Observe(name, "k", []domain.ImageInfo{size}, tokens)
+		for _, size := range sizes(truth) {
+			e.Observe(name, "k", []domain.ImageInfo{size}, truth[size])
 		}
-		for size, tokens := range truth {
+		for _, size := range sizes(truth) {
+			tokens := truth[size]
 			if p, u := e.Estimate(name, "k", []domain.ImageInfo{size}); p != tokens || u != tokens {
 				t.Errorf("%s %v: (%d, %d), want %d", name, size, p, u, tokens)
 			}

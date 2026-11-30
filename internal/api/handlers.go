@@ -1436,7 +1436,10 @@ func (h *Handlers) learnInputTokens(req *domain.ChatRequest, pending *domain.Pen
 	if h.imageEstimator == nil {
 		return
 	}
-	imageTokens := promptTokens - h.estimatePromptTokens(req)
+	// The text's estimate made at admission, not a new one: the shared
+	// estimator may have moved since, and the images were charged against
+	// that one.
+	imageTokens := promptTokens - (pending.EstimatedInputTokens - pending.EstimatedImageTokens)
 	if imageTokens <= 0 {
 		return
 	}
