@@ -59,6 +59,10 @@ type ChatRequest struct {
 	HttpHeaders http.Header `json:"-"`
 	// RawBytes holds the original request body bytes for seamless forwarding to the backend engine.
 	RawBytes []byte `json:"-"`
+
+	// images caches ImageInfos: the sizes of the request's images, read once.
+	images     []ImageInfo
+	imagesRead bool
 }
 
 type ChatCompletionMessage struct {
@@ -102,6 +106,7 @@ type ContentPart struct {
 	Text       string            `json:"text,omitempty"`        // If type is "text"
 	ImageURL   *ImageURLConfig   `json:"image_url,omitempty"`   // If type is "image_url"
 	InputAudio *InputAudioConfig `json:"input_audio,omitempty"` // If type is "input_audio"
+	Source     *ImageSource      `json:"source,omitempty"`      // If type is "image" (Anthropic): base64 data or a URL
 }
 
 type ImageURLConfig struct {
@@ -136,6 +141,10 @@ type ChatResponse struct {
 	HttpHeaders http.Header   `json:"-"`
 	RawBytes    []byte        `json:"-"`
 	Body        io.ReadCloser `json:"-"` // non-nil for streaming responses; handler must Close
+	// UsageEstimated reports that Usage of an embedding or rerank response is
+	// the router's estimate: the backend reported no usage, or one not in
+	// tokens.
+	UsageEstimated bool `json:"-"`
 }
 
 // providerProcessedByPrefix marks a response served by a cloud provider
