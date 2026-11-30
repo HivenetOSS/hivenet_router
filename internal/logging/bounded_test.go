@@ -334,10 +334,6 @@ func TestBoundedLosslessReadyGate(t *testing.T) {
 	_ = b.Close()
 }
 
-type errorWriter struct{ err error }
-
-func (e errorWriter) Write(p []byte) (int, error) { return 0, e.err }
-
 var errTestWriter = errValue{msg: "sink gone"}
 
 type errValue struct{ msg string }

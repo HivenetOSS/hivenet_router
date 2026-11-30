@@ -45,7 +45,7 @@ func (goLogSink) Sync() error {
 	w := zapSinkWriter
 	zapSinkMu.Unlock()
 	if w != nil {
-		w.Sync()
+		_ = w.Sync()
 	}
 	return nil
 }

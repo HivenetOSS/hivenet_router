@@ -183,7 +183,7 @@ func SyncAuditLog() {
 // (the e2e log-isolation tests do).
 func SyncAuditQueue() {
 	if w := auditBounded.Load(); w != nil {
-		w.Sync()
+		_ = w.Sync()
 	}
 }
 

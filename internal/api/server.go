@@ -51,7 +51,7 @@ var accessLogSink = func() *bounded.BoundedWriter {
 // (the e2e log-isolation tests do).
 func SyncAccessLog() {
 	if w := lastAccessWriter.Load(); w != nil {
-		w.Sync()
+		_ = w.Sync()
 	}
 }
 
