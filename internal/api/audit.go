@@ -105,12 +105,13 @@ func newAuditLogger() *zap.Logger {
 // Retained so SyncAuditLog can flush pending kernel buffers and release the file descriptor.
 var auditLogFile *os.File
 
-// auditBounded is the bounded, non-blocking writer the audit logger writes
-// to: when the container's stdout stops draining (a storage hang
-// can stall the drain, and operator deployments point AUDIT_LOG_PATH at
-// /dev/stdout), audit lines are dropped (counted via DroppedLines) instead
-// of blocking the request goroutine that wrote them.
-var auditBounded *logging.BoundedWriter
+// auditBounded is the bounded writer the audit logger writes to. It is
+// LOSSLESS: the audit line is the only durable per-request record of tenant,
+// key and token counts, so it is never dropped. When its drain cannot keep
+// up, AuditMiddleware fails closed (503) instead of serving requests that
+// would not be recorded. The pointer is atomic because SyncAuditQueue and
+// AuditReady may read it while openAuditFile (once) writes it.
+var auditBounded atomic.Pointer[logging.BoundedWriter]
 
 // openAuditFile opens (or creates) the audit log file for append, owner-only
 // (logger.OpenOwnerOnly). Path is read from HIVENET_ROUTER_AUDIT_LOG_PATH;
@@ -140,10 +141,12 @@ func openAuditFile() zapcore.WriteSyncer {
 		auditLogFile = f
 		sink = f
 	}
-	auditBounded = logging.NewBounded(sink, logging.DefaultQueueSize)
+	w := logging.NewBoundedLossless(sink, logging.DefaultQueueSize)
+	auditBounded.Store(w)
+	logging.Register("audit", w)
 	// zapcore.Lock wraps the bounded writer with a mutex so concurrent
 	// goroutines don't interleave lines.
-	return zapcore.Lock(zapcore.AddSync(auditBounded))
+	return zapcore.Lock(zapcore.AddSync(w))
 }
 
 // SyncAuditLog flushes any pending audit log entries and closes the underlying file.
@@ -156,11 +159,13 @@ func SyncAuditLog() {
 	if !auditOpened.Load() {
 		return
 	}
-	// Drain the bounded audit queue first, bounded by closeFlushTimeout:
-	// a stalled drain must not hang shutdown.
-	if auditBounded != nil {
-		_ = auditBounded.Close()
+	// Drain the bounded audit queue first (bounded by closeFlushTimeout, so a
+	// stalled sink cannot hang shutdown; anything still queued is counted).
+	if w := auditBounded.Load(); w != nil {
+		_ = w.Close()
 	}
+	// Sync now drains and fsyncs the underlying file, restoring the fsync that
+	// wrapping the sink in a bounded writer would otherwise lose.
 	_ = auditLogger().Sync()
 	if auditLogFile != nil {
 		_ = auditLogFile.Close()
@@ -173,9 +178,22 @@ func SyncAuditLog() {
 // Call it after a batch of requests and before reading the audit file
 // (the e2e log-isolation tests do).
 func SyncAuditQueue() {
-	if auditBounded != nil {
-		auditBounded.Sync()
+	if w := auditBounded.Load(); w != nil {
+		w.Sync()
 	}
+}
+
+// AuditReady reports whether the audit pipeline can accept another line
+// without risking a loss. When it cannot, AuditMiddleware rejects new
+// requests with 503 rather than serving them without an audit record.
+func AuditReady() bool {
+	if !auditOpened.Load() {
+		// The logger opens lazily on the first audited request; the file
+		// fallback still yields a writer, so allow that first request.
+		return true
+	}
+	w := auditBounded.Load()
+	return w == nil || w.Ready()
 }
 
 // AuditMiddleware emits one JSON audit line per HTTP request after the response is sent.
@@ -190,6 +208,18 @@ func AuditMiddleware() gin.HandlerFunc {
 		// tenant/model/inference value; would generate false error entries (204 != 200).
 		if c.Request.URL.Path == "/health" || c.Request.Method == http.MethodOptions {
 			c.Next()
+			return
+		}
+
+		// Fail closed when the audit sink cannot keep up: the audit line is the
+		// only durable per-request record, so an unrecordable request must not
+		// be served. /health is registered before this middleware and stays
+		// available; the 503 itself is not audited (no work was done).
+		if !AuditReady() {
+			c.Header("Retry-After", "1")
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error": gin.H{"message": "audit log unavailable, retry shortly", "type": "service_unavailable"},
+			})
 			return
 		}
 

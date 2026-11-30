@@ -18,7 +18,6 @@ package main
 import (
 	"context"
 	"flag"
-	stdlog "log"
 	"os"
 	"os/signal"
 	"strings"
@@ -30,7 +29,6 @@ import (
 	"hivenet_router/internal/api"
 	"hivenet_router/internal/config"
 	"hivenet_router/internal/logger"
-	bounded "hivenet_router/internal/logging"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/router"
 	"hivenet_router/internal/tracing"
@@ -45,12 +43,10 @@ func main() {
 		return
 	}
 
+	// Setup routes go-log and the stdlib log through bounded, non-blocking
+	// writers: a stalled container log drain drops (and counts) lines instead
+	// of blocking a request goroutine.
 	logger.Setup(nil)
-
-	// Third-party log output (the otel exporter's error lines and
-	// any stdlib log call) writes to stderr through the default writer.
-	// Bound it so a stalled container log drain can never block a log call.
-	stdlog.SetOutput(bounded.NewBounded(os.Stderr, bounded.DefaultQueueSize))
 
 	// Load configuration: env vars first (via LoadFromEnv), then CLI flags override below.
 	// This establishes the precedence chain: CLI flag > env var > built-in default.
@@ -462,6 +458,7 @@ func main() {
 		log.Info("Received shutdown signal...")
 		r.Close()
 		api.SyncAuditLog()
+		logger.Close()
 		os.Exit(0)
 	}()
 

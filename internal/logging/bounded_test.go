@@ -155,26 +155,165 @@ func TestBoundedWriteAfterClose(t *testing.T) {
 	}
 }
 
-// TestBoundedUnderlyingErrorDrops: when the underlying writer errors
-// (EPIPE, closed fd), the drain counts the rest of the queue as dropped
-// and exits without blocking the process.
-func TestBoundedUnderlyingErrorDrops(t *testing.T) {
-	errWriter := errorWriter{err: errTestWriter}
-	b := NewBounded(errWriter, 8)
-	for i := 0; i < 10; i++ {
+// flakyWriter errors the first write, then records every later line. It
+// pins the "one transient error must not kill the log" contract.
+type flakyWriter struct {
+	mu    sync.Mutex
+	errs  int
+	lines []string
+}
+
+func (w *flakyWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.errs == 0 {
+		w.errs++
+		return 0, errTestWriter
+	}
+	w.lines = append(w.lines, string(p))
+	return len(p), nil
+}
+
+func (w *flakyWriter) written() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.lines...)
+}
+
+// TestBoundedTransientErrorKeepsWriting: a single sink error (ENOSPC/EIO)
+// must not silently kill the log for the rest of the process. The failed
+// line is counted and the next lines are still written.
+func TestBoundedTransientErrorKeepsWriting(t *testing.T) {
+	underlying := &flakyWriter{}
+	b := NewBounded(underlying, 64)
+	const n = 20
+	for i := 0; i < n; i++ {
 		if _, err := b.Write([]byte("line\n")); err != nil {
 			t.Fatalf("Write %d: %v", i, err)
 		}
 	}
-	// The drain should observe the error and exit; give it a beat, then
-	// Close must return promptly (the drain goroutine is already gone or
-	// about to finish).
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if b.DroppedLines() < 1 {
-		t.Fatalf("DroppedLines = %d, want >= 1 (error path must count drops)", b.DroppedLines())
+	got := underlying.written()
+	if len(got) != n-1 {
+		t.Fatalf("underlying wrote %d lines after one transient error, want %d — the log died on the error", len(got), n-1)
 	}
+	if b.WriteErrors() != 1 {
+		t.Fatalf("WriteErrors = %d, want 1", b.WriteErrors())
+	}
+	if b.DroppedLines() != 1 {
+		t.Fatalf("DroppedLines = %d, want 1 (the errored line)", b.DroppedLines())
+	}
+}
+
+// TestBoundedWriteCloseRace: Close can run while writers are still serving
+// (shutdown closes the audit queue while the HTTP server may still answer).
+// A racing Write must neither panic ("send on closed channel") nor block.
+func TestBoundedWriteCloseRace(t *testing.T) {
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	b := NewBounded(&syncWriter{mu: &mu, buf: &buf}, 16)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 500; j++ {
+				_, _ = b.Write([]byte("race line\n"))
+			}
+		}()
+	}
+	// Close in the middle of the writes (multiple times, to pin idempotence).
+	time.Sleep(time.Millisecond)
+	_ = b.Close()
+	_ = b.Close()
+	wg.Wait()
+}
+
+// TestBoundedByteBudget: the queue is bounded by bytes as well as lines, so
+// a sink fed arbitrary payloads cannot grow the heap without bound.
+func TestBoundedByteBudget(t *testing.T) {
+	underlying := newBlockingWriter()
+	b := newBounded(underlying, 1000, 1024, false)
+	defer underlying.releaseForever()
+
+	line := make([]byte, 512)
+	for i := 0; i < 100; i++ {
+		if _, err := b.Write(line); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+	}
+	if b.DroppedLines() == 0 {
+		t.Fatal("DroppedLines = 0 with a 1024-byte budget and 50 KiB written — the byte budget is not enforced")
+	}
+	if q := b.queuedBytes.Load(); q > 1024 {
+		t.Fatalf("queuedBytes = %d, want <= 1024 (byte budget)", q)
+	}
+}
+
+// TestBoundedLosslessNeverDrops: the audit writer blocks while its queue is
+// full and keeps every line; it never drops one.
+func TestBoundedLosslessNeverDrops(t *testing.T) {
+	underlying := newBlockingWriter()
+	b := NewBoundedLossless(underlying, 2)
+
+	const n = 4
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < n; i++ {
+			if _, err := b.Write([]byte("audit line\n")); err != nil {
+				t.Errorf("Write %d: %v", i, err)
+			}
+		}
+	}()
+
+	// Queue 2 + one in the blocked drain: the 4th write must be blocked
+	// until the drain recovers.
+	select {
+	case <-done:
+		t.Fatal("lossless Write did not block on a full queue — it would have to drop")
+	case <-time.After(100 * time.Millisecond):
+	}
+	underlying.releaseForever()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("lossless writer did not drain after the sink recovered")
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if b.DroppedLines() != 0 {
+		t.Fatalf("DroppedLines = %d, want 0 (lossless writer must never drop)", b.DroppedLines())
+	}
+	if got := len(underlying.lines()); got != n {
+		t.Fatalf("underlying received %d lines, want %d", got, n)
+	}
+}
+
+// TestBoundedLosslessReadyGate: while the lossless queue fills, Ready turns
+// false, which is what the audit admission gate uses to reject new requests.
+func TestBoundedLosslessReadyGate(t *testing.T) {
+	underlying := newBlockingWriter()
+	b := NewBoundedLossless(underlying, 4)
+	defer underlying.releaseForever()
+
+	if !b.Ready() {
+		t.Fatal("a fresh lossless writer is not ready")
+	}
+	// One line parks in the drain; three fill the queue to the 3/4 gate.
+	for i := 0; i < 4; i++ {
+		if _, err := b.Write([]byte("x")); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+	}
+	if b.Ready() {
+		t.Fatalf("Ready = true at %d/%d queued lines, want false once the gate threshold is crossed", b.QueuedLines(), b.Capacity())
+	}
+	_ = b.Close()
 }
 
 type errorWriter struct{ err error }

@@ -5,7 +5,6 @@ package api
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"sync/atomic"
 
@@ -22,7 +21,7 @@ var log = logging.Logger("api")
 
 // lastAccessWriter is the bounded writer the most recent NewServer built
 // its access logger with, so SyncAccessLog can drain it before a test
-// reads the access log.
+// reads the access log. Each Server also owns its writer and closes it.
 var lastAccessWriter atomic.Pointer[bounded.BoundedWriter]
 
 // accessLogSink returns the io.Writer the gin access logger writes to.
@@ -35,8 +34,9 @@ var lastAccessWriter atomic.Pointer[bounded.BoundedWriter]
 // gin.DefaultWriter rather than os.Stdout so tests that redirect it
 // (the e2e log-isolation suite writes access.log through it) keep working.
 // Tests may also swap the sink itself to install a stalled underlying.
-var accessLogSink = func() io.Writer {
+var accessLogSink = func() *bounded.BoundedWriter {
 	w := bounded.NewBounded(gin.DefaultWriter, bounded.DefaultQueueSize)
+	bounded.Register("access", w)
 	lastAccessWriter.Store(w)
 	return w
 }
@@ -93,6 +93,10 @@ type Server struct {
 	// maxRequestBytes caps request body size on /v1/* inference endpoints.
 	// <= 0 disables the limit. See BodyLimitMiddleware.
 	maxRequestBytes int64
+
+	// accessLogWriter is this server's bounded access-log writer. It owns the
+	// drain goroutine, so Close stops it (instead of leaking one per Server).
+	accessLogWriter *bounded.BoundedWriter
 }
 
 // NewServer creates a new HTTP server (Follows a "constructor" pattern).
@@ -126,6 +130,7 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	//   3. LoggerWithFormatter  — logs method/path/status; Authorization header excluded
 	//   4. RecoveryMiddleware   — converts panics to 500 responses
 	//   5. CORSMiddleware       — sets CORS headers
+	accessLog := accessLogSink()
 	engine.Use(
 		otelgin.Middleware("hivenet-router"),
 		REDMiddleware(m),
@@ -137,7 +142,7 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 		// drain drops lines instead of blocking the request that produced them.
 		gin.LoggerWithConfig(gin.LoggerConfig{
 			Formatter: AccessLogFormatter,
-			Output:    accessLogSink(),
+			Output:    accessLog,
 		}),
 		RecoveryMiddleware(),
 		CORSMiddleware(),
@@ -154,6 +159,7 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 		routerMetrics:     m,
 		healthyAgentCount: healthyAgentCount,
 		maxRequestBytes:   maxRequestBytes,
+		accessLogWriter:   accessLog,
 	}
 
 	// Register all HTTP routes/endpoints (Keep routing logic separate from startup).
@@ -322,6 +328,14 @@ func (s *Server) registerRoutes() {
 		// Both answer 501 unless cross-site redirect is enabled (HIVENET_ROUTER_SITE_ID).
 		admin.GET("/sibling-map", s.handlers.GetSiblingMap)
 		admin.POST("/sibling-map", s.handlers.ReplaceSiblingMap)
+	}
+}
+
+// Close stops the server's bounded access-log drain goroutine. Call it on
+// shutdown (the HTTP server itself is stopped by the process exiting).
+func (s *Server) Close() {
+	if s.accessLogWriter != nil {
+		_ = s.accessLogWriter.Close()
 	}
 }
 

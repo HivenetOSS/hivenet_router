@@ -25,6 +25,7 @@ import (
 	"hivenet_router/internal/cachesalt"
 	"hivenet_router/internal/config"
 	"hivenet_router/internal/domain"
+	boundedlog "hivenet_router/internal/logging"
 	"hivenet_router/internal/metrics"
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/prefixindex"
@@ -186,6 +187,10 @@ type Router struct {
 
 	// processorCancel stops the request processor goroutine on shutdown.
 	processorCancel context.CancelFunc
+
+	// apiServer is the HTTP server, retained so Close can stop its bounded
+	// access-log drain goroutine.
+	apiServer *api.Server
 
 	// policyDirHashes holds the sha256 of each file last loaded from cfg.PolicyModelDir.
 	// Written once at startup and then only inside the single watchPolicyReload goroutine,
@@ -419,6 +424,9 @@ func New(cfg *config.Config) (*Router, error) {
 	registrationNotifier := NewRegistrationNotifier()
 	requestQueue := make(chan *domain.PendingRequest, cfg.QueueSize)
 	routerMetrics := metrics.NewRouterMetrics()
+	// Export the bounded log writers' drop/error/readiness counters
+	// (including the audit readiness used as an admission gate).
+	routerMetrics.Register(boundedlog.NewCollector())
 	counters := metrics.NewUniversalCounterStore(store, routerMetrics)
 	hardwareStore := metrics.NewHardwareStore(store, routerMetrics)
 	enginePunctualStore := metrics.NewEnginePunctualStore(store, routerMetrics)
@@ -894,6 +902,13 @@ func (r *Router) Close() error {
 		log.Warnf("closing semantic decision log: %v", err)
 	}
 
+	// 5b. Stop the HTTP server's bounded access-log drain goroutine. The HTTP
+	// server itself is stopped by the process exiting; closing the writer
+	// here stops its goroutine and flushes what it can.
+	if r.apiServer != nil {
+		r.apiServer.Close()
+	}
+
 	// 6. Close the dynamic key store (nil-safe; stops its background retry).
 	//    Admin mutations still arriving are applied in memory and answered 503.
 	if r.keyRegistry != nil {
@@ -990,6 +1005,7 @@ func (r *Router) startHTTPServer() {
 		HideAgentIdentity:     r.cfg.HideAgentIdentity,
 	})
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
+	r.apiServer = server
 	if err := server.Start(); err != nil {
 		log.Errorf("HTTP server error: %v", err)
 	}

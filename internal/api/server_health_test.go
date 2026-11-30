@@ -16,7 +16,6 @@ package api
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -54,7 +53,7 @@ func TestHealthSurvivesStalledLogWriter(t *testing.T) {
 	w := &stalledLogWriter{unblock: make(chan struct{})}
 	var sink *bounded.BoundedWriter
 	origSink := accessLogSink
-	accessLogSink = func() io.Writer {
+	accessLogSink = func() *bounded.BoundedWriter {
 		sink = bounded.NewBounded(w, 4)
 		return sink
 	}
@@ -133,4 +132,49 @@ func TestHealthSurvivesStalledLogWriter(t *testing.T) {
 
 	// Release the drain and let the bounded writer flush the queued lines.
 	unblock()
+}
+
+// TestAuditGateRejectsWhenAuditSinkStalled pins the audit no-loss contract's
+// admission gate: when the audit sink cannot keep up, the router rejects new
+// requests with 503 instead of serving them without an audit record, while
+// /health (registered before the middleware) keeps answering.
+func TestAuditGateRejectsWhenAuditSinkStalled(t *testing.T) {
+	origOpened := auditOpened.Load()
+	origWriter := auditBounded.Load()
+	defer func() {
+		auditOpened.Store(origOpened)
+		auditBounded.Store(origWriter)
+	}()
+
+	stalled := &stalledLogWriter{unblock: make(chan struct{})}
+	w := bounded.NewBoundedLossless(stalled, 4)
+	defer func() {
+		close(stalled.unblock)
+		_ = w.Close()
+	}()
+	auditOpened.Store(true)
+	auditBounded.Store(w)
+	// One line parks in the drain, three fill the queue past the gate.
+	for i := 0; i < 4; i++ {
+		if _, err := w.Write([]byte("x")); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+	}
+	if w.Ready() {
+		t.Fatalf("audit writer still Ready with %d/%d queued — the gate would not fire", w.QueuedLines(), w.Capacity())
+	}
+
+	srv := NewServer(&Handlers{}, "0", nil, nil, nil, metrics.NewRouterMetrics(), nil, 0)
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/nonexistent", nil))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d with the audit sink stalled, want 503 (fail closed, do not serve unrecorded requests)", rr.Code)
+	}
+
+	// /health is registered before the audit middleware and must stay up.
+	hrr := httptest.NewRecorder()
+	srv.ServeHTTP(hrr, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if hrr.Code != http.StatusOK {
+		t.Fatalf("GET /health = %d with the audit sink stalled, want 200", hrr.Code)
+	}
 }
