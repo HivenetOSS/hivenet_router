@@ -62,10 +62,13 @@ func TestMarkUnhealthyIfStale(t *testing.T) {
 
 	t.Run("heartbeat that refreshed LastSeen is not clobbered", func(t *testing.T) {
 		a := NewAgent("p", AgentMetadata{}, "tok")
-		// The scan saw a stale snapshot, but a heartbeat landed first and
-		// refreshed LastSeen. The flip must observe the fresh timestamp and
-		// leave the agent healthy.
+		// The scan took a stale snapshot...
+		a.Lock()
+		a.LastSeen = time.Now().Add(-time.Second)
+		a.Unlock()
+		// ...but a heartbeat landed before the flip and refreshed LastSeen.
 		a.UpdateLastSeen()
+
 		stale, wasHealthy, _ := a.MarkUnhealthyIfStale(staleAfter)
 		if stale {
 			t.Fatal("clobbered a heartbeat that refreshed LastSeen")

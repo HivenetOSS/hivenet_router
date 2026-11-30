@@ -164,8 +164,9 @@ type Router struct {
 	enginePunctual *metrics.EnginePunctualStore
 	// registrationNotifier broadcasts settled agent-registration deltas to
 	// every live SSE subscriber on /admin/registration-stream.
-	// Fired from handleAgentRegister, the libp2p DisconnectedF notifier, and
-	// the heartbeat-timeout reaper.
+	// Fired from handleAgentRegister, the libp2p DisconnectedF notifier, the
+	// heartbeat handler (recovery "registered" and backend-unhealthy
+	// "unregistered"), and the heartbeat-timeout reaper.
 	registrationNotifier *RegistrationNotifier
 
 	// Request queue
@@ -1964,13 +1965,49 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 	wasHealthy := a.IsHealthy()
 	prevBackendHealthy := a.SetBackendHealthy(payload.BackendHealthy)
 	a.SetHealthy(payload.BackendHealthy)
+	// Publish the registration event for the transition while still holding
+	// connHealthMu so it cannot overtake an "unregistered" from the
+	// healthMonitor or the disconnect handler (both publish under the same
+	// lock). Without this ordering, a heartbeat landing between the
+	// healthMonitor's flip and its publish would mark the agent healthy and
+	// publish "registered" first, then the late "unregistered" would leave a
+	// serving replica marked lost.
+	if r.registrationNotifier != nil {
+		switch {
+		case payload.BackendHealthy && !wasHealthy:
+			// A stalled agent resuming on the same connection (or a reconnect
+			// that heartbeats on the old session) produces no "registered"
+			// otherwise, so a watcher that stamped the replica lost stays
+			// wrong until the next snapshot. Payload matches /register's.
+			r.registrationNotifier.Publish(domain.RegistrationEvent{
+				EventType:    domain.RegistrationRegistered,
+				DeploymentID: a.Metadata.DeploymentID,
+				ReplicaID:    a.Metadata.ReplicaID,
+				AgentID:      peerIDStr,
+				Timestamp:    time.Now().UTC(),
+			})
+		case !payload.BackendHealthy && prevBackendHealthy:
+			// Symmetric to the recovery "registered": a backend going
+			// unhealthy takes the agent out of the routing pool, so tell the
+			// watcher now instead of leaving it to the snapshot. The
+			// watcher's debounce collapses this with the healthMonitor's
+			// later missed-heartbeat event.
+			r.registrationNotifier.Publish(domain.RegistrationEvent{
+				EventType:    domain.RegistrationUnregistered,
+				DeploymentID: a.Metadata.DeploymentID,
+				ReplicaID:    a.Metadata.ReplicaID,
+				AgentID:      peerIDStr,
+				Timestamp:    time.Now().UTC(),
+			})
+		}
+	}
 	if err := r.storage.UpdateAgentStatus(session.PeerID, payload.BackendHealthy, time.Now()); err != nil {
 		log.Warnf("handleAgentHeartbeat: storage update failed for %s: %v", peerIDStr, err)
 	}
 	r.metrics.AgentHealthUpdated(peerIDStr, region, engine, model, capacity, organization, machine, payload.BackendHealthy)
-	// Only the health change above is ordered with a disconnect; the rest
-	// runs outside the lock, so heartbeats of different agents and
-	// disconnects do not wait for each other.
+	// Only the health change and its registration event are ordered with a
+	// disconnect; the rest runs outside the lock, so heartbeats of different
+	// agents and disconnects do not wait for each other.
 	r.connHealthMu.Unlock()
 
 	if payload.BackendHealthy {
@@ -1978,24 +2015,6 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 			// The agent is usable again without registering again: its slots
 			// are new capacity, and a model held at zero may now be awake.
 			r.agentJoined()
-			// When the agent was out of the pool (wasHealthy false), a
-			// recovery that does not go through /register — a stalled agent
-			// resuming on the same connection, or a reconnect that heartbeats
-			// on the old session — produces no "registered" event otherwise.
-			// A watcher that stamped the replica lost on the healthMonitor's
-			// "unregistered" would stay wrong until the next snapshot, so
-			// publish the symmetric event here. Payload matches /register's;
-			// a redundant "registered" for a backend flap is collapsed by the
-			// watcher's debounce, the same way duplicate "unregistered" is.
-			if !wasHealthy && r.registrationNotifier != nil {
-				r.registrationNotifier.Publish(domain.RegistrationEvent{
-					EventType:    domain.RegistrationRegistered,
-					DeploymentID: a.Metadata.DeploymentID,
-					ReplicaID:    a.Metadata.ReplicaID,
-					AgentID:      peerIDStr,
-					Timestamp:    time.Now().UTC(),
-				})
-			}
 			r.executor.BroadcastCapacity(domain.PoolKey(model, session.Metadata.ReservedFor))
 			if r.wake != nil && session.Metadata.ReservedFor == domain.SharedPool {
 				r.wake.Wake(model) // held requests are the shared pool's only
@@ -2075,7 +2094,10 @@ func (r *Router) agentDisconnected(peerID peer.ID) {
 		}
 		log.Infof("Agent %s disconnected — out of the routing pool until it reconnects", peerID.String()[:8])
 	}
-	r.connHealthMu.Unlock()
+	// Publish under connHealthMu, like the heartbeat's "registered": otherwise
+	// a heartbeat on a new connection could publish "registered" between the
+	// flip above and this publish, and this late "unregistered" would leave a
+	// connected agent marked lost.
 	if r.registrationNotifier != nil {
 		r.registrationNotifier.Publish(domain.RegistrationEvent{
 			EventType:    domain.RegistrationUnregistered,
@@ -2085,6 +2107,7 @@ func (r *Router) agentDisconnected(peerID peer.ID) {
 			Timestamp:    time.Now().UTC(),
 		})
 	}
+	r.connHealthMu.Unlock()
 }
 
 // installAgent puts a newly registered agent in the registry and reports
@@ -2205,6 +2228,7 @@ func (r *Router) healthMonitor(ctx context.Context) {
 	log.Infof("Health monitor started (check every %v, unhealthy after %v, remove after %v)",
 		r.cfg.HealthCheckInterval, r.cfg.UnhealthyAfter, r.cfg.RemoveAfter)
 
+	var lastTick time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -2212,22 +2236,50 @@ func (r *Router) healthMonitor(ctx context.Context) {
 		case <-ticker.C:
 		}
 
+		now := time.Now()
 		var toRemove []peer.ID
 
-		// Read-only pass: mark unhealthy and collect dead agents.
-		// Unregister must NOT be called here — ForEach holds RLock and
-		// Unregister acquires write Lock, which deadlocks the same goroutine
-		// and causes Go's RWMutex to block all subsequent readers too.
-		r.agents.ForEach(func(id peer.ID, agent *domain.Agent) {
+		// Read-only pass: mark unhealthy and collect dead agents. Unregister must
+		// NOT be called here — the removal runs after this pass.
+		//
+		// The registry is snapshotted first: the flip, its event and the status
+		// write happen under connHealthMu (so they cannot race a heartbeat's
+		// recovery "registered"), and holding the registry's RLock while waiting
+		// for connHealthMu would invert the lock order with installAgent, which
+		// takes connHealthMu and then the registry write lock.
+		//
+		// A router-side stall (GC, CPU starvation) leaves a long gap between
+		// ticks, so the first tick after it resumes can run before the queued
+		// heartbeats are handled: every agent then looks stale and the whole
+		// fleet would flap to lost. Skip the publish on a late tick; the queued
+		// heartbeats recover the agents (and their health metrics) without a
+		// spurious "unregistered" burst the watcher would have to undo.
+		late := !lastTick.IsZero() && now.Sub(lastTick) > 2*r.cfg.HealthCheckInterval
+		lastTick = now
+		for _, agent := range r.agents.List() {
+			id := agent.ID
+
+			r.connHealthMu.Lock()
+			// The snapshot above was taken without the registry lock. A
+			// re-registration of the same peer replaces its *Agent (and holds
+			// connHealthMu while doing so), so acting on the stale pointer would
+			// flip and publish for an agent that already registered again. Skip
+			// when the registry no longer holds this pointer; the fresh agent has
+			// a fresh LastSeen and is handled on a later tick.
+			if r.agents.Get(id) != agent {
+				r.connHealthMu.Unlock()
+				continue
+			}
 			// Flip to unhealthy atomically and re-check LastSeen under the
 			// agent's own lock: a heartbeat may have refreshed LastSeen (and
-			// re-marked the agent healthy) after this scan began. Acting on the
-			// stale snapshot would clobber that heartbeat and publish an
+			// re-marked the agent healthy) after the snapshot was taken. Acting
+			// on the stale snapshot would clobber that heartbeat and publish an
 			// "unregistered" for a live agent. MarkUnhealthyIfStale reports
 			// stale=false in that case, so we leave the agent alone.
 			stale, wasHealthy, lastSeen := agent.MarkUnhealthyIfStale(r.cfg.UnhealthyAfter)
 			if !stale {
-				return
+				r.connHealthMu.Unlock()
+				continue
 			}
 			// Only count and log on the healthy→unhealthy transition.
 			if wasHealthy {
@@ -2242,7 +2294,7 @@ func (r *Router) healthMonitor(ctx context.Context) {
 				// Same event shape as the disconnect handler's and the
 				// reaper's; the watcher's debounce collapses the duplicates
 				// a clean disconnect produces when several emitters fire.
-				if r.registrationNotifier != nil {
+				if !late && r.registrationNotifier != nil {
 					r.registrationNotifier.Publish(domain.RegistrationEvent{
 						EventType:    domain.RegistrationUnregistered,
 						DeploymentID: agent.Metadata.DeploymentID,
@@ -2259,13 +2311,15 @@ func (r *Router) healthMonitor(ctx context.Context) {
 				id.String(), agent.Metadata.Region, agent.Metadata.Engine, agent.Metadata.Model,
 				strconv.Itoa(agent.Metadata.Capacity), agent.Metadata.Organization, agent.Metadata.Machine, false,
 			)
+			r.connHealthMu.Unlock()
 
 			if time.Since(lastSeen) > r.cfg.RemoveAfter {
 				toRemove = append(toRemove, id)
 			}
-		})
+		}
 
-		// Write pass: remove dead agents after ForEach has released RLock.
+		// Write pass: remove dead agents after the read-only pass released the
+		// per-agent lock and connHealthMu.
 		// RecordDisconnect (called per agent below) already flushes that agent's
 		// counters to diskDB individually — no need to FlushAll here.
 		for _, id := range toRemove {
