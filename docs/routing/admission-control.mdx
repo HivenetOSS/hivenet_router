@@ -173,6 +173,8 @@ The wait counts toward the request timeout: a request that waited 20 s has 40 s 
 
 `--admission-queue-depth 0` (or `--queue-depth 0` when `--admission-queue-depth` is not set) disables the queue, so every request that does not fit waits only `HIVENET_ROUTER_ADMIT_PARK_TIMEOUT`. With that timeout at `0`, a request outside the queue is rejected at once. The `hivenet_admission_queue_depth` gauge shows the requests waiting in this queue.
 
+With [cross-site redirect](/routing/cross-site-redirect) enabled, a chat request for the shared pool that finds no room waits only 50 ms. If a sibling site that runs the model has room, the router then answers `307` to it instead of queueing the request (the [overload spill](/routing/cross-site-redirect#overload-spill)). With no such sibling, the request waits as described above.
+
 If capacity remains unavailable, the router returns HTTP `429`, sets `Retry-After: 1`, and uses `concurrency_limit_exceeded`:
 
 ```json
