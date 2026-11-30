@@ -1007,6 +1007,11 @@ func (p *RequestProcessor) drainStream(
 	// Cached input: the engine's count only (OpenAI final usage chunk,
 	// Anthropic message_start / message_delta), bounded to the prompt.
 	rawCached, cachedKnown := meter.Cached()
+	// Without an exact prompt count the prompt is the router's estimate: the
+	// engine's cached count cannot be bounded against it, so it is unknown.
+	if !meter.HaveUsage() {
+		cachedKnown = false
+	}
 	cached := 0
 	if cachedKnown {
 		var clamped bool

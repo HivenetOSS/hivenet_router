@@ -25,11 +25,15 @@ func startCacheReportBackend(t *testing.T) *httptest.Server {
 		"cached": `,"prompt_tokens_details":{"cached_tokens":64}`,
 		"none":   ``,
 		"over":   `,"prompt_tokens_details":{"cached_tokens":150}`,
+		"fresh":  `,"prompt_tokens_details":{"cached_tokens":0}`,
 	}
-	anthropicCache := map[string]string{
-		"cached": `,"cache_read_input_tokens":80`,
-		"none":   ``,
-		"over":   `,"cache_read_input_tokens":150`,
+	// The /v1/messages usage as vLLM (v0.24+) and Anthropic report it:
+	// input_tokens EXCLUDES the prompt tokens read from or written to the
+	// cache, so the whole prompt (100) = input + cache_read + cache_creation.
+	anthropicUsage := map[string]string{
+		"cached": `"input_tokens":12,"cache_read_input_tokens":80,"cache_creation_input_tokens":8`,
+		"none":   `"input_tokens":100`,
+		"fresh":  `"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":100`,
 	}
 	caseOf := func(body []byte) string {
 		s := string(body)
@@ -62,17 +66,18 @@ func startCacheReportBackend(t *testing.T) *httptest.Server {
 	})
 	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		cache := anthropicCache[caseOf(body)]
+		usage := anthropicUsage[caseOf(body)]
 		if strings.Contains(string(body), `"stream":true`) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":%q,\"usage\":{\"input_tokens\":100,\"output_tokens\":1%s}}}\n\n", stubModel, cache)
+			fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":%q,\"usage\":{%s,\"output_tokens\":1}}}\n\n", stubModel, usage)
 			fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
-			fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")
+			// vLLM repeats the input fields on message_delta (continuous usage).
+			fmt.Fprintf(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{%s,\"output_tokens\":5}}\n\n", usage)
 			fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"id":"m","type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":5%s}}`, stubModel, cache)
+		fmt.Fprintf(w, `{"id":"m","type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{%s,"output_tokens":5}}`, stubModel, usage)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -106,9 +111,11 @@ func TestCachedInput_AuditAndMetric(t *testing.T) {
 		{"openai non-stream, no cache report", "/v1/chat/completions", "none", false, 0, "unknown"},
 		{"openai stream, no cache report", "/v1/chat/completions", "none", true, 0, "unknown"},
 		{"openai non-stream, cached above the prompt", "/v1/chat/completions", "over", false, 100, "exact"},
-		{"anthropic non-stream, cache_read_input_tokens", "/v1/messages", "cached", false, 80, "exact"},
-		{"anthropic stream, message_start cache_read_input_tokens", "/v1/messages", "cached", true, 80, "exact"},
-		{"anthropic stream, cached above the prompt", "/v1/messages", "over", true, 100, "exact"},
+		{"anthropic non-stream, cache read and write excluded from input_tokens", "/v1/messages", "cached", false, 80, "exact"},
+		{"anthropic stream, cache read and write excluded from input_tokens", "/v1/messages", "cached", true, 80, "exact"},
+		{"anthropic non-stream, fresh prompt written to the cache (input_tokens 0)", "/v1/messages", "fresh", false, 0, "exact"},
+		{"anthropic stream, fresh prompt written to the cache (input_tokens 0)", "/v1/messages", "fresh", true, 0, "exact"},
+		{"anthropic stream, no cache report", "/v1/messages", "none", true, 0, "unknown"},
 	}
 	ids := make([]string, len(cases))
 	var wantSum float64
@@ -154,7 +161,7 @@ func TestCachedInput_AuditAndMetric(t *testing.T) {
 		t.Errorf("hivenet_tenant_cached_input_tokens_total for tenant-cache = %v, want %v", sum["tenant-cache"], wantSum)
 	}
 	clamped, _ := tenantSeries(t, metricsURL, "hivenet_cached_input_clamped_total")
-	if clamped[""] != 2 {
-		t.Errorf("hivenet_cached_input_clamped_total = %v, want 2 (one per count above the prompt)", clamped[""])
+	if clamped[""] != 1 {
+		t.Errorf("hivenet_cached_input_clamped_total = %v, want 1 (the one OpenAI count above the prompt)", clamped[""])
 	}
 }

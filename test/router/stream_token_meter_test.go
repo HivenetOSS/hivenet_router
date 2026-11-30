@@ -325,7 +325,7 @@ func TestMeter_CachedInput(t *testing.T) {
 			`data: [DONE]`,
 		}, 0, false},
 		{"anthropic message_start cache_read_input_tokens", []string{
-			`data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1,"cache_read_input_tokens":80}}}`,
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":20,"output_tokens":1,"cache_read_input_tokens":80}}}`,
 			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
 			`data: {"type":"message_delta","usage":{"output_tokens":5}}`,
 			`data: {"type":"message_stop"}`,
@@ -348,6 +348,41 @@ func TestMeter_CachedInput(t *testing.T) {
 		cached, known := m.Cached()
 		if cached != tc.cached || known != tc.known {
 			t.Errorf("%s: Cached() = %d, %v; want %d, %v", tc.name, cached, known, tc.cached, tc.known)
+		}
+	}
+}
+
+// TestMeter_AnthropicPromptIncludesCache: on /v1/messages input_tokens
+// excludes cache reads and writes (vLLM v0.24+/Anthropic), so the stream's
+// exact prompt is their sum, from message_start or message_delta, and a fresh
+// prompt fully written to the cache (input_tokens 0) is still exact usage.
+func TestMeter_AnthropicPromptIncludesCache(t *testing.T) {
+	req := reqWithPrompt()
+	for _, tc := range []struct {
+		name           string
+		events         []string
+		prompt, cached int
+	}{
+		{"hit in message_start", []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":8,"output_tokens":1,"cache_read_input_tokens":9000,"cache_creation_input_tokens":992}}}`,
+			`data: {"type":"message_delta","usage":{"output_tokens":50}}`,
+			`data: {"type":"message_stop"}`,
+		}, 10000, 9000},
+		{"fresh prompt, input_tokens 0 everywhere", []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":10000}}}`,
+			`data: {"type":"message_delta","usage":{"input_tokens":0,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":10000}}`,
+			`data: {"type":"message_stop"}`,
+		}, 10000, 0},
+	} {
+		m := router.NewSSETokenMeter()
+		for _, e := range tc.events {
+			_, _ = m.Write([]byte(e + "\n\n"))
+		}
+		prompt, completion := m.Tokens(req)
+		cached, _ := m.Cached()
+		if !m.HaveUsage() || prompt != tc.prompt || completion != 50 || cached != tc.cached {
+			t.Errorf("%s: exact %v prompt %d completion %d cached %d; want exact, %d / 50 / %d",
+				tc.name, m.HaveUsage(), prompt, completion, cached, tc.prompt, tc.cached)
 		}
 	}
 }
