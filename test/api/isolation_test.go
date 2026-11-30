@@ -207,7 +207,7 @@ func TestIsolation_TenantFromKeyOnly(t *testing.T) {
 
 // isoPublicRoutes are the only routes outside /v1 and /admin, and the only
 // ones that answer without a credential.
-var isoPublicRoutes = map[string]bool{"GET /health": true}
+var isoPublicRoutes = map[string]bool{"GET /health": true, "GET /ready": true}
 
 // TestIsolation_NoUnclassifiedRoutes: every route is under /v1 (API keys),
 // under /admin (admin keys), or on the short public list. A new root route

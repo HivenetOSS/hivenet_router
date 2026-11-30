@@ -43,6 +43,9 @@ func main() {
 		return
 	}
 
+	// Setup routes go-log and the stdlib log through bounded, non-blocking
+	// writers: a stalled container log drain drops (and counts) lines instead
+	// of blocking a request goroutine.
 	logger.Setup(nil)
 
 	// Load configuration: env vars first (via LoadFromEnv), then CLI flags override below.
@@ -86,6 +89,7 @@ func main() {
 	semanticDecisionLog := flag.String("semantic-decision-log", cfg.SemanticDecisionLog, "Path of a JSONL file recording every semantic alias decision (optional; env: HIVENET_ROUTER_SEMANTIC_DECISION_LOG)")
 	semanticDecisionLogBuffer := flag.Int("semantic-decision-log-buffer", cfg.SemanticDecisionLogBuffer, "Decision records queued before new ones are dropped (env: HIVENET_ROUTER_SEMANTIC_DECISION_LOG_BUFFER)")
 	semanticPinMaxPerKey := flag.Int("semantic-pin-max-per-key", cfg.SemanticPinMaxPerKey, "Max semantic task pins per API key; LRU-evicted beyond (env: HIVENET_ROUTER_SEMANTIC_PIN_MAX_PER_KEY)")
+	imageTokensDefault := flag.Int("image-tokens-default", cfg.ImageTokensDefault, "Token estimate for one image of a model not yet seen answer a request with images; then learned from usage (env: HIVENET_ROUTER_IMAGE_TOKENS_DEFAULT)")
 	maxTriesPerStep := flag.Int("max-tries-per-step", cfg.MaxTriesPerStep, "Default maximum forward attempts per policy step (used when a step does not set max_tries)")
 	defaultQueueDepth := flag.Int("queue-depth", cfg.QueueDepth, "Max concurrent waiters per model in the capacity wait queue; 0 disables the queue")
 	admissionQueueDepth := flag.Int("admission-queue-depth", cfg.AdmissionQueueDepth, "Max requests per model waiting for room in the occupancy budget; 0 disables the queue, -1 uses --queue-depth (env: HIVENET_ROUTER_ADMISSION_QUEUE_DEPTH)")
@@ -96,6 +100,7 @@ func main() {
 	redirectSecretFile := flag.String("redirect-secret-file", "", "Path to file of redirect-token signing secrets, one id:secret per line; the first signs, every line verifies (env: HIVENET_ROUTER_REDIRECT_SECRETS, comma-separated)")
 	redirectTokenTTL := flag.Duration("redirect-token-ttl", cfg.RedirectTokenTTL, "How long a redirect token stays valid (env: HIVENET_ROUTER_REDIRECT_TOKEN_TTL)")
 	redirectAllowedDomains := flag.String("redirect-allowed-domains", cfg.RedirectAllowedDomains, "Comma-separated host suffixes, such as .inference.hivecompute.ai, that every sibling-map URL must end with; required with --site-id (env: HIVENET_ROUTER_REDIRECT_ALLOWED_DOMAINS)")
+	redirectOverloadSpill := flag.Bool("redirect-overload-spill", cfg.RedirectOverloadSpill, "Redirect a request for a model that is full here to a sibling site the sibling map shows warm and not full (env: HIVENET_ROUTER_REDIRECT_OVERLOAD_SPILL)")
 	wakeHoldBudget := flag.Duration("wake-hold-budget", cfg.WakeHoldBudget, "Longest a request is held while a model scaled to zero wakes, when its sibling-map placement has no hold_budget (env: HIVENET_ROUTER_WAKE_HOLD_BUDGET)")
 	wakeHoldMax := flag.Int("wake-hold-max", cfg.WakeHoldMax, "Most requests held per model while it wakes; more get 503 model_waking (env: HIVENET_ROUTER_WAKE_HOLD_MAX)")
 	wakeHoldMaxPerKey := flag.Int("wake-hold-max-per-key", cfg.WakeHoldMaxPerKey, "Most requests held per API key and model while it wakes (env: HIVENET_ROUTER_WAKE_HOLD_MAX_PER_KEY)")
@@ -157,6 +162,7 @@ func main() {
 	}
 	cfg.SemanticPinMax = *semanticPinMax
 	cfg.SemanticPinMaxPerKey = *semanticPinMaxPerKey
+	cfg.ImageTokensDefault = *imageTokensDefault
 	if *semanticDecisionLogBuffer < 1 {
 		log.Fatalf("--semantic-decision-log-buffer must be >= 1")
 	}
@@ -233,6 +239,7 @@ func main() {
 	}
 	cfg.RedirectTokenTTL = *redirectTokenTTL
 	cfg.RedirectAllowedDomains = strings.TrimSpace(*redirectAllowedDomains)
+	cfg.RedirectOverloadSpill = *redirectOverloadSpill
 	switch {
 	case *wakeHoldBudget <= 0:
 		log.Fatalf("--wake-hold-budget must be > 0, got %v", *wakeHoldBudget)
@@ -412,6 +419,7 @@ func main() {
 	if cfg.SiteID != "" {
 		log.Infof("  Site ID:             %s (token TTL %v; sibling map via POST /admin/sibling-map)", cfg.SiteID, cfg.RedirectTokenTTL)
 		log.Infof("  Allowed domains:     %s", cfg.RedirectAllowedDomains)
+		log.Infof("  Overload spill:      %v", cfg.RedirectOverloadSpill)
 		log.Infof("  Hold at zero:        budget %v, at most %d per model / %d per key and model / %d in total, keepalive %v",
 			cfg.WakeHoldBudget, cfg.WakeHoldMax, cfg.WakeHoldMaxPerKey, cfg.WakeHoldMaxTotal, cfg.WakeKeepAlive)
 	} else {
@@ -453,8 +461,23 @@ func main() {
 	go func() {
 		<-sigChan
 		log.Info("Received shutdown signal...")
+		// Report not-ready immediately so a load balancer stops routing here.
+		// Pair this with a preStop sleep (and terminationGracePeriodSeconds >=
+		// 45s) so the endpoint update propagates before the listener closes.
+		api.SetDraining()
+		// Stop accepting requests next and wait for in-flight ones to finish:
+		// their deferred audit write must land before SyncAuditLog closes the
+		// writer. The grace is short on purpose — long-lived SSE streams would
+		// otherwise hold shutdown until the request timeout; after it, the
+		// remaining connections are force-closed and their handlers still run
+		// the deferred audit write.
+		const httpShutdownGrace = 5 * time.Second
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
+		r.ShutdownHTTP(shutdownCtx)
+		cancel()
 		r.Close()
 		api.SyncAuditLog()
+		logger.Close()
 		os.Exit(0)
 	}()
 

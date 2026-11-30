@@ -17,6 +17,7 @@ Use these endpoints to inspect agents, models, storage, and routing state; updat
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Public process liveness |
+| `GET` | `/ready` | Public readiness: `503` while the audit sink cannot keep up |
 | `GET` | `/admin/health` | Router and agent health summary |
 | `GET` | `/admin/routing-table` | Complete live agent state |
 | `GET` | `/admin/registration-stream` | Server-sent event feed of agent registration changes |
@@ -129,7 +130,38 @@ It returns HTTP `200` while the router process is running. It does not report wh
 
 `/health` runs none of the router's HTTP middleware, so a stalled log output cannot delay its response. Its responses carry no `X-Request-ID` or CORS headers, and the probe does not appear in the HTTP server metrics, traces, access log or audit log.
 
-Use it for load balancers, process monitoring, and liveness probes.
+Use `/health` for process monitoring and liveness probes. Use [`/ready`](#readiness) for load-balancer health checks and readiness probes.
+
+## Readiness
+
+```text
+GET /ready
+```
+
+This endpoint does not use admin authentication.
+
+```bash
+curl http://localhost:8080/ready
+```
+
+Response:
+
+```json
+{
+  "status": "ready"
+}
+```
+
+It returns HTTP `200` while the router can serve requests. Like `/health`, it runs none of the router's HTTP middleware and is not audited.
+
+It returns HTTP `503` in two cases:
+
+| Reason | Response body |
+| --- | --- |
+| The process received `SIGTERM` | `{"status": "unready", "reason": "shutting down"}` |
+| The audit log cannot keep up, so the router is rejecting requests | `{"status": "unready", "reason": "audit log unavailable"}` |
+
+For the audit threshold, the recommended probe, `preStop` and `terminationGracePeriodSeconds` settings, and the metrics to alert on, see [Delivery guarantees](/observability/audit-logging#delivery-guarantees).
 
 ## Router health
 
