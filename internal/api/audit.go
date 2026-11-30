@@ -121,6 +121,7 @@ var auditBounded atomic.Pointer[logging.BoundedWriter]
 // The sink is wrapped in a bounded, non-blocking writer: a stalled
 // drain must never hold a request goroutine on a log write.
 func openAuditFile() zapcore.WriteSyncer {
+	auditOpenErr = nil
 	path := os.Getenv("HIVENET_ROUTER_AUDIT_LOG_PATH")
 	if path == "" {
 		path = "/var/log/hivenet-router/audit.jsonl"
@@ -164,10 +165,13 @@ func SyncAuditLog() {
 	if w := auditBounded.Load(); w != nil {
 		_ = w.Close()
 	}
-	// Sync now drains and fsyncs the underlying file, restoring the fsync that
-	// wrapping the sink in a bounded writer would otherwise lose.
+	// BoundedWriter implements zapcore.WriteSyncer, so this drains the queue
+	// and fsyncs the underlying file instead of being replaced by AddSync's
+	// no-op Sync.
 	_ = auditLogger().Sync()
 	if auditLogFile != nil {
+		// Belt-and-suspenders: fsync even if the zap core ever changes.
+		_ = auditLogFile.Sync()
 		_ = auditLogFile.Close()
 	}
 }

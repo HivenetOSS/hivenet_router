@@ -255,33 +255,25 @@ func TestBoundedByteBudget(t *testing.T) {
 
 // TestBoundedLosslessNeverDrops: the audit writer blocks while its queue is
 // full and keeps every line; it never drops one.
-func TestBoundedLosslessNeverDrops(t *testing.T) {
+func TestBoundedLosslessNeverBlocks(t *testing.T) {
 	underlying := newBlockingWriter()
 	b := NewBoundedLossless(underlying, 2)
 
 	const n = 4
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; i < n; i++ {
-			if _, err := b.Write([]byte("audit line\n")); err != nil {
-				t.Errorf("Write %d: %v", i, err)
-			}
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		if _, err := b.Write([]byte("audit line\n")); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
 		}
-	}()
-
-	// Queue 2 + one in the blocked drain: the 4th write must be blocked
-	// until the drain recovers.
-	select {
-	case <-done:
-		t.Fatal("lossless Write did not block on a full queue — it would have to drop")
-	case <-time.After(100 * time.Millisecond):
+	}
+	// Lossless Write never blocks, even past the queue size: the admission
+	// gate (not a blocking send) is what protects the request path.
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("lossless Writes against a stalled sink took %v — Write blocked", elapsed)
 	}
 	underlying.releaseForever()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("lossless writer did not drain after the sink recovered")
+	if err := b.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
 	}
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -294,17 +286,42 @@ func TestBoundedLosslessNeverDrops(t *testing.T) {
 	}
 }
 
+// TestBoundedLosslessRetriesWriteError: in lossless mode a failed write is
+// retried from the first unwritten byte instead of dropping the record of a
+// request that was already served.
+func TestBoundedLosslessRetriesWriteError(t *testing.T) {
+	underlying := &flakyWriter{}
+	b := NewBoundedLossless(underlying, 8)
+	if _, err := b.Write([]byte("audit\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := b.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	got := underlying.written()
+	if len(got) != 1 || got[0] != "audit\n" {
+		t.Fatalf("underlying got %q, want [\"audit\\n\"] — the line was not retried", got)
+	}
+	if b.DroppedLines() != 0 {
+		t.Fatalf("DroppedLines = %d, want 0 after a retried transient error", b.DroppedLines())
+	}
+	if b.WriteErrors() != 1 {
+		t.Fatalf("WriteErrors = %d, want 1", b.WriteErrors())
+	}
+}
+
 // TestBoundedLosslessReadyGate: while the lossless queue fills, Ready turns
 // false, which is what the audit admission gate uses to reject new requests.
 func TestBoundedLosslessReadyGate(t *testing.T) {
 	underlying := newBlockingWriter()
 	b := NewBoundedLossless(underlying, 4)
-	defer underlying.releaseForever()
 
 	if !b.Ready() {
 		t.Fatal("a fresh lossless writer is not ready")
 	}
-	// One line parks in the drain; three fill the queue to the 3/4 gate.
 	for i := 0; i < 4; i++ {
 		if _, err := b.Write([]byte("x")); err != nil {
 			t.Fatalf("Write %d: %v", i, err)
@@ -313,6 +330,7 @@ func TestBoundedLosslessReadyGate(t *testing.T) {
 	if b.Ready() {
 		t.Fatalf("Ready = true at %d/%d queued lines, want false once the gate threshold is crossed", b.QueuedLines(), b.Capacity())
 	}
+	underlying.releaseForever()
 	_ = b.Close()
 }
 
@@ -397,4 +415,42 @@ func (s *slowWriter) Write(p []byte) (int, error) {
 	*s.lines = append(*s.lines, string(p))
 	s.mu.Unlock()
 	return len(p), nil
+}
+
+// syncingWriter counts Sync calls, pinning that BoundedWriter.Sync reaches the
+// underlying writer (zap's Sync would otherwise be a no-op through AddSync).
+type syncingWriter struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	syncs int
+}
+
+func (w *syncingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *syncingWriter) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.syncs++
+	return nil
+}
+
+func TestBoundedSyncReachesUnderlying(t *testing.T) {
+	w := &syncingWriter{}
+	b := NewBounded(w, 8)
+	if _, err := b.Write([]byte("x")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := b.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	w.mu.Lock()
+	syncs := w.syncs
+	w.mu.Unlock()
+	if syncs == 0 {
+		t.Fatal("Sync did not reach the underlying writer — zapcore.AddSync would make it a no-op")
+	}
 }

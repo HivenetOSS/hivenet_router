@@ -18,6 +18,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -171,10 +174,65 @@ func TestAuditGateRejectsWhenAuditSinkStalled(t *testing.T) {
 		t.Fatalf("status = %d with the audit sink stalled, want 503 (fail closed, do not serve unrecorded requests)", rr.Code)
 	}
 
-	// /health is registered before the audit middleware and must stay up.
+	// /ready reports the same condition, so a load balancer can drain this
+	// replica; /health stays up for liveness (both bypass the middleware).
+	rhr := httptest.NewRecorder()
+	srv.ServeHTTP(rhr, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if rhr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /ready = %d with the audit sink stalled, want 503", rhr.Code)
+	}
 	hrr := httptest.NewRecorder()
 	srv.ServeHTTP(hrr, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if hrr.Code != http.StatusOK {
 		t.Fatalf("GET /health = %d with the audit sink stalled, want 200", hrr.Code)
+	}
+}
+
+// TestOpenAuditFileWritesAndSyncs exercises the real audit path (openAuditFile,
+// not an injected writer): a line written through the zap sink reaches the
+// file, and Sync drains + fsyncs it.
+func TestOpenAuditFileWritesAndSyncs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("HIVENET_ROUTER_AUDIT_LOG_PATH", path)
+
+	origWriter := auditBounded.Load()
+	origFile := auditLogFile
+	origErr := auditOpenErr
+	defer func() {
+		auditBounded.Store(origWriter)
+		auditLogFile = origFile
+		auditOpenErr = origErr
+		if origWriter != nil {
+			bounded.Register("audit", origWriter)
+		}
+	}()
+
+	ws := openAuditFile()
+	if auditOpenErr != nil {
+		t.Fatalf("openAuditFile: %v", auditOpenErr)
+	}
+	w := auditBounded.Load()
+	if w == nil {
+		t.Fatal("openAuditFile did not install a bounded writer")
+	}
+	line := `{"log_type":"audit","tenant_id":"t"}` + "\n"
+	if _, err := ws.Write([]byte(line)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit file: %v", err)
+	}
+	if !strings.Contains(string(data), line[:len(line)-1]) {
+		t.Fatalf("audit file does not contain the written line: %q", data)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if auditLogFile != nil {
+		_ = auditLogFile.Close()
 	}
 }

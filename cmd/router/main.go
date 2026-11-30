@@ -456,6 +456,16 @@ func main() {
 	go func() {
 		<-sigChan
 		log.Info("Received shutdown signal...")
+		// Stop accepting requests first and wait for in-flight ones to finish:
+		// their deferred audit write must land before SyncAuditLog closes the
+		// writer. The grace is short on purpose — long-lived SSE streams would
+		// otherwise hold shutdown until the request timeout; after it, the
+		// remaining connections are force-closed and their handlers still run
+		// the deferred audit write.
+		const httpShutdownGrace = 10 * time.Second
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
+		r.ShutdownHTTP(shutdownCtx)
+		cancel()
 		r.Close()
 		api.SyncAuditLog()
 		logger.Close()

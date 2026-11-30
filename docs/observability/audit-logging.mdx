@@ -35,9 +35,9 @@ These high-frequency infrastructure requests do not carry useful inference or te
 
 The audit log is **lossless**: every served request produces exactly one record, and a full queue never drops one. Audit lines are queued to a dedicated writer so a slow disk does not block the request itself, but the queue is not allowed to overflow silently:
 
-- When the audit sink cannot keep up (the queue is near full, or a write to the file failed in the last 10 seconds), the router **fails closed**: new requests that would need auditing get `503 Service Unavailable` with `Retry-After: 1` instead of being served unrecorded. `GET /health` is registered outside the middleware and keeps answering.
-- On graceful shutdown the queue is drained before the file is closed. If the sink stays stalled past the shutdown deadline, the remaining lines are counted as dropped in the metric below; the router does not hang forever on a dead disk.
-- A failed write to the audit file (for example `ENOSPC` or `EIO`) is counted and retried on the next line instead of disabling the log.
+- When the audit sink cannot keep up (the queue is near full), the router **fails closed**: new requests that would need auditing get `503 Service Unavailable` with `Retry-After: 1` instead of being served unrecorded. `GET /ready` returns `503` at the same time so a load balancer can stop sending traffic here; `GET /health` stays `200` for liveness (both are registered outside the audit middleware).
+- On graceful shutdown the HTTP server stops accepting requests and waits for in-flight ones to finish before the audit queue is drained and the file closed. If the sink stays stalled past the shutdown deadline, the remaining lines are counted as dropped in the metric below; the router does not hang forever on a dead disk.
+- A failed write to the audit file (for example `ENOSPC` or `EIO`) is **retried** from the first unwritten byte, with backoff, until it succeeds or shutdown closes the writer. The record of a served request is not dropped.
 
 The application log (`go-log`), the gin access log and the stdlib log are a different contract: they are **best-effort** and drop-and-count under a stalled container log drain, so they never block request handling. All four writers export their health:
 

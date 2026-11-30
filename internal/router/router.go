@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -188,9 +189,9 @@ type Router struct {
 	// processorCancel stops the request processor goroutine on shutdown.
 	processorCancel context.CancelFunc
 
-	// apiServer is the HTTP server, retained so Close can stop its bounded
-	// access-log drain goroutine.
-	apiServer *api.Server
+	// apiServer is the HTTP server. It is stored atomically because the
+	// startHTTPServer goroutine writes it and the shutdown goroutine reads it.
+	apiServer atomic.Pointer[api.Server]
 
 	// policyDirHashes holds the sha256 of each file last loaded from cfg.PolicyModelDir.
 	// Written once at startup and then only inside the single watchPolicyReload goroutine,
@@ -905,8 +906,8 @@ func (r *Router) Close() error {
 	// 5b. Stop the HTTP server's bounded access-log drain goroutine. The HTTP
 	// server itself is stopped by the process exiting; closing the writer
 	// here stops its goroutine and flushes what it can.
-	if r.apiServer != nil {
-		r.apiServer.Close()
+	if s := r.apiServer.Load(); s != nil {
+		s.Close()
 	}
 
 	// 6. Close the dynamic key store (nil-safe; stops its background retry).
@@ -932,6 +933,15 @@ func (r *Router) startGRPCServer() {
 	authServer.SetSiteRouters(r.siteRouters)
 	if err := grpc.StartServer(r.cfg.GRPCPort, authServer, r.grpcTLSCert); err != nil {
 		log.Errorf("gRPC server error: %v", err)
+	}
+}
+
+// ShutdownHTTP stops the HTTP server and waits (bounded by ctx) for in-flight
+// requests to finish, so every served request writes its audit line before
+// SyncAuditLog closes the audit writer. Safe to call before the server exists.
+func (r *Router) ShutdownHTTP(ctx context.Context) {
+	if s := r.apiServer.Load(); s != nil {
+		_ = s.Shutdown(ctx)
 	}
 }
 
@@ -1005,7 +1015,7 @@ func (r *Router) startHTTPServer() {
 		HideAgentIdentity:     r.cfg.HideAgentIdentity,
 	})
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
-	r.apiServer = server
+	r.apiServer.Store(server)
 	if err := server.Start(); err != nil {
 		log.Errorf("HTTP server error: %v", err)
 	}

@@ -64,6 +64,7 @@ func Setup(labels map[string]string) {
 	// Bound stdlib log as well (otel exporter errors, third-party log calls):
 	// a stalled drain must not block them either.
 	w := bounded.NewBounded(os.Stderr, bounded.DefaultQueueSize)
+	bounded.Register("stdlib", w)
 	stdlog.SetOutput(w)
 	sinkMu.Lock()
 	if stdSink != nil {
@@ -102,6 +103,7 @@ func boundedGoLog(cfg logging.Config) logging.Config {
 
 	w := bounded.NewBounded(ws, bounded.DefaultQueueSize)
 	bounded.RegisterZapSink(w)
+	bounded.Register("golog", w)
 
 	sinkMu.Lock()
 	if goLogSink != nil {
@@ -129,13 +131,20 @@ func Close() {
 	goLogSink, goLogClose, stdSink = nil, nil, nil
 	sinkMu.Unlock()
 
+	// Close the two writers in parallel so shutdown waits one flush window,
+	// not two. The underlying go-log outputs are closed only after their
+	// writer has finished flushing.
+	var wg sync.WaitGroup
 	if goW != nil {
-		_ = goW.Close()
-	}
-	if goC != nil {
-		goC()
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = goW.Close() }()
 	}
 	if stdW != nil {
-		_ = stdW.Close()
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = stdW.Close() }()
+	}
+	wg.Wait()
+	if goC != nil {
+		goC()
 	}
 }

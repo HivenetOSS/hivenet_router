@@ -4,9 +4,12 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync/atomic"
+	"time"
 
 	"hivenet_router/internal/auth"
 	bounded "hivenet_router/internal/logging"
@@ -97,6 +100,16 @@ type Server struct {
 	// accessLogWriter is this server's bounded access-log writer. It owns the
 	// drain goroutine, so Close stops it (instead of leaking one per Server).
 	accessLogWriter *bounded.BoundedWriter
+
+	// httpServer is the net/http server behind the gin engine. It is built in
+	// NewServer (before Start runs in a goroutine) so Shutdown can reach it.
+	httpServer *http.Server
+
+	// inflight counts requests inside the middleware chain. Its defer runs
+	// after AuditMiddleware's (registered later), so when it reaches zero every
+	// served request has written its audit line. Shutdown waits on it after a
+	// forced close, so those deferred writes are not cut off.
+	inflight *atomic.Int64
 }
 
 // NewServer creates a new HTTP server (Follows a "constructor" pattern).
@@ -123,6 +136,18 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	// at all, so a stalled drain can never hold the probe's response.
 	engine.GET("/health", handlers.Liveness)
 
+	// GET /ready is the readiness probe: it reports 503 while the audit sink
+	// cannot keep up and the router is rejecting audited requests, so a load
+	// balancer can stop sending traffic to this replica. It is registered
+	// before the middleware, like /health, so it is neither gated nor audited.
+	engine.GET("/ready", func(c *gin.Context) {
+		if !AuditReady() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "audit log unavailable"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready"})
+	})
+
 	// Attach global middleware. Order matters:
 	//   1. RequestIDMiddleware  — assigns X-Request-ID before anything else reads it
 	//   2. AuditMiddleware      — must run after RequestIDMiddleware (reads request_id)
@@ -131,7 +156,15 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	//   4. RecoveryMiddleware   — converts panics to 500 responses
 	//   5. CORSMiddleware       — sets CORS headers
 	accessLog := accessLogSink()
+	inflight := &atomic.Int64{}
 	engine.Use(
+		// Count in-flight requests (outermost, so its defer runs last). See
+		// Server.Shutdown.
+		func(c *gin.Context) {
+			inflight.Add(1)
+			defer inflight.Add(-1)
+			c.Next()
+		},
 		otelgin.Middleware("hivenet-router"),
 		REDMiddleware(m),
 		TraceResponseMiddleware(),
@@ -160,6 +193,8 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 		healthyAgentCount: healthyAgentCount,
 		maxRequestBytes:   maxRequestBytes,
 		accessLogWriter:   accessLog,
+		httpServer:        &http.Server{Addr: port, Handler: engine},
+		inflight:          inflight,
 	}
 
 	// Register all HTTP routes/endpoints (Keep routing logic separate from startup).
@@ -352,11 +387,36 @@ func (s *Server) Routes() gin.RoutesInfo {
 	return s.engine.Routes()
 }
 
-// Start starts the HTTP server
+// Start starts the HTTP server. It blocks until Shutdown is called or the
+// listener fails; a graceful shutdown returns nil.
 func (s *Server) Start() error {
 	log.Infof("HTTP API starting on %s", s.port)
+	err := s.httpServer.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
 
-	// Start the Gin HTTP server on the given port.
-	// This is a blocking call — it runs until the server stops or errors.
-	return s.engine.Run(s.port)
+// Shutdown stops accepting new requests and waits for in-flight requests to
+// finish (bounded by ctx). Call it before SyncAuditLog so every request that
+// was served has written its audit line. Long-lived SSE streams do not become
+// idle, so once ctx expires the remaining connections are force-closed; their
+// handlers return (the request context is cancelled) and still write their
+// audit line.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if s.httpServer == nil {
+		return nil
+	}
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		_ = s.httpServer.Close()
+		// Wait briefly for the cancelled handlers to run their deferred audit
+		// write before the caller closes the audit writer.
+		deadline := time.Now().Add(2 * time.Second)
+		for s.inflight.Load() > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		return err
+	}
+	return nil
 }
