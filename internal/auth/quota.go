@@ -482,13 +482,14 @@ func (l *InMemoryLimiter) AllowOutputTokens(b DailyBudget, n int) (bool, int, er
 // (and its per-sync lease) until the hold is settled or released. Nothing is
 // published to the other routers until Settle charges what was used.
 func (l *InMemoryLimiter) HoldTokens(b DailyBudget, n int) (DailyHold, bool, int, error) {
-	return l.holdTokens(b, n, l)
+	return l.holdTokens(b, n, nil)
 }
 
-// holdTokens is HoldTokens settling through settler, so a BadgerLimiter's
-// settle charges through its own AllowOutputTokens.
-func (l *InMemoryLimiter) holdTokens(bud DailyBudget, n int, settler RateLimiter) (DailyHold, bool, int, error) {
-	h := &dailyHold{settler: settler, budget: bud, day: utcDayIndex()}
+// holdTokens is HoldTokens with preload run before the settle, so a
+// BadgerLimiter's settle reads its counters back first as AllowOutputTokens
+// does.
+func (l *InMemoryLimiter) holdTokens(bud DailyBudget, n int, preload func(DailyBudget)) (DailyHold, bool, int, error) {
+	h := &dailyHold{lim: l, preload: preload, budget: bud, day: utcDayIndex()}
 	if n <= 0 || (bud.KeyTokensPerDay <= 0 && bud.TenantTokensPerDay <= 0) {
 		return h, true, -1, nil // nothing to hold: Settle counts the usage
 	}
@@ -521,6 +522,7 @@ func (l *InMemoryLimiter) holdTokens(bud DailyBudget, n int, settler RateLimiter
 		t.b.held += n
 		t.b.leaseSpent += n
 		h.buckets = append(h.buckets, t.b)
+		h.leaseSeqs = append(h.leaseSeqs, t.b.leaseSeq)
 		if r := max(0, t.tpd-t.b.used-t.b.held); rem < 0 || r < rem {
 			rem = r
 		}
@@ -531,55 +533,80 @@ func (l *InMemoryLimiter) holdTokens(bud DailyBudget, n int, settler RateLimiter
 
 // dailyHold is InMemoryLimiter's DailyHold.
 type dailyHold struct {
-	settler RateLimiter
+	lim     *InMemoryLimiter
+	preload func(DailyBudget) // nil, or BadgerLimiter's read-back
 	budget  DailyBudget
 	day     int            // the UTC day it was held on
 	n       int            // tokens held on each bucket
 	buckets []*dailyBucket // the limited buckets it is held on
+	// leaseSeqs is, per bucket, the lease (SyncSeq) the hold was taken from.
+	leaseSeqs []uint64
 
 	mu       sync.Mutex
 	released bool
 	settled  bool
 }
 
+// Release frees the hold without charging. The request was never served, so
+// it also gives its tokens back to this router's per-sync lease, if the lease
+// it took them from is still the current one.
 func (h *dailyHold) Release() {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.free()
+	h.free(nil, true)
 }
 
-// free drops the hold from its buckets, once. A bucket that has rolled over
-// to another day since dropped it already. Caller holds h.mu.
-func (h *dailyHold) free() {
+// free drops the hold from its buckets, once; returnLease also takes it out
+// of the lease it was admitted against. The buckets in locked are already
+// locked by the caller; the others are locked here. A bucket that has rolled
+// over to another day since dropped it already. Caller holds h.mu.
+func (h *dailyHold) free(locked []dailyTarget, returnLease bool) {
 	if h.released {
 		return
 	}
 	h.released = true
-	for _, b := range h.buckets {
-		b.mu.Lock()
+	for i, b := range h.buckets {
+		isLocked := false
+		for _, t := range locked {
+			isLocked = isLocked || t.b == b
+		}
+		if !isLocked {
+			b.mu.Lock()
+		}
 		if b.day == h.day {
 			b.held = max(0, b.held-h.n)
 		}
-		b.mu.Unlock()
+		if returnLease && b.leaseSeq == h.leaseSeqs[i] {
+			b.leaseSpent = max(0, b.leaseSpent-h.n)
+		}
+		if !isLocked {
+			b.mu.Unlock()
+		}
 	}
 }
 
+// Settle charges actual tokens, the request's exact usage, in place of the
+// hold, in one step: the hold is dropped and the usage added under the same
+// bucket locks, so no concurrent admission sees the budget with neither. The
+// lease keeps what admission counted. Only the first Settle charges.
 func (h *dailyHold) Settle(actual int) (bool, int, error) {
 	if h == nil {
 		return true, -1, nil
 	}
 	h.mu.Lock()
-	h.free()
+	defer h.mu.Unlock()
 	if h.settled {
-		h.mu.Unlock()
+		h.free(nil, false)
 		return true, -1, nil
 	}
 	h.settled = true
-	h.mu.Unlock()
-	return h.settler.AllowOutputTokens(h.budget, actual)
+	if h.preload != nil {
+		h.preload(h.budget)
+	}
+	return h.lim.settleTokens(h.budget, actual, false, h)
 }
 
 // RemainingTokens reports what is left of the tighter of the key's and the
@@ -646,6 +673,16 @@ func (l *InMemoryLimiter) dailyTargets(b DailyBudget) (key, tenant dailyTarget, 
 // two checks and the two charges are one step: no concurrent charge can slip
 // between them, and a refused admission charges neither.
 func (l *InMemoryLimiter) allowTokens(bud DailyBudget, n int, admission bool) (bool, int, error) {
+	return l.settleTokens(bud, n, admission, nil)
+}
+
+// settleTokens is allowTokens that, given a hold, drops it under the same
+// bucket locks the charge takes (see dailyHold.Settle). On the paths that
+// lock nothing the hold is dropped on its own.
+func (l *InMemoryLimiter) settleTokens(bud DailyBudget, n int, admission bool, h *dailyHold) (bool, int, error) {
+	if h != nil {
+		defer h.free(nil, false) // a no-op once dropped below; caller holds h.mu
+	}
 	if n <= 0 {
 		return true, -1, nil
 	}
@@ -666,6 +703,9 @@ func (l *InMemoryLimiter) allowTokens(bud DailyBudget, n int, admission bool) (b
 			rollDay(t.b, today)
 			limited = append(limited, t)
 		}
+	}
+	if h != nil {
+		h.free(limited, false)
 	}
 
 	var charged []int
@@ -1070,7 +1110,7 @@ func (l *BadgerLimiter) AllowOutputTokens(b DailyBudget, n int) (bool, int, erro
 // AllowOutputTokens.
 func (l *BadgerLimiter) HoldTokens(b DailyBudget, n int) (DailyHold, bool, int, error) {
 	l.preloadBudget(b)
-	return l.holdTokens(b, n, l)
+	return l.holdTokens(b, n, l.preloadBudget)
 }
 
 func (l *BadgerLimiter) RemainingTokens(b DailyBudget) (int, error) {

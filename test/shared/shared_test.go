@@ -667,3 +667,20 @@ func TestDailyHoldSettlesSiteWide(t *testing.T) {
 		return true
 	})
 }
+
+// TestDailyHoldReleaseReturnsLease: a hold released unserved gives its
+// tokens back to the router's per-sync lease, so a burst of requests that
+// fail before dispatch does not refuse the next ones until the next sync.
+func TestDailyHoldReleaseReturnsLease(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rs := newFleet(t, mr, 3)
+	b := auth.DailyBudget{TenantID: "t", KeyID: "key", Model: "", KeyTokensPerDay: 3000}
+	// Each router's lease is about a third of the 3000 left.
+	for i := 0; i < 5; i++ {
+		h, ok, _, _ := rs[0].rate.HoldTokens(b, 900)
+		if !ok {
+			t.Fatalf("hold %d of 900 refused after the earlier ones were released", i)
+		}
+		h.Release()
+	}
+}

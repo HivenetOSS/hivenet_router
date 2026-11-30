@@ -158,3 +158,39 @@ func TestDailyHold_BadgerPersistsSettledUsage(t *testing.T) {
 		t.Errorf("%d left after a restart, want 850 (the settled 150; the hold in flight is gone)", got)
 	}
 }
+
+// TestDailyHold_ConcurrentUnderestimates: requests that use more than they
+// held, settling while others are admitted, never push the counted usage past
+// the budget, and serve beyond it at most what was underestimated by the
+// requests in flight.
+func TestDailyHold_ConcurrentUnderestimates(t *testing.T) {
+	const tpd, hold, actual, workers = 10_000, 50, 60, 20
+	l := auth.NewInMemoryLimiter()
+	b := keyBudget(tpd)
+	var mu sync.Mutex
+	served := 0
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				h, ok, _, _ := l.HoldTokens(b, hold)
+				if !ok {
+					return
+				}
+				h.Settle(actual) //nolint:errcheck
+				mu.Lock()
+				served += actual
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if rem := remaining(t, l, b); rem != 0 && rem >= hold {
+		t.Errorf("%d left with every worker refused, want less than one hold", rem)
+	}
+	if max := tpd + workers*(actual-hold); served > max {
+		t.Errorf("served %d, want at most %d (the budget plus one underestimate per request in flight)", served, max)
+	}
+}
