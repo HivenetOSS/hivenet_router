@@ -211,19 +211,21 @@ func (m *SSETokenMeter) parseLine(line []byte) {
 		}
 	}
 	// Anthropic cached prompt tokens: in message_start, and in message_delta
-	// for engines that only know them at the end.
+	// for engines that only know them at the end. The counts are cumulative:
+	// a later event that omits or zeroes a field never lowers what an earlier
+	// one reported.
 	if c.Message != nil && c.Message.Usage.CacheRead != nil {
-		m.usageCached, m.cachedKnown = *c.Message.Usage.CacheRead, true
+		m.raiseCached(*c.Message.Usage.CacheRead)
 	}
 	if c.Usage != nil && c.Usage.CacheRead != nil {
-		m.usageCached, m.cachedKnown = *c.Usage.CacheRead, true
+		m.raiseCached(*c.Usage.CacheRead)
 	}
 	// Anthropic message_delta: cumulative output count; the last one wins.
 	if c.Usage != nil && c.Usage.OutputTokens > m.usageCompletion {
 		m.usageCompletion = c.Usage.OutputTokens
 	}
 	if c.Usage != nil && c.Usage.PromptTokens == 0 {
-		if p, ok := domain.AnthropicPromptTokens(c.Usage.InputTokens, c.Usage.CacheRead, c.Usage.CacheCreation); ok && p > 0 {
+		if p, ok := domain.AnthropicPromptTokens(c.Usage.InputTokens, c.Usage.CacheRead, c.Usage.CacheCreation); ok && p > m.usagePrompt {
 			m.usagePrompt = p
 			m.haveUsage = true
 		}
@@ -275,4 +277,13 @@ func (m *SSETokenMeter) Tokens(req *domain.ChatRequest) (prompt, completion int)
 	}
 	completion = domain.EstimateTokens([]string{m.content.String()})
 	return prompt, completion
+}
+
+// raiseCached records an Anthropic cache_read_input_tokens value. The count is
+// cumulative, so a later event never lowers it.
+func (m *SSETokenMeter) raiseCached(v int) {
+	if !m.cachedKnown || v > m.usageCached {
+		m.usageCached = v
+	}
+	m.cachedKnown = true
 }

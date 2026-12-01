@@ -1006,12 +1006,10 @@ func (p *RequestProcessor) drainStream(
 	pending.StreamedPromptExact.Store(meter.HaveUsage())
 	// Cached input: the engine's count only (OpenAI final usage chunk,
 	// Anthropic message_start / message_delta), bounded to the prompt.
-	rawCached, cachedKnown := meter.Cached()
+	rawCached, reported := meter.Cached()
 	// Without an exact prompt count the prompt is the router's estimate: the
-	// engine's cached count cannot be bounded against it, so it is unknown.
-	if !meter.HaveUsage() {
-		cachedKnown = false
-	}
+	// engine's cached count cannot be bounded against it, so it is not billed.
+	cachedKnown := reported && meter.HaveUsage()
 	cached := 0
 	if cachedKnown {
 		var clamped bool
@@ -1035,7 +1033,9 @@ func (p *RequestProcessor) drainStream(
 		}
 	}
 	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, prompt, completion, cached)
-	if cachedKnown {
+	// The prefix check does not need the bound: it sees the engine's raw
+	// count, as before.
+	if reported {
 		p.checkPrefix(agent, pending, rawCached, true)
 	}
 	// Release the in-flight slot before recording the success, mirroring the

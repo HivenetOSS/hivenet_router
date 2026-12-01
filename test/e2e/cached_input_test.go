@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -115,6 +116,7 @@ func TestCachedInput_AuditAndMetric(t *testing.T) {
 		{"anthropic stream, cache read and write excluded from input_tokens", "/v1/messages", "cached", true, 80, "exact"},
 		{"anthropic non-stream, fresh prompt written to the cache (input_tokens 0)", "/v1/messages", "fresh", false, 0, "exact"},
 		{"anthropic stream, fresh prompt written to the cache (input_tokens 0)", "/v1/messages", "fresh", true, 0, "exact"},
+		{"anthropic non-stream, no cache report", "/v1/messages", "none", false, 0, "unknown"},
 		{"anthropic stream, no cache report", "/v1/messages", "none", true, 0, "unknown"},
 	}
 	ids := make([]string, len(cases))
@@ -163,5 +165,44 @@ func TestCachedInput_AuditAndMetric(t *testing.T) {
 	clamped, _ := tenantSeries(t, metricsURL, "hivenet_cached_input_clamped_total")
 	if clamped[""] != 1 {
 		t.Errorf("hivenet_cached_input_clamped_total = %v, want 1 (the one OpenAI count above the prompt)", clamped[""])
+	}
+}
+
+// TestCachedInput_MessagesSettleDailyBudgetOnWholePrompt: a /v1/messages
+// request whose prompt was read from or written to the cache settles the
+// key's daily budget at the whole prompt (input_tokens + cache_read +
+// cache_creation = 100) plus its output (5), as a chat completion does with
+// prompt_tokens. Before, the router took input_tokens alone as the prompt and
+// settled 12 + 5 for a cache hit and 0 + 5 for a fresh prompt.
+func TestCachedInput_MessagesSettleDailyBudgetOnWholePrompt(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	const key = "sk-cached-daily"
+	auth := writeAuthYAML(testKey{Token: key, Owner: "tenant-cache-daily", Name: "d", RPM: 100, TPD: 100_000})
+	base, rcfg := startRouterWith(t, routerOpts{AuthYAML: auth, AdminKey: isoAdminKey})
+	startAgentWith(t, rcfg, startCacheReportBackend(t).URL, filepath.Join(t.TempDir(), "agent.key"), nil)
+	waitFor(t, 30*time.Second, "agent registered and healthy", func() bool { return modelHealthyAs(base, key, stubModel) })
+
+	for i, tc := range []struct {
+		kase string
+		want int
+	}{
+		{"cached", 100_000 - 105},
+		{"fresh", 100_000 - 210},
+	} {
+		body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"case:%s"}]}`, stubModel, tc.kase)
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/messages", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		got, _ := strconv.Atoi(resp.Header.Get("X-RateLimit-Remaining-Tokens"))
+		if resp.StatusCode != http.StatusOK || got != tc.want {
+			t.Errorf("request %d (%s): status %d, %d tokens left, want 200 and %d", i+1, tc.kase, resp.StatusCode, got, tc.want)
+		}
 	}
 }
