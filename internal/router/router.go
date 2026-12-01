@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"hivenet_router/internal/cachesalt"
 	"hivenet_router/internal/config"
 	"hivenet_router/internal/domain"
+	boundedlog "hivenet_router/internal/logging"
 	"hivenet_router/internal/metrics"
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/prefixindex"
@@ -164,8 +166,10 @@ type Router struct {
 	enginePunctual *metrics.EnginePunctualStore
 	// registrationNotifier broadcasts settled agent-registration deltas to
 	// every live SSE subscriber on /admin/registration-stream.
-	// Fired from handleAgentRegister, the libp2p DisconnectedF notifier, and
-	// the heartbeat-timeout reaper.
+	// Fired from handleAgentRegister, the libp2p DisconnectedF notifier, the
+	// heartbeat handler (recovery "registered" and backend-unhealthy
+	// "unregistered"), the health monitor's missed-heartbeat transition, and
+	// the reaper's removal at RemoveAfter.
 	registrationNotifier *RegistrationNotifier
 
 	// Request queue
@@ -186,6 +190,10 @@ type Router struct {
 
 	// processorCancel stops the request processor goroutine on shutdown.
 	processorCancel context.CancelFunc
+
+	// apiServer is the HTTP server. It is stored atomically because the
+	// startHTTPServer goroutine writes it and the shutdown goroutine reads it.
+	apiServer atomic.Pointer[api.Server]
 
 	// policyDirHashes holds the sha256 of each file last loaded from cfg.PolicyModelDir.
 	// Written once at startup and then only inside the single watchPolicyReload goroutine,
@@ -419,6 +427,9 @@ func New(cfg *config.Config) (*Router, error) {
 	registrationNotifier := NewRegistrationNotifier()
 	requestQueue := make(chan *domain.PendingRequest, cfg.QueueSize)
 	routerMetrics := metrics.NewRouterMetrics()
+	// Export the bounded log writers' drop/error/readiness counters
+	// (including the audit readiness used as an admission gate).
+	routerMetrics.Register(boundedlog.NewCollector())
 	counters := metrics.NewUniversalCounterStore(store, routerMetrics)
 	hardwareStore := metrics.NewHardwareStore(store, routerMetrics)
 	enginePunctualStore := metrics.NewEnginePunctualStore(store, routerMetrics)
@@ -818,7 +829,7 @@ func (r *Router) Start() error {
 	r.metrics.ServeMetrics(r.cfg.MetricsPort, r.cfg.MetricsBearerToken)
 	r.keysChanged()
 	go r.startGRPCServer()
-	go r.healthMonitor()
+	go r.healthMonitor(processorCtx)
 	go r.processor.Start(processorCtx)
 	go r.runPrefixIndex(processorCtx)
 	go r.startHTTPServer()
@@ -894,6 +905,13 @@ func (r *Router) Close() error {
 		log.Warnf("closing semantic decision log: %v", err)
 	}
 
+	// 5b. Stop the HTTP server's bounded access-log drain goroutine. The HTTP
+	// server itself is stopped by the process exiting; closing the writer
+	// here stops its goroutine and flushes what it can.
+	if s := r.apiServer.Load(); s != nil {
+		s.Close()
+	}
+
 	// 6. Close the dynamic key store (nil-safe; stops its background retry).
 	//    Admin mutations still arriving are applied in memory and answered 503.
 	if r.keyRegistry != nil {
@@ -917,6 +935,15 @@ func (r *Router) startGRPCServer() {
 	authServer.SetSiteRouters(r.siteRouters)
 	if err := grpc.StartServer(r.cfg.GRPCPort, authServer, r.grpcTLSCert); err != nil {
 		log.Errorf("gRPC server error: %v", err)
+	}
+}
+
+// ShutdownHTTP stops the HTTP server and waits (bounded by ctx) for in-flight
+// requests to finish, so every served request writes its audit line before
+// SyncAuditLog closes the audit writer. Safe to call before the server exists.
+func (r *Router) ShutdownHTTP(ctx context.Context) {
+	if s := r.apiServer.Load(); s != nil {
+		_ = s.Shutdown(ctx)
 	}
 }
 
@@ -991,6 +1018,7 @@ func (r *Router) startHTTPServer() {
 		HideAgentIdentity:     r.cfg.HideAgentIdentity,
 	})
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
+	r.apiServer.Store(server)
 	if err := server.Start(); err != nil {
 		log.Errorf("HTTP server error: %v", err)
 	}
@@ -1967,13 +1995,49 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 	wasHealthy := a.IsHealthy()
 	prevBackendHealthy := a.SetBackendHealthy(payload.BackendHealthy)
 	a.SetHealthy(payload.BackendHealthy)
+	// Publish the registration event for the transition while still holding
+	// connHealthMu so it cannot overtake an "unregistered" from the
+	// healthMonitor or the disconnect handler (both publish under the same
+	// lock). Without this ordering, a heartbeat landing between the
+	// healthMonitor's flip and its publish would mark the agent healthy and
+	// publish "registered" first, then the late "unregistered" would leave a
+	// serving replica marked lost.
+	if r.registrationNotifier != nil {
+		switch {
+		case payload.BackendHealthy && !wasHealthy:
+			// A stalled agent resuming on the same connection (or a reconnect
+			// that heartbeats on the old session) produces no "registered"
+			// otherwise, so a watcher that stamped the replica lost stays
+			// wrong until the next snapshot. Payload matches /register's.
+			r.registrationNotifier.Publish(domain.RegistrationEvent{
+				EventType:    domain.RegistrationRegistered,
+				DeploymentID: a.Metadata.DeploymentID,
+				ReplicaID:    a.Metadata.ReplicaID,
+				AgentID:      peerIDStr,
+				Timestamp:    time.Now().UTC(),
+			})
+		case !payload.BackendHealthy && prevBackendHealthy:
+			// Symmetric to the recovery "registered": a backend going
+			// unhealthy takes the agent out of the routing pool, so tell the
+			// watcher now instead of leaving it to the snapshot. The
+			// watcher's debounce collapses this with the healthMonitor's
+			// later missed-heartbeat event.
+			r.registrationNotifier.Publish(domain.RegistrationEvent{
+				EventType:    domain.RegistrationUnregistered,
+				DeploymentID: a.Metadata.DeploymentID,
+				ReplicaID:    a.Metadata.ReplicaID,
+				AgentID:      peerIDStr,
+				Timestamp:    time.Now().UTC(),
+			})
+		}
+	}
 	if err := r.storage.UpdateAgentStatus(session.PeerID, payload.BackendHealthy, time.Now()); err != nil {
 		log.Warnf("handleAgentHeartbeat: storage update failed for %s: %v", peerIDStr, err)
 	}
 	r.metrics.AgentHealthUpdated(peerIDStr, region, engine, model, capacity, organization, machine, payload.BackendHealthy)
-	// Only the health change above is ordered with a disconnect; the rest
-	// runs outside the lock, so heartbeats of different agents and
-	// disconnects do not wait for each other.
+	// Only the health change and its registration event are ordered with a
+	// disconnect; the rest runs outside the lock, so heartbeats of different
+	// agents and disconnects do not wait for each other.
 	r.connHealthMu.Unlock()
 
 	if payload.BackendHealthy {
@@ -2060,7 +2124,10 @@ func (r *Router) agentDisconnected(peerID peer.ID) {
 		}
 		log.Infof("Agent %s disconnected — out of the routing pool until it reconnects", peerID.String()[:8])
 	}
-	r.connHealthMu.Unlock()
+	// Publish under connHealthMu, like the heartbeat's "registered": otherwise
+	// a heartbeat on a new connection could publish "registered" between the
+	// flip above and this publish, and this late "unregistered" would leave a
+	// connected agent marked lost.
 	if r.registrationNotifier != nil {
 		r.registrationNotifier.Publish(domain.RegistrationEvent{
 			EventType:    domain.RegistrationUnregistered,
@@ -2070,6 +2137,7 @@ func (r *Router) agentDisconnected(peerID peer.ID) {
 			Timestamp:    time.Now().UTC(),
 		})
 	}
+	r.connHealthMu.Unlock()
 }
 
 // installAgent puts a newly registered agent in the registry and reports
@@ -2183,49 +2251,109 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 }
 
 // healthMonitor periodically checks agent heartbeat timestamps and removes dead agents.
-func (r *Router) healthMonitor() {
+func (r *Router) healthMonitor(ctx context.Context) {
 	ticker := time.NewTicker(r.cfg.HealthCheckInterval)
 	defer ticker.Stop()
 
 	log.Infof("Health monitor started (check every %v, unhealthy after %v, remove after %v)",
 		r.cfg.HealthCheckInterval, r.cfg.UnhealthyAfter, r.cfg.RemoveAfter)
 
-	for range ticker.C {
+	var lastTick time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		now := time.Now()
 		var toRemove []peer.ID
 
-		// Read-only pass: mark unhealthy and collect dead agents.
-		// Unregister must NOT be called here — ForEach holds RLock and
-		// Unregister acquires write Lock, which deadlocks the same goroutine
-		// and causes Go's RWMutex to block all subsequent readers too.
-		r.agents.ForEach(func(id peer.ID, agent *domain.Agent) {
-			lastSeen := func() time.Time {
-				agent.RLock()
-				defer agent.RUnlock()
-				return agent.LastSeen
-			}()
+		// Read-only pass: mark unhealthy and collect dead agents. Unregister must
+		// NOT be called here — the removal runs after this pass.
+		//
+		// The registry is snapshotted first: the flip, its event and the status
+		// write happen under connHealthMu (so they cannot race a heartbeat's
+		// recovery "registered"), and holding the registry's RLock while waiting
+		// for connHealthMu would invert the lock order with installAgent, which
+		// takes connHealthMu and then the registry write lock.
+		//
+		// A router-side stall (GC, CPU starvation) leaves a long gap between
+		// ticks, so the first tick after it resumes can run before the queued
+		// heartbeats are handled: every agent then looks stale and the whole
+		// fleet would flap to lost. Skip the whole pass on a late tick — do
+		// not even flip: flipping would consume the healthy→unhealthy
+		// transition without publishing, and later ticks would never publish
+		// either. The next on-time tick flips and publishes.
+		late := !lastTick.IsZero() && now.Sub(lastTick) > 2*r.cfg.HealthCheckInterval
+		lastTick = now
+		for _, agent := range r.agents.List() {
+			if late {
+				continue
+			}
+			id := agent.ID
 
-			if time.Since(lastSeen) > r.cfg.UnhealthyAfter {
-				// Only count and log on the healthy→unhealthy transition.
-				if agent.IsHealthy() {
-					log.Warnf("Agent %s missed heartbeat, marking unhealthy", id.String()[:8])
-					r.counters.RecordAgentFailure(id)
-				}
-				agent.SetHealthy(false)
-				if err := r.storage.UpdateAgentStatus(id, false, lastSeen); err != nil {
-					log.Warnf("healthMonitor: storage update failed for %s: %v", id, err)
-				}
-				r.metrics.AgentHealthUpdated(
-					id.String(), agent.Metadata.Region, agent.Metadata.Engine, agent.Metadata.Model,
-					strconv.Itoa(agent.Metadata.Capacity), agent.Metadata.Organization, agent.Metadata.Machine, false,
-				)
-
-				if time.Since(lastSeen) > r.cfg.RemoveAfter {
-					toRemove = append(toRemove, id)
+			r.connHealthMu.Lock()
+			// The snapshot above was taken without the registry lock. A
+			// re-registration of the same peer replaces its *Agent (and holds
+			// connHealthMu while doing so), so acting on the stale pointer would
+			// flip and publish for an agent that already registered again. Skip
+			// when the registry no longer holds this pointer; the fresh agent has
+			// a fresh LastSeen and is handled on a later tick.
+			if r.agents.Get(id) != agent {
+				r.connHealthMu.Unlock()
+				continue
+			}
+			// Flip to unhealthy atomically and re-check LastSeen under the
+			// agent's own lock: a heartbeat may have refreshed LastSeen (and
+			// re-marked the agent healthy) after the snapshot was taken. Acting
+			// on the stale snapshot would clobber that heartbeat and publish an
+			// "unregistered" for a live agent. MarkUnhealthyIfStale reports
+			// stale=false in that case, so we leave the agent alone.
+			stale, wasHealthy, lastSeen := agent.MarkUnhealthyIfStale(r.cfg.UnhealthyAfter)
+			if !stale {
+				r.connHealthMu.Unlock()
+				continue
+			}
+			// Only count and log on the healthy→unhealthy transition.
+			if wasHealthy {
+				log.Warnf("Agent %s missed heartbeat, marking unhealthy", id.String()[:8])
+				r.counters.RecordAgentFailure(id)
+				// Fan out the "unregistered" event on the healthy→unhealthy
+				// transition: this is the silent-disconnect case (node crash,
+				// half-open TCP) where the libp2p disconnect notifier never
+				// fires. Without this, the watcher would only learn from the
+				// next 30s snapshot tick or the reaper's later removal, and
+				// the replica would keep billing while nothing can serve it.
+				// Same event shape as the disconnect handler's and the
+				// reaper's; the watcher's debounce collapses the duplicates
+				// a clean disconnect produces when several emitters fire.
+				if r.registrationNotifier != nil {
+					r.registrationNotifier.Publish(domain.RegistrationEvent{
+						EventType:    domain.RegistrationUnregistered,
+						DeploymentID: agent.Metadata.DeploymentID,
+						ReplicaID:    agent.Metadata.ReplicaID,
+						AgentID:      id.String(),
+						Timestamp:    time.Now().UTC(),
+					})
 				}
 			}
-		})
+			if err := r.storage.UpdateAgentStatus(id, false, lastSeen); err != nil {
+				log.Warnf("healthMonitor: storage update failed for %s: %v", id, err)
+			}
+			r.metrics.AgentHealthUpdated(
+				id.String(), agent.Metadata.Region, agent.Metadata.Engine, agent.Metadata.Model,
+				strconv.Itoa(agent.Metadata.Capacity), agent.Metadata.Organization, agent.Metadata.Machine, false,
+			)
+			r.connHealthMu.Unlock()
 
-		// Write pass: remove dead agents after ForEach has released RLock.
+			if time.Since(lastSeen) > r.cfg.RemoveAfter {
+				toRemove = append(toRemove, id)
+			}
+		}
+
+		// Write pass: remove dead agents after the read-only pass released the
+		// per-agent lock and connHealthMu.
 		// RecordDisconnect (called per agent below) already flushes that agent's
 		// counters to diskDB individually — no need to FlushAll here.
 		for _, id := range toRemove {
@@ -2267,13 +2395,15 @@ func (r *Router) healthMonitor() {
 			// metadata. Likely duplicates the libp2p Notifier (which fires on
 			// connection drop ~15-30s earlier); the watcher's debounce
 			// collapses near-duplicates.
-			r.registrationNotifier.Publish(domain.RegistrationEvent{
-				EventType:    domain.RegistrationUnregistered,
-				DeploymentID: agent.Metadata.DeploymentID,
-				ReplicaID:    agent.Metadata.ReplicaID,
-				AgentID:      id.String(),
-				Timestamp:    time.Now().UTC(),
-			})
+			if r.registrationNotifier != nil {
+				r.registrationNotifier.Publish(domain.RegistrationEvent{
+					EventType:    domain.RegistrationUnregistered,
+					DeploymentID: agent.Metadata.DeploymentID,
+					ReplicaID:    agent.Metadata.ReplicaID,
+					AgentID:      id.String(),
+					Timestamp:    time.Now().UTC(),
+				})
+			}
 			r.prefixIndex.RemoveAgent(id)
 			r.kvCursors.forget(id)
 			r.prefixLimits.forget(id)
