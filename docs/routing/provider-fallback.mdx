@@ -1,13 +1,29 @@
 ---
 title: "Provider fallback"
-description: "Use OpenAI or Anthropic as a final Hivenet Router fallback after every local agent, gate, and fallback chain step has been exhausted for a request."
+description: "Send a client's request to its own OpenAI or Anthropic account (bring your own key) after every local Hivenet Router agent, gate, and fallback chain step has been exhausted."
 sidebarTitle: "Provider fallback"
 ---
 
-Provider fallback sends an eligible language-model request to OpenAI or Anthropic after every local Hivenet Router routing step has been exhausted.
+Provider fallback sends an eligible language-model request to OpenAI or Anthropic after every local Hivenet Router routing step has been exhausted. It always uses **the client's own provider account**, set on the client's API key (bring your own key): the client pays its provider directly, and the operator is never an intermediary.
+
+It is the last step for a request:
+
+```text
+Primary local policy
+        ↓
+Local fallback chain
+        ↓
+The key's external_fallback (the client's provider account)
+        ↓
+Error
+```
+
+It can preserve a client's availability when self-hosted agents are offline, excluded by policy, or out of capacity. It also changes who processes the request, which model answers it, and who bills it.
 
 <Warning>
-  **Bring your own key.** The way to give a client an external fallback is now its API key's `external_fallback`: the client's own provider account and credential, used only for that client's requests. The policy's `fallback_provider` and the router-wide `HIVENET_ROUTER_OPENAI_API_KEY` / `HIVENET_ROUTER_ANTHROPIC_API_KEY` send every client's requests to the operator's account; they are **deprecated** (a warning is logged at load) and will be removed in a later release. See [Bring your own key](#bring-your-own-key).
+  Provider fallback sends request content to an external service.
+
+  The client should review its provider's data handling, retention, region, access controls, and commercial terms before enabling it.
 </Warning>
 
 ## Bring your own key
@@ -29,214 +45,32 @@ Set it with the [admin API](/use-the-api/admin-endpoints) (`PUT /admin/api-keys/
 When every local step of the model's policy is exhausted, a request on that key is sent to the client's provider, with the client's credential:
 
 1. The key's `external_fallback`, if it has one.
-2. Else the policy's `fallback_provider` (deprecated), as before.
-3. Else the request fails with the local error.
+2. Else the request fails with the local error.
 
 Rules:
 
 - **Off by default.** A key without `external_fallback` gets no BYOK fallback.
-- **Non-streaming chat completions only.** Only a `POST /v1/chat/completions` request without `"stream": true` is sent to a provider, BYOK or the deprecated policy fallback. Any other endpoint (`/v1/messages`, `/v1/messages/count_tokens`, embeddings, reranking) fails with the local error instead of being answered as a chat completion. A streaming request fails with the local error too, which then says that the external fallback answers only non-streaming requests.
-- **Sovereignty.** The provider runs outside the operator's sites. A key whose `scope_max` is narrower than `all` cannot have an `external_fallback` (`400` on push, the router does not start on `auth.yaml`), and a request with a [scope](/routing/cross-site-redirect#scope) narrower than `all` is never sent to any external provider, BYOK or not. This includes the default scope: a key with a `home_country` (even with `scope_max: all`) scopes its requests without an `X-Hivenet-Scope` header to that country, so they never use the `external_fallback`; only requests that send `X-Hivenet-Scope: all` can.
+- **Non-streaming chat completions only.** Only a `POST /v1/chat/completions` request without `"stream": true` is sent to the provider. Any other endpoint (`/v1/messages`, `/v1/messages/count_tokens`, embeddings, reranking) fails with the local error instead of being answered as a chat completion. A streaming request fails with the local error too, which then says that the external fallback answers only non-streaming requests.
+- **Sovereignty.** The provider runs outside the operator's sites. A key whose `scope_max` is narrower than `all` cannot have an `external_fallback` (`400` on push, the router does not start on `auth.yaml`), and a request with a [scope](/routing/cross-site-redirect#scope) narrower than `all` is never sent to the provider. This includes the default scope: a key with a `home_country` (even with `scope_max: all`) scopes its requests without an `X-Hivenet-Scope` header to that country, so they never use the `external_fallback`; only requests that send `X-Hivenet-Scope: all` can.
 - **Redirect first.** A [cross-site redirect](/routing/cross-site-redirect) to a site serving the model wins over any external fallback.
 - **The credential is write-only.** Reads through the admin API show only a preview (`sk-...KJ4`); the router never writes it in a log, an error or a trace. In the persistent key store it is encrypted with AES-256-GCM, with a key derived from the key-store secret (`HIVENET_ROUTER_KEY_STORE_SECRET`), bound to its key ID. A push with a new `api_key` replaces it. A push for the same provider that leaves `api_key` out, or sends back the preview a read returned, keeps the stored credential, so a read-modify-write of the key does not lose it; a preview with no stored credential to keep is refused with `400`. A push is a full replace: one without `external_fallback` removes it.
 - **Errors.** When the provider refuses the request (a wrong credential, an unknown model, an exhausted quota), the client gets the provider's own explanation in the error message, with source `backend`. Logs get only the provider's status.
 - **Downgrade.** A router older than this release does not know `external_fallback`: started on a key store written by this release, it ignores the field, and those keys lose their BYOK fallback until they are pushed again to a router that knows it.
-- **Billing.** The client pays its provider directly: the response's audit `agent_id` is `byok:<provider>` (the operator's provider shows `provider:<provider>`), and like any provider response it charges no local output rate.
-- **Endpoints.** `HIVENET_ROUTER_OPENAI_BASE_URL` and `HIVENET_ROUTER_ANTHROPIC_BASE_URL` override a provider's API endpoint (an OpenAI-compatible gateway, a regional endpoint) for the operator's and the clients' accounts alike.
-
-The rest of this page describes the provider calls themselves, which BYOK shares with the deprecated policy fallback.
-
-It is the last step in a policy:
-
-```text
-Primary local policy
-        ↓
-Local fallback chain
-        ↓
-External provider fallback
-        ↓
-Error
-```
-
-Provider fallback can preserve availability when self-hosted agents are offline, excluded by policy, or out of capacity. It also changes who processes the request, which model answers it, and how the request is billed.
-
-<Warning>
-  Provider fallback sends request content to an external service.
-
-  Review the provider’s data handling, retention, region, access controls, and commercial terms before enabling it.
-</Warning>
+- **Billing.** The client pays its provider directly: the response's audit `agent_id` is `byok:<provider>`, and it charges no local output rate.
+- **Endpoints.** `HIVENET_ROUTER_OPENAI_BASE_URL` and `HIVENET_ROUTER_ANTHROPIC_BASE_URL` override a provider's API endpoint (an OpenAI-compatible gateway, a regional endpoint) for every client's account.
 
 ## Supported providers
 
-Hivenet Router currently supports:
+| Provider | `provider` value |
+| --- | --- |
+| OpenAI | `openai` |
+| Anthropic | `anthropic` |
 
-| Provider | Policy engine | Credential |
-| --- | --- | --- |
-| OpenAI | `openai` | `HIVENET_ROUTER_OPENAI_API_KEY` |
-| Anthropic | `anthropic` | `HIVENET_ROUTER_ANTHROPIC_API_KEY` |
+Provider names are lowercase and case-sensitive. A key has at most one `external_fallback`: there is no ordered chain of several external providers.
 
-Provider names are lowercase and case-sensitive.
+## When the external fallback runs
 
-Hivenet Router supports one `fallback_provider` per policy. It does not provide an ordered chain of several external providers.
-
-## Configure provider fallback
-
-`fallback_provider` is a top-level policy field.
-
-Do not place it inside `routing_policy` or `fallback_chain`.
-
-```yaml
-routing_policy:
-  match:
-    region: EU-France
-    engine: vllm
-  strategy: least-loaded
-  max_tries: 3
-
-fallback_chain:
-  - name: any-local-agent
-    match: {}
-    strategy: least-loaded
-    max_tries: 2
-
-fallback_provider:
-  engine: openai
-  model: "<provider-model>"
-```
-
-Replace `<provider-model>` with a model currently available to your provider account.
-
-The block requires both fields:
-
-| Field | Required | Purpose |
-| --- | --- | --- |
-| `engine` | Yes | Selects `openai` or `anthropic` |
-| `model` | Yes | Model sent to the external provider |
-
-The router rejects a policy when:
-
-- `engine` is missing
-- `model` is missing
-- the provider is not supported
-- the required provider API key is not configured
-
-## Configure credentials
-
-Provider credentials are router configuration. They do not belong in the policy YAML.
-
-### OpenAI
-
-```bash
-export HIVENET_ROUTER_OPENAI_API_KEY="<openai-api-key>"
-```
-
-### Anthropic
-
-```bash
-export HIVENET_ROUTER_ANTHROPIC_API_KEY="<anthropic-api-key>"
-```
-
-Then start the router with the policy:
-
-```bash
-./bin/hivenet-router \
-  --policy-file /etc/hivenet-router/policy.yaml \
-  ...
-```
-
-The environment-variable names are case-sensitive.
-
-<Warning>
-  Provider credentials are loaded when the router starts.
-
-  Restart the router after adding, removing, or rotating a provider API key. Reloading the policy with `SIGHUP` does not reload provider credentials.
-</Warning>
-
-## Docker Compose
-
-Keep the host-side secret in `.env`:
-
-```text
-OPENAI_API_KEY=<openai-api-key>
-```
-
-Map it to the environment variable Hivenet Router reads inside the container:
-
-```yaml
-services:
-  router:
-    environment:
-      - HIVENET_ROUTER_OPENAI_API_KEY=${OPENAI_API_KEY:?Set OPENAI_API_KEY}
-```
-
-For Anthropic:
-
-```text
-ANTHROPIC_API_KEY=<anthropic-api-key>
-```
-
-```yaml
-services:
-  router:
-    environment:
-      - HIVENET_ROUTER_ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:?Set ANTHROPIC_API_KEY}
-```
-
-Protect the `.env` file:
-
-```bash
-chmod 600 .env
-```
-
-Do not commit it.
-
-## systemd
-
-Create a protected environment file:
-
-```text
-/etc/hivenet-router/provider.env
-```
-
-For OpenAI:
-
-```bash
-HIVENET_ROUTER_OPENAI_API_KEY=<openai-api-key>
-```
-
-For Anthropic:
-
-```bash
-HIVENET_ROUTER_ANTHROPIC_API_KEY=<anthropic-api-key>
-```
-
-Set its ownership and permissions:
-
-```bash
-sudo chown root:hivenet-router \
-  /etc/hivenet-router/provider.env
-
-sudo chmod 0640 \
-  /etc/hivenet-router/provider.env
-```
-
-Add it to the router service:
-
-```ini
-[Service]
-EnvironmentFile=/etc/hivenet-router/provider.env
-```
-
-Reload systemd and restart the router:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart hivenet-router
-```
-
-## When provider fallback runs
-
-Hivenet Router attempts the provider only after every local policy step has been exhausted.
+Hivenet Router calls the client's provider only after every local policy step has been exhausted, and only for a key that has an `external_fallback`.
 
 Local routing may be exhausted because:
 
@@ -248,14 +82,14 @@ Local routing may be exhausted because:
 - matching agents remain at capacity
 - local forward attempts exhaust their retry budgets
 
-Provider fallback is limited to requests using the `llm` capability.
+The external fallback is limited to requests using the `llm` capability.
 
 It is not used for:
 
 - embeddings
 - reranking
 
-Provider fallback also does not run after a client-side error that Hivenet Router considers non-retryable, such as:
+It also does not run after a client-side error that Hivenet Router considers non-retryable, such as:
 
 - malformed request data
 - invalid parameters
@@ -266,77 +100,33 @@ Trying another provider would not reliably correct those requests.
 
 ## Use it for chat generation
 
-Provider fallback is designed for OpenAI-style chat-generation requests:
+The external fallback serves OpenAI-style chat-generation requests:
 
 ```text
 POST /v1/chat/completions
 ```
 
 <Warning>
-  Provider fallback serves only non-streaming `POST /v1/chat/completions` requests. A request to any other endpoint (`/v1/messages`, `/v1/messages/count_tokens`, embeddings, reranking), or with `"stream": true`, is never sent to a provider and fails with the local error.
+  Only non-streaming `POST /v1/chat/completions` requests go to the provider. A request to any other endpoint (`/v1/messages`, `/v1/messages/count_tokens`, embeddings, reranking), or with `"stream": true`, is never sent to the provider and fails with the local error.
 
   The provider adapters reconstruct a supported chat request rather than forwarding the original raw body unchanged.
 </Warning>
 
-For predictable behavior, send simple text messages: fields outside the subset the fallback adapters understand are dropped.
+For predictable behavior, send simple text messages: fields outside the subset the adapters understand are dropped.
 
 ## Model substitution
 
-The provider model replaces the model requested by the client.
-
-For example, the client may request:
-
-```json
-{
-  "model": "meta-llama/Llama-3.1-8B-Instruct"
-}
-```
-
-The policy may specify:
-
-```yaml
-fallback_provider:
-  engine: openai
-  model: "<provider-model>"
-```
-
-When provider fallback runs, Hivenet Router sends:
-
-```json
-{
-  "model": "<provider-model>"
-}
-```
-
-to OpenAI.
-
-This has several consequences:
+The `external_fallback` model replaces the model requested by the client. A client requesting `meta-llama/Llama-3.1-8B-Instruct` on a key with `external_fallback.model: gpt-4o-mini` gets an answer from `gpt-4o-mini`. Consequences:
 
 - the response may come from a different model family
 - response quality and behavior may differ
 - tokenization and context limits may differ
 - provider billing applies to the substituted model
-- the provider model does not need to be registered by a Hivenet Router agent
-
-The provider model does not normally appear in:
-
-```text
-GET /v1/models
-```
-
-That catalog is built from registered Hivenet Router agents.
+- the provider model does not need to be registered by a Hivenet Router agent, and does not appear in `GET /v1/models`
 
 ## Client access and quotas
 
-Hivenet Router authorizes the **original requested model** before routing.
-
-For example, the client API key must be allowed to request:
-
-```text
-meta-llama/Llama-3.1-8B-Instruct
-```
-
-It does not need a Hivenet Router allowlist entry for the external provider model.
+Hivenet Router authorizes the **original requested model** before routing: the key must be allowed to request it. It does not need an allowlist entry for the provider model.
 
 Request identity and observability remain associated with the original requested model and tenant, but provider work does not consume local GPU resources:
 
@@ -344,39 +134,13 @@ Request identity and observability remain associated with the original requested
 - The global and per-key occupancy reservations are released as soon as routing hands the request to the provider.
 - Provider output does not charge the local output-tokens-per-minute bucket, and provider usage does not train the local model's learned estimator.
 - The provider path does not perform the normal post-response daily output-token deduction. Only the input reservation taken before routing affects the daily bucket.
-- Provider-reported input and output usage is still recorded in tenant Prometheus counters and the audit log, attributed to the originally requested model.
+- Provider-reported input and output usage is still recorded in tenant Prometheus counters and the audit log (`agent_id` `byok:<provider>`), attributed to the originally requested model.
 
-These are current implementation semantics rather than a claim that provider and local accounting are interchangeable. See [Admission control](/routing/admission-control) for the complete admission model.
+See [Admission control](/routing/admission-control) for the complete admission model.
 
-## OpenAI fallback
+## OpenAI
 
-Configure:
-
-```yaml
-fallback_provider:
-  engine: openai
-  model: "<openai-model>"
-```
-
-and:
-
-```bash
-export HIVENET_ROUTER_OPENAI_API_KEY="<openai-api-key>"
-```
-
-Hivenet Router sends:
-
-```text
-POST https://api.openai.com/v1/chat/completions
-```
-
-with:
-
-```text
-Authorization: Bearer <openai-api-key>
-```
-
-The configured provider model overrides the client’s original model.
+Hivenet Router sends `POST https://api.openai.com/v1/chat/completions` (or `HIVENET_ROUTER_OPENAI_BASE_URL`) with `Authorization: Bearer <the client's key>`. The `external_fallback` model overrides the client's original model.
 
 ### Request handling
 
@@ -411,52 +175,11 @@ This can include fields such as:
 
 ### Response handling
 
-Hivenet Router decodes the provider response into its OpenAI-compatible response type.
+Hivenet Router decodes the provider response into its OpenAI-compatible response type. The response must return HTTP `200`, contain at least one choice, and be valid JSON in the expected chat-completion shape.
 
-The response must:
+## Anthropic
 
-- return HTTP `200`
-- contain at least one choice
-- contain valid JSON in the expected chat-completion shape
-
-A successful response contains:
-
-```json
-{
-  "processed_by": "provider:openai"
-}
-```
-
-alongside the normal chat-completion fields.
-
-## Anthropic fallback
-
-Configure:
-
-```yaml
-fallback_provider:
-  engine: anthropic
-  model: "<anthropic-model>"
-```
-
-and:
-
-```bash
-export HIVENET_ROUTER_ANTHROPIC_API_KEY="<anthropic-api-key>"
-```
-
-Hivenet Router sends:
-
-```text
-POST https://api.anthropic.com/v1/messages
-```
-
-with:
-
-```text
-x-api-key: <anthropic-api-key>
-anthropic-version: 2023-06-01
-```
+Hivenet Router sends `POST https://api.anthropic.com/v1/messages` (or `HIVENET_ROUTER_ANTHROPIC_BASE_URL`) with `x-api-key: <the client's key>` and `anthropic-version: 2023-06-01`.
 
 ### Request translation
 
@@ -464,7 +187,7 @@ Hivenet Router converts its OpenAI-style internal chat request into an Anthropic
 
 It:
 
-- replaces the model with the configured Anthropic model
+- replaces the model with the `external_fallback` model
 - joins system-role messages into one top-level `system` string
 - forwards user and assistant messages
 - extracts text from message content
@@ -503,39 +226,12 @@ It:
 
 A response without a text content block is treated as a provider failure.
 
-This means a tool-only Anthropic response cannot currently be returned successfully through provider fallback.
+This means a tool-only Anthropic response cannot currently be returned successfully through the external fallback.
 
-A successful response contains:
-
-```json
-{
-  "processed_by": "provider:anthropic"
-}
-```
 
 ## Streaming limitations
 
-Provider fallback is not implemented as a streaming adapter: a streaming request is never sent to a provider, and fails with the local error.
-
-Use:
-
-```json
-{
-  "stream": false
-}
-```
-
-or omit `stream`.
-
-For OpenAI, a request with:
-
-```json
-{
-  "stream": true
-}
-```
-
-is not sent to the provider; the error says that the external fallback answers only non-streaming requests.
+The external fallback is not a streaming adapter: a streaming request is never sent to the provider, and fails with the local error, which says that the external fallback answers only non-streaming requests. Use `"stream": false`, or omit `stream`.
 
 ## Timeout behavior
 
@@ -554,7 +250,7 @@ The effective limit is therefore the shorter of:
 
 The default router request timeout is normally shorter than 120 seconds.
 
-If local routing and queueing consume most of the request deadline, little or no time may remain for the provider fallback.
+If local routing and queueing consume most of the request deadline, little or no time may remain for the provider call.
 
 For example, with:
 
@@ -571,87 +267,9 @@ Consider this interaction when configuring:
 - fallback-chain length
 - router request timeout
 
-## Complete OpenAI example
+## Test the external fallback
 
-```yaml
-routing_policy:
-  match:
-    region: EU-France
-    engine: vllm
-
-  exclude_if:
-    kv_cache_utilization:
-      gt: 0.85
-    success_rate:
-      lt: 0.95
-
-  strategy: least-loaded
-  max_tries: 3
-
-fallback_chain:
-  - name: any-local-agent
-
-    match: {}
-
-    strategy: least-loaded
-    max_tries: 2
-
-fallback_provider:
-  engine: openai
-  model: "<openai-model>"
-```
-
-Set the credential:
-
-```bash
-export HIVENET_ROUTER_OPENAI_API_KEY="<openai-api-key>"
-```
-
-Start the router:
-
-```bash
-./bin/hivenet-router \
-  --policy-file /etc/hivenet-router/policy.yaml \
-  ...
-```
-
-## Complete Anthropic example
-
-```yaml
-routing_policy:
-  match:
-    region: EU-France
-    engine: vllm
-
-  strategy: least-loaded
-  max_tries: 3
-
-fallback_chain:
-  - name: any-local-agent
-
-    match: {}
-
-    strategy: least-loaded
-    max_tries: 2
-
-fallback_provider:
-  engine: anthropic
-  model: "<anthropic-model>"
-```
-
-Set the credential:
-
-```bash
-export HIVENET_ROUTER_ANTHROPIC_API_KEY="<anthropic-api-key>"
-```
-
-Restart the router after changing the credential.
-
-## Test provider fallback
-
-Use a temporary policy that cannot match any local agent.
-
-For example:
+Give a test key an `external_fallback` with a provider account you control, and use a temporary policy that cannot match any local agent:
 
 ```yaml
 routing_policy:
@@ -659,76 +277,33 @@ routing_policy:
     tags:
       - provider-fallback-test-only
   strategy: least-loaded
-
-fallback_provider:
-  engine: openai
-  model: "<openai-model>"
 ```
 
-Do not add the test tag to any agent.
-
-Send a non-streaming request:
+Do not add the test tag to any agent. Send a non-streaming request with that key:
 
 ```bash
 curl -X POST \
   http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer $TEST_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "meta-llama/Llama-3.1-8B-Instruct",
     "stream": false,
-    "messages": [
-      {
-        "role": "user",
-        "content": "Reply with the word fallback."
-      }
-    ]
+    "messages": [{"role": "user", "content": "Reply with the word fallback."}]
   }' \
-  | jq '{
-      model,
-      processed_by,
-      usage,
-      choices
-    }'
+  | jq '{model, usage, choices}'
 ```
 
-A successful OpenAI fallback reports:
+The response `model` should be the `external_fallback` model, and the request's audit line shows `agent_id` `byok:<provider>`. Restore the production policy after the test.
 
-```json
-{
-  "processed_by": "provider:openai"
-}
-```
+## Monitor the external fallback
 
-A successful Anthropic fallback reports:
-
-```json
-{
-  "processed_by": "provider:anthropic"
-}
-```
-
-The response `model` should be the configured provider model rather than the original local model.
-
-Restore the production policy after the test.
-
-## Monitor provider fallback
-
-Successful provider fallbacks:
+Requests served by the clients' providers are routed requests with `region="byok"` and the provider as `engine`:
 
 ```promql
-rate(
-  hivenet_policy_provider_fallback_total[5m]
-)
-```
-
-This counter is labeled with the original model requested by the client.
-
-Successful fallbacks by original model:
-
-```promql
-sum by (model) (
+sum by (engine, model) (
   rate(
-    hivenet_policy_provider_fallback_total[5m]
+    hivenet_routing_requests_routed_total{region="byok"}[5m]
   )
 )
 ```
@@ -746,35 +321,7 @@ histogram_quantile(
 )
 ```
 
-Outbound provider responses by status:
-
-```promql
-sum by (provider, status_code) (
-  rate(
-    http_client_request_duration_seconds_count[5m]
-  )
-)
-```
-
-A network failure is recorded with:
-
-```text
-status_code="0"
-```
-
-Provider failures also increase:
-
-```text
-hivenet_policy_exhausted_total
-```
-
-and the corresponding failed-request metrics.
-
-<Note>
-  `hivenet_policy_provider_fallback_total` counts successful provider responses, not every attempted provider call.
-
-  Use the outbound HTTP histogram and router logs to observe failed attempts.
-</Note>
+Provider failures also increase `hivenet_policy_exhausted_total` and the corresponding failed-request metrics.
 
 ## Failure behavior
 
@@ -810,7 +357,7 @@ Provider failure can be caused by:
 - request timeout
 - a response with no usable completion
 
-The router logs the provider name, model, request ID, and outcome. It does not log the configured API key.
+The router logs the provider name, model, request ID, and outcome. It never logs the client's credential.
 
 ## Operational guidance
 
@@ -839,67 +386,59 @@ A sustained rise in provider fallback may indicate:
 
 Fallback should not quietly become the normal execution path unless that is intentional.
 
-### Control provider spending
+### Provider spending is the client's
 
-Provider requests may incur separate input and output charges.
-
-Use:
-
-- provider-side spending limits
-- budget alerts
-- restricted project credentials
-- Hivenet Router fallback metrics
-- tenant and model quotas
-
-Do not put current provider prices in the policy or assume they will remain stable.
+The provider bills the client's own account. Provider-side spending limits and budget alerts belong to the client; tell clients that enable BYOK that local outages turn into provider spend on their account.
 
 ### Rotate credentials
 
-Use a secrets manager where available.
+The client rotates its provider key, then the operator pushes it:
 
-After rotating a provider key:
+1. push the key again with the new `api_key` through the [admin API](/use-the-api/admin-endpoints), or, for a key in `auth.yaml`, update the environment variable named by `api_key_env` and restart the router
+2. run a controlled fallback test
+3. the client revokes the old credential
 
-1. update the router environment
-2. restart the router
-3. confirm that the policy loads
-4. run a controlled fallback test
-5. revoke the old credential
+## Removed: fallback_provider
+
+Earlier releases also had a policy-level `fallback_provider`, with router-wide credentials (`HIVENET_ROUTER_OPENAI_API_KEY`, `HIVENET_ROUTER_ANTHROPIC_API_KEY`). It sent **every** client's requests to the **operator's** provider account: the operator paid the provider and stood between the client and it. Bring your own key superseded it: each client's requests go to that client's own account, which the client pays directly.
+
+It is removed:
+
+- A policy that still declares `fallback_provider` is rejected: the router does not start with it, and a `SIGHUP` reload or `PUT /admin/policy` keeps the previous policy and reports `policy: fallback_provider was removed`. The router never ignores the block silently, so a policy cannot lose its external fallback unnoticed.
+- `HIVENET_ROUTER_OPENAI_API_KEY` and `HIVENET_ROUTER_ANTHROPIC_API_KEY` are ignored; the router logs a warning at startup when one is set.
+- The `hivenet_policy_provider_fallback_total` metric is gone; use `hivenet_routing_requests_routed_total{region="byok"}`.
+
+To migrate, remove the block from the policy:
+
+```yaml
+# Before: in the policy
+fallback_provider:
+  engine: openai
+  model: "gpt-4o-mini"
+```
+
+and give each client that needs an external fallback its own account on its API key, with its own credential. In `auth.yaml`:
+
+```yaml
+api:
+  mode: api-key
+  keys:
+    - key_hash: "<sha256-hash>"
+      metadata:
+        owner: "acme-corp"
+      external_fallback:
+        provider: "openai"
+        model: "gpt-4o-mini"
+        api_key_env: "ACME_OPENAI_KEY" # the client's key, never the operator's
+```
+
+or, with dynamic keys, add `"external_fallback": {"provider": "openai", "model": "gpt-4o-mini", "api_key": "<the client's key>"}` to the key's `PUT /admin/api-keys/{id}` body.
 
 ## Troubleshooting
 
 <AccordionGroup>
-  <Accordion title="The router does not start">
-    Check the error message.
-
-    If the policy uses OpenAI, confirm:
-
-    ```bash
-    echo "${HIVENET_ROUTER_OPENAI_API_KEY:+configured}"
-    ```
-
-    If it uses Anthropic:
-
-    ```bash
-    echo "${HIVENET_ROUTER_ANTHROPIC_API_KEY:+configured}"
-    ```
-
-    Also check that the policy engine is exactly:
-
-    ```text
-    openai
-    ```
-
-    or:
-
-    ```text
-    anthropic
-    ```
-  </Accordion>
-
-  <Accordion title="A policy reload is rejected">
-    A policy added through `SIGHUP` or the admin API is validated against the provider credentials loaded at router startup.
-
-    Adding the environment variable to your shell after the router is running is not enough. Restart the router so it can create the provider adapter.
+  <Accordion title="The router does not start, or a policy is rejected, with &quot;fallback_provider was removed&quot;">
+    The policy still declares `fallback_provider`. Remove the block and give each client that needs an external fallback an `external_fallback` on its API key. See [Removed: fallback_provider](#removed-fallback_provider).
   </Accordion>
 
   <Accordion title="Fallback is never attempted">
@@ -908,7 +447,8 @@ After rotating a provider key:
     - every local routing step was exhausted
     - the request uses the `llm` capability
     - the request did not fail with a non-retryable client error
-    - `fallback_provider` is at the policy’s top level
+    - the request's API key has an `external_fallback`
+    - the request is a non-streaming `POST /v1/chat/completions` with no scope narrower than `all`
     - the request deadline has not already expired
 
     Enable debug logs:
@@ -929,7 +469,7 @@ After rotating a provider key:
     - the credential belongs to the expected provider account or project
   </Accordion>
 
-  <Accordion title="Provider fallback is skipped for streaming requests">
+  <Accordion title="The external fallback is skipped for streaming requests">
     Set:
 
     ```json
@@ -941,20 +481,20 @@ After rotating a provider key:
     The provider adapters return one JSON response, never an SSE stream, so a streaming request is not sent to a provider.
   </Accordion>
 
-  <Accordion title="Anthropic fallback loses system or content data">
+  <Accordion title="Anthropic loses system or content data">
     System-role messages are joined into the top-level Anthropic `system` field.
 
     Anthropic-native top-level fields and non-text content may not survive the conversion into Hivenet Router’s internal OpenAI-style request.
 
-    Use a simple text Chat Completions request when provider fallback must behave predictably.
+    Use a simple text Chat Completions request when the external fallback must behave predictably.
   </Accordion>
 
-  <Accordion title="Anthropic returns a tool-use response and fallback fails">
+  <Accordion title="Anthropic returns a tool-use response and the fallback fails">
     The current response translator requires at least one text content block.
 
     Tool-only responses are treated as provider errors.
 
-    Do not depend on Anthropic tools through provider fallback in the current implementation.
+    Do not depend on Anthropic tools through the external fallback in the current implementation.
   </Accordion>
 
   <Accordion title="The provider call times out">

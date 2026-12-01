@@ -107,7 +107,7 @@ func newAgentHandlers(q chan *domain.PendingRequest, ctrl *admission.Controller,
 	exec := policy.NewExecutor(nil, nil, &policy.Policy{}, 0, 0)
 	return api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, func(string) int { return agents }, nil,
 		ctrl, nil, nil, nil,
 		nil, nil,
