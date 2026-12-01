@@ -449,6 +449,9 @@ func main() {
 	r, err := router.New(cfg)
 	if err != nil {
 		log.Errorf("Failed to create router: %v", err)
+		// Flush the bounded log writers: os.Exit skips them, and the error
+		// line would otherwise be lost.
+		logger.Close()
 		os.Exit(1)
 	}
 
@@ -490,6 +493,9 @@ func main() {
 	// 6. Blocks forever with select{}
 	if err := r.Start(); err != nil {
 		log.Errorf("Router error: %v", err)
+		// Flush the bounded log writers: os.Exit skips them, and the error
+		// line would otherwise be lost.
+		logger.Close()
 		os.Exit(1)
 	}
 }
