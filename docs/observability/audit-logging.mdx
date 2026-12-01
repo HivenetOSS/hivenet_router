@@ -130,6 +130,10 @@ The engine must be configured to report it: vLLM with `--enable-prompt-tokens-de
 
 A count above `input_tokens` (or below `0`) is bounded to `input_tokens` (or `0`) and counted in `hivenet_cached_input_clamped_total`. Embedding and reranking requests record `0` and `unknown`: their engines report no cache hits.
 
+A request served by an external provider records the provider's own count. With [bring your own key](/routing/provider-fallback#bring-your-own-key) (`agent_id` `byok:<provider>`) the client pays its provider directly, so the count is informational only.
+
+Cache writes (`cache_creation_input_tokens` on `/v1/messages`) are part of `input_tokens` and billed at the full input price: the engines behind the router charge nothing extra to write their prefix cache.
+
 <Info>
 On `/v1/messages`, `input_tokens` in the engine's usage excludes the prompt tokens read from or written to the cache (the Anthropic convention, which vLLM follows since v0.24). Hivenet Router records the whole prompt as `input_tokens` on the audit line: the engine's `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. `cached_input_tokens` is `cache_read_input_tokens`.
 </Info>

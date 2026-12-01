@@ -386,3 +386,32 @@ func TestMeter_AnthropicPromptIncludesCache(t *testing.T) {
 		}
 	}
 }
+
+// TestMeter_AnthropicDeltaNeverShrinksUsage: the usage counts are cumulative,
+// so a message_delta that repeats input_tokens without the cache fields, or
+// zeroes cache_read_input_tokens, keeps what message_start reported.
+func TestMeter_AnthropicDeltaNeverShrinksUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		delta          string
+		prompt, cached int
+	}{
+		{"delta repeats input_tokens only", `{"input_tokens":20,"output_tokens":5}`, 100, 80},
+		{"delta zeroes cache_read_input_tokens", `{"output_tokens":5,"cache_read_input_tokens":0}`, 100, 80},
+		{"delta repeats all three fields", `{"input_tokens":20,"cache_read_input_tokens":80,"cache_creation_input_tokens":0,"output_tokens":5}`, 100, 80},
+	} {
+		m := router.NewSSETokenMeter()
+		for _, e := range []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":20,"output_tokens":1,"cache_read_input_tokens":80}}}`,
+			`data: {"type":"message_delta","usage":` + tc.delta + `}`,
+			`data: {"type":"message_stop"}`,
+		} {
+			_, _ = m.Write([]byte(e + "\n\n"))
+		}
+		prompt, _ := m.Tokens(nil)
+		cached, _ := m.Cached()
+		if prompt != tc.prompt || cached != tc.cached {
+			t.Errorf("%s: prompt %d cached %d, want %d / %d", tc.name, prompt, cached, tc.prompt, tc.cached)
+		}
+	}
+}

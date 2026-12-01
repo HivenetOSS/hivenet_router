@@ -216,13 +216,6 @@ func (u *Usage) ClampCached() bool {
 	return clamped
 }
 
-// UnmarshalJSON also accepts the Anthropic usage shape (input_tokens /
-// output_tokens, no total), normalizing it into the OpenAI-named fields.
-// Without this, every /v1/messages response parsed as zero usage, so the
-// Anthropic dialect silently escaped output metering, OTPM charging, the
-// occupancy true-up, and estimator learning. Marshaling is unchanged (OpenAI
-// names); TotalTokens is synthesized when absent so "usage present" checks
-// (TotalTokens > 0) hold for both dialects.
 // AnthropicPromptTokens returns the whole prompt of an Anthropic-shaped usage
 // object. In that shape input_tokens EXCLUDES the prompt tokens read from or
 // written to the prompt cache (Anthropic's convention, also vLLM's /v1/messages
@@ -241,6 +234,13 @@ func AnthropicPromptTokens(input, cacheRead, cacheCreation *int) (int, bool) {
 	return total, true
 }
 
+// UnmarshalJSON also accepts the Anthropic usage shape (input_tokens /
+// output_tokens, no total), normalizing it into the OpenAI-named fields.
+// Without this, every /v1/messages response parsed as zero usage, so the
+// Anthropic dialect silently escaped output metering, OTPM charging, the
+// occupancy true-up, and estimator learning. Marshaling is unchanged (OpenAI
+// names); TotalTokens is synthesized when absent so "usage present" checks
+// (TotalTokens > 0) hold for both dialects.
 func (u *Usage) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		PromptTokens     int  `json:"prompt_tokens"`
