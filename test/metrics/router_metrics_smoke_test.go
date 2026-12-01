@@ -69,7 +69,6 @@ func TestRouterMetrics_EmitMethodsNoPanic(t *testing.T) {
 	// Routing-policy pipeline outcomes (primary / fallback / exhausted / reload).
 	m.PolicyPrimaryRouted(model)
 	m.PolicyFallbackRouted(model)
-	m.PolicyProviderFallbackRouted(model)
 	m.PolicyExhausted(model)
 	m.PolicyReload("sighup", "ok")
 

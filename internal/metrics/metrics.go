@@ -263,10 +263,6 @@ type RouterMetrics struct {
 	// and the client received a 503. Label: model.
 	policyExhausted *prometheus.CounterVec
 
-	// policyProviderFallbackRouted counts requests served by the closed-source
-	// provider fallback (after all local steps were exhausted). Label: model.
-	policyProviderFallbackRouted *prometheus.CounterVec
-
 	// --- Per-model wait queue metrics ---
 
 	// queueDepth is the instantaneous number of requests waiting for a
@@ -941,13 +937,6 @@ func NewRouterMetrics() *RouterMetrics {
 			},
 			[]string{"model"},
 		),
-		policyProviderFallbackRouted: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "hivenet_policy_provider_fallback_total",
-				Help: "Total requests served by the closed-source provider fallback after all local steps were exhausted.",
-			},
-			[]string{"model"},
-		),
 		queueDepth: prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name: "hivenet_queue_depth",
@@ -1149,7 +1138,6 @@ func NewRouterMetrics() *RouterMetrics {
 		m.policyPrimaryRouted,
 		m.policyFallbackRouted,
 		m.policyExhausted,
-		m.policyProviderFallbackRouted,
 		// Wait queue metrics
 		m.queueDepth,
 		m.admissionQueueDepth,
@@ -1658,12 +1646,6 @@ func (m *RouterMetrics) ResetAgentSeries() {
 	m.agentRTTVAR.Reset()
 	m.agentFailureTotal.Reset()
 	m.modelBackendFailureTotal.Reset()
-}
-
-// PolicyProviderFallbackRouted increments the counter for requests served by the
-// closed-source provider fallback after all local policy steps were exhausted.
-func (m *RouterMetrics) PolicyProviderFallbackRouted(model string) {
-	m.policyProviderFallbackRouted.With(prometheus.Labels{"model": model}).Inc()
 }
 
 // AgentUniversalUpdated refreshes all universal per-agent Prometheus metrics.

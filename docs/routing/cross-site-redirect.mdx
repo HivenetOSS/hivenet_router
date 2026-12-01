@@ -21,7 +21,7 @@ Every inference endpoint can redirect: `POST /v1/chat/completions`, `POST /v1/me
 3. Otherwise, if the sibling map lists another site inside the request’s scope that serves the model with the endpoint’s kind, the router answers `307` to it. Nothing is admitted, queued or charged to the key’s quota on this site.
 4. Otherwise, the request is handled here. When the map places the model on this site with `scale_from_zero: true`, it is held until the model wakes (see [Hold at zero](/routing/hold-at-zero)); otherwise it normally ends in `model_not_found`.
 
-A request whose key may not use the model is never redirected: it gets `403 model_forbidden` here. A redirect takes precedence over a policy’s `fallback_provider`: when a sibling serves the model, the request goes to the sibling, not to OpenAI or Anthropic.
+A request whose key may not use the model is never redirected: it gets `403 model_forbidden` here. A redirect takes precedence over a key’s `external_fallback`: when a sibling serves the model, the request goes to the sibling, not to the client's OpenAI or Anthropic account.
 
 ### Choosing the site
 
