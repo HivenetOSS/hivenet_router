@@ -105,6 +105,7 @@ type entry struct {
 	confirmedAt time.Time
 	lastUsed    time.Time
 	localSpend  float64 // spend on this router since amount arrived
+	epoch       uint64  // bumped when a newer amount arrives (localSpend restarts)
 	running     map[*Ticket]struct{}
 }
 
@@ -120,6 +121,7 @@ type Gate struct {
 	entries map[string]*entry
 	prices  map[string]Price
 	finals  []UsageRecord          // finished, not drained yet
+	cancels []func()               // cut functions to run once g.mu is released (see unlock)
 	buf     map[string]UsageRecord // compacted outage buffer: request id (running) or "f:"+id (final)
 	spool   *spool
 
@@ -219,6 +221,19 @@ func (g *Gate) Close() {
 	})
 }
 
+// unlock releases g.mu, then runs the cut functions queued while it was
+// held: a cut closes the backend response body, which may block on the
+// network, so it never runs under the gate's lock. Every path that can cut
+// (cutUserLocked) must release g.mu through unlock.
+func (g *Gate) unlock() {
+	fns := g.cancels
+	g.cancels = nil
+	g.mu.Unlock()
+	for _, f := range fns {
+		f()
+	}
+}
+
 // Reachable reports whether the service is reachable both ways (push stream
 // up, last drain acked).
 func (g *Gate) Reachable() bool { return g.pushUp.Load() && g.drainUp.Load() }
@@ -244,16 +259,16 @@ func (g *Gate) Admit(ctx context.Context, user, key, model, requestID string, in
 		e.lastUsed = now
 		if d, ok := g.decideLocked(e, now); ok {
 			t := g.admitLocked(d, e, user, key, model, requestID, inputTokens, now)
-			g.mu.Unlock()
+			g.unlock()
 			return t, d
 		}
 	}
-	g.mu.Unlock()
+	g.unlock()
 
 	snap, err := g.lookup(ctx, user)
 	now = g.now()
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlock()
 	if err == nil {
 		g.m.lookups.WithLabelValues("ok").Inc()
 		e := g.applyLocked(snap, now, true)
@@ -263,6 +278,12 @@ func (g *Gate) Admit(ctx context.Context, user, key, model, requestID string, in
 			d = Decision{Status: http.StatusPaymentRequired, Reason: reasonOr(e.reason)}
 		}
 		return g.admitLocked(d, e, user, key, model, requestID, inputTokens, now), d
+	}
+	if errors.Is(err, errUnknownUser) {
+		// not cached: a top-up or a new account must be seen on the next try
+		g.m.lookups.WithLabelValues("unknown").Inc()
+		g.m.denials.WithLabelValues(ReasonUnknownAccount).Inc()
+		return nil, Decision{Status: http.StatusPaymentRequired, Reason: ReasonUnknownAccount}
 	}
 	g.m.lookups.WithLabelValues("failed").Inc()
 	e := g.entries[user]
@@ -282,7 +303,7 @@ func (g *Gate) admitLocked(d Decision, e *entry, user, key, model, requestID str
 		return nil
 	}
 	t := &Ticket{g: g, e: e, id: requestID, user: user, key: key, model: model,
-		started: now, input: inputTokens}
+		started: now, input: inputTokens, epoch: e.epoch}
 	if e.running == nil {
 		e.running = map[*Ticket]struct{}{}
 	}
@@ -342,6 +363,8 @@ func (g *Gate) spendLocked(t *Ticket, cost float64) {
 	}
 	t.counted += cost
 	e := t.e
+	t.syncEpochLocked()
+	t.inEpoch += cost
 	e.localSpend += cost
 	if !e.authorized {
 		return
@@ -360,7 +383,7 @@ func (g *Gate) cutUserLocked(e *entry, reason string) {
 			g.m.cuts.WithLabelValues(reason).Inc()
 			t.cut = reason
 			if t.cancel != nil {
-				t.cancel()
+				g.cancels = append(g.cancels, t.cancel)
 			}
 		}
 	}
@@ -405,18 +428,27 @@ func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
 		g.m.priced.Set(float64(len(s.Prices)))
 	}
 	e := g.entries[string(s.UserID)]
+	created := false
 	if e == nil {
 		if !create {
 			return nil
 		}
-		e = &entry{}
+		e, created = &entry{}, true
 		g.entries[string(s.UserID)] = e
 	} else if s.Version < e.version {
 		g.m.staleSnapshots.Inc()
 		return e
 	}
+	// A newer version carries a new amount, which already accounts for what
+	// this router has spent so far: local spend restarts there. The same
+	// version again (a TTL re-lookup, a resync) only reconfirms the state;
+	// the spend counted against its amount stands, or a low user could spend
+	// the amount again on every re-lookup.
+	if created || s.Version > e.version {
+		e.amount, e.localSpend = s.Amount, 0
+		e.epoch++
+	}
 	e.authorized, e.reason, e.subscribers, e.low, e.version = s.Authorized, s.Reason, s.Subscribers, s.Low, s.Version
-	e.amount, e.localSpend = s.Amount, 0
 	e.confirmedAt = now
 	if !e.authorized && cutsRunning(e.reason) {
 		g.cutUserLocked(e, e.reason)
@@ -425,6 +457,15 @@ func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
 }
 
 // ---------- lookup ----------
+
+// errUnknownUser: the service answered 404 for a lookup. It is an answer,
+// not an outage: the account does not exist there, so the user is refused
+// (402 unknown_account) instead of failing closed with a retryable 503.
+var errUnknownUser = errors.New("billing: unknown account")
+
+// ReasonUnknownAccount is the refusal reason for an account the service
+// does not know.
+const ReasonUnknownAccount = "unknown_account"
 
 func (g *Gate) lookup(ctx context.Context, user string) (Snapshot, error) {
 	g.sfMu.Lock()
@@ -457,8 +498,8 @@ func (g *Gate) doLookup(user string) (Snapshot, error) {
 	for range min(2, len(g.cfg.URLs)) {
 		cur := g.cur.Load()
 		var s Snapshot
-		if s, err = g.lookupAt(g.url(), user); err == nil {
-			return s, nil
+		if s, err = g.lookupAt(g.url(), user); err == nil || errors.Is(err, errUnknownUser) {
+			return s, err
 		}
 		g.next(cur)
 	}

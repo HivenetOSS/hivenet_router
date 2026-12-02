@@ -339,6 +339,98 @@ func TestPricesComeFromTheService(t *testing.T) {
 	})
 }
 
+// TestReLookupKeepsLocalSpend: a re-lookup that returns the same version (the
+// cache TTL ran out, the balance did not change) must not forget what this
+// router already spent against that amount; only a newer version restarts it.
+func TestReLookupKeepsLocalSpend(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 1})
+	g := newGate(t, f, func(c *billing.Config) { c.TTLAllowed = 50 * time.Millisecond })
+	eventually(t, "push stream", g.Reachable)
+
+	tk, _ := admit(t, g, "alice", "req-1")
+	tk.Track(8)
+	tk.Finish(0, 8, true, billing.OutcomeOK)
+	time.Sleep(80 * time.Millisecond) // past the TTL: the next admit looks up again (same version)
+	before := f.lookupCount()
+	tk2, d := admit(t, g, "alice", "req-2")
+	if !d.Admitted() || f.lookupCount() == before {
+		t.Fatalf("expected an admitted re-lookup (admitted=%v, lookups %d -> %d)", d.Admitted(), before, f.lookupCount())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tk2.Bind(cancel)
+	tk2.Track(2) // 8 + 2 = the amount
+	if ctx.Err() == nil {
+		t.Fatal("the re-lookup reset local spend: the user could spend the amount again")
+	}
+
+	// a newer version carries a new amount: spend restarts there
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 2})
+	time.Sleep(80 * time.Millisecond)
+	if _, d := admit(t, g, "alice", "req-3"); !d.Admitted() {
+		t.Fatalf("a newer amount did not restart local spend: %+v", d)
+	}
+}
+
+// TestDiscardAfterNewAmountKeepsSpend: a request admitted before a newer
+// amount arrived and discarded after it takes back nothing from the new
+// amount's spend (its cost is already in that amount), so local spend never
+// goes below what was spent since.
+func TestDiscardAfterNewAmountKeepsSpend(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+
+	old, _ := admit(t, g, "alice", "req-old")
+	old.Track(6)
+	f.push <- billing.Snapshot{UserID: "alice", Event: "amount", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 2}
+	eventually(t, "new amount applied", func() bool {
+		tk, d := admit(t, g, "alice", fmt.Sprintf("probe-%d", time.Now().UnixNano()))
+		if !d.Admitted() {
+			return false
+		}
+		defer tk.Discard()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		tk.Bind(cancel)
+		tk.Track(5) // 5 < 10: with the old spend (6) still counted this would cut
+		return ctx.Err() == nil
+	})
+	cur, _ := admit(t, g, "alice", "req-cur")
+	cur.Track(9)
+	old.Discard() // must not give back the old 6 out of the new amount
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cur.Bind(cancel)
+	cur.Track(10)
+	if ctx.Err() == nil {
+		t.Fatal("discarding a request from the previous amount gave the user extra spend")
+	}
+}
+
+// TestUnknownAccountIs402: a 404 from the lookup is an answer, not an outage:
+// the user is refused with 402 unknown_account (no retry loop on a 503), the
+// other replica is not tried, and nothing is cached.
+func TestUnknownAccountIs402(t *testing.T) {
+	f := newFakeService(t)
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+	for i := range 2 {
+		if _, d := admit(t, g, "ghost", fmt.Sprintf("req-%d", i)); d.Status != http.StatusPaymentRequired || d.Reason != billing.ReasonUnknownAccount {
+			t.Fatalf("unknown account: %+v, want 402 %s", d, billing.ReasonUnknownAccount)
+		}
+	}
+	if n := f.lookupCount(); n != 2 {
+		t.Fatalf("lookups = %d, want 2 (not cached, one per request)", n)
+	}
+	f.set(billing.Snapshot{UserID: "ghost", Authorized: true, Amount: 5, Subscribers: 1, Version: 1})
+	if _, d := admit(t, g, "ghost", "req-after"); !d.Admitted() {
+		t.Fatalf("account created afterwards still refused: %+v", d)
+	}
+}
+
 // TestHealthyBalanceNoLocalStop: without low, spending past the amount is
 // left to the service (its block), not stopped locally.
 func TestHealthyBalanceNoLocalStop(t *testing.T) {
