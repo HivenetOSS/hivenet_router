@@ -32,13 +32,16 @@ type fakeService struct {
 	lookups int
 	subs    map[string]bool
 	push    chan billing.Snapshot
+	// prices is stamped on every state the service sends, as a real service
+	// does: pricing belongs to the service.
+	prices map[string]billing.Price
 
 	down atomic.Bool // every endpoint answers 503 (push stream closes)
 }
 
 func newFakeService(t *testing.T) *fakeService {
 	f := &fakeService{t: t, users: map[string]billing.Snapshot{}, subs: map[string]bool{},
-		push: make(chan billing.Snapshot, 64)}
+		push: make(chan billing.Snapshot, 64), prices: map[string]billing.Price{"*": price}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if f.down.Load() {
@@ -50,6 +53,7 @@ func newFakeService(t *testing.T) *fakeService {
 		f.lookups++
 		s, ok := f.users[id]
 		f.subs[id] = true
+		s.Prices = f.prices
 		f.mu.Unlock()
 		if !ok {
 			http.NotFound(w, r)
@@ -68,6 +72,7 @@ func newFakeService(t *testing.T) *fakeService {
 		f.mu.Lock()
 		for _, id := range req.Add {
 			if s, ok := f.users[id]; ok {
+				s.Prices = f.prices
 				out.States = append(out.States, s)
 			}
 		}
@@ -104,6 +109,9 @@ func newFakeService(t *testing.T) *fakeService {
 			case <-r.Context().Done():
 				return
 			case s := <-f.push:
+				f.mu.Lock()
+				s.Prices = f.prices
+				f.mu.Unlock()
 				b, _ := json.Marshal(s)
 				fmt.Fprintf(w, "data: %s\n\n", b)
 				fl.Flush()
@@ -158,7 +166,6 @@ func newGate(t *testing.T, f *fakeService, mod func(*billing.Config)) *billing.G
 		URLs: []string{f.srv.URL}, RouterID: "r1", Policloud: "pc1",
 		DrainInterval: 50 * time.Millisecond, PushIdle: 2 * time.Second,
 		LookupTimeout: 300 * time.Millisecond, PostTimeout: 300 * time.Millisecond,
-		DefaultPrice: price,
 	}
 	if mod != nil {
 		mod(&cfg)
@@ -293,6 +300,43 @@ func TestLowBalanceLocalStop(t *testing.T) {
 	if _, d := admit(t, g, "alice", "req-2"); d.Status != http.StatusPaymentRequired {
 		t.Fatalf("new request past the amount: %+v", d)
 	}
+}
+
+// TestPricesComeFromTheService: the router has no price of its own. With no
+// price table from the service it counts no local spend (only the service's
+// block stops the user); once the service sends prices, the local stop works.
+func TestPricesComeFromTheService(t *testing.T) {
+	f := newFakeService(t)
+	f.prices = nil
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+
+	tk, _ := admit(t, g, "alice", "req-1")
+	ctx, cancel := context.WithCancel(context.Background())
+	tk.Bind(cancel)
+	tk.Track(100)
+	if ctx.Err() != nil {
+		t.Fatal("cut with no price table: the router priced tokens on its own")
+	}
+	tk.Finish(0, 100, true, billing.OutcomeOK)
+
+	f.mu.Lock()
+	f.prices = map[string]billing.Price{"*": price}
+	f.mu.Unlock()
+	f.push <- billing.Snapshot{UserID: "alice", Event: "amount", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 2}
+	eventually(t, "price table applied", func() bool {
+		tk, d := admit(t, g, "alice", fmt.Sprintf("probe-%d", time.Now().UnixNano()))
+		if !d.Admitted() {
+			return false
+		}
+		defer tk.Discard()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		tk.Bind(cancel)
+		tk.Track(10)
+		return ctx.Err() != nil
+	})
 }
 
 // TestHealthyBalanceNoLocalStop: without low, spending past the amount is
@@ -478,7 +522,8 @@ func TestReplicaFailover(t *testing.T) {
 func TestDiscardBillsNothing(t *testing.T) {
 	f := newFakeService(t)
 	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 1})
-	g := newGate(t, f, func(c *billing.Config) { c.DefaultPrice = billing.Price{Input: 1, Output: 1} })
+	f.prices = map[string]billing.Price{"*": {Input: 1, Output: 1}}
+	g := newGate(t, f, nil)
 	eventually(t, "push stream", g.Reachable)
 	tk, d := g.Admit(context.Background(), "alice", "k1", "m1", "req-1", 9)
 	if !d.Admitted() {
@@ -542,7 +587,7 @@ func TestNumericUserID(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/users/"):
-			fmt.Fprint(w, `{"user_id":42,"authorized":true,"amount":5,"subscribers":1,"version":1}`)
+			fmt.Fprint(w, `{"user_id":42,"authorized":true,"amount":5,"subscribers":1,"version":1,"prices":{"*":{"input":0,"output":1}}}`)
 		case r.URL.Path == "/push":
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
@@ -550,7 +595,7 @@ func TestNumericUserID(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	g, err := billing.New(billing.Config{URLs: []string{srv.URL}, RouterID: "r1", DefaultPrice: price})
+	g, err := billing.New(billing.Config{URLs: []string{srv.URL}, RouterID: "r1"})
 	if err != nil {
 		t.Fatal(err)
 	}

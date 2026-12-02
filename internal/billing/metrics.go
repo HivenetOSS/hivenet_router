@@ -15,6 +15,7 @@ type gateMetrics struct {
 	pushSilent     prometheus.Counter
 	pushBad        prometheus.Counter
 	staleSnapshots prometheus.Counter
+	priced         prometheus.Gauge
 	resynced       prometheus.Counter
 	cached         prometheus.Gauge
 	drainUp        prometheus.Gauge
@@ -45,6 +46,8 @@ func newGateMetrics() *gateMetrics {
 			Help: "Push streams dropped by the watchdog after a silence."}),
 		pushBad: prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "push_events_invalid_total",
 			Help: "Push lines that could not be parsed."}),
+		priced: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "price_table_entries",
+			Help: "Entries in the price table the billing service sent (0: none yet, local spend is not counted)"}),
 		staleSnapshots: prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "stale_snapshots_total",
 			Help: "States ignored because a newer version was cached."}),
 		resynced: prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "resynced_users_total",
@@ -74,6 +77,6 @@ func newGateMetrics() *gateMetrics {
 func (g *Gate) Collectors() []prometheus.Collector {
 	m := g.m
 	return []prometheus.Collector{m.lookups, m.denials, m.cuts, m.finals, m.pushEvents, m.pushUp,
-		m.pushSilent, m.pushBad, m.staleSnapshots, m.resynced, m.cached, m.drainUp, m.drained,
+		m.pushSilent, m.pushBad, m.staleSnapshots, m.priced, m.resynced, m.cached, m.drainUp, m.drained,
 		m.drainFailed, m.drainLag, m.buffered, m.replayed, m.spoolErrors}
 }

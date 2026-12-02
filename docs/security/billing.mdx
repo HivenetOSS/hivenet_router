@@ -43,7 +43,6 @@ HIVENET_ROUTER_ROUTER_ID=router-eu-1 \
 | `HIVENET_ROUTER_BILLING_SPOOL_DIR` | Empty | Keep the outage buffer on local disk (fsynced every second). Size the disk for the longest outage you ride out |
 | `HIVENET_ROUTER_BILLING_TTL` | `45s` | Re-ask about an allowed account after this |
 | `HIVENET_ROUTER_BILLING_STALE_CEILING` | `2h` | Service unreachable: serve a known account at most this long |
-| `HIVENET_ROUTER_BILLING_INPUT_PRICE`, `HIVENET_ROUTER_BILLING_OUTPUT_PRICE` | `0` | Cost of one token, in the service's balance unit, until the service sends its price table. With no price the router cannot count spend, so the low-balance stop and the outage share never fire; the service's block still does |
 | `HIVENET_ROUTER_ROUTER_ID` | Hostname | This router's name to the service |
 
 ## The service contract
@@ -73,7 +72,7 @@ A state is:
 }
 ```
 
-`version` grows with every change of the account; the router ignores a state older than the one it holds. `subscribers` is how many routers hold the account (the divisor of the outage share). `prices` is optional and replaces the router's price table when present. `user_id` may also be a JSON number, for a service that keys accounts by integer; the router always sends it back as a string.
+`version` grows with every change of the account; the router ignores a state older than the one it holds. `subscribers` is how many routers hold the account (the divisor of the outage share). `prices` is the cost of one token per model (`"*"` for every model not listed), in the unit of `amount`. **Pricing belongs to the service**: the router has no price setting and uses the last table the service sent. Send it on every lookup and push, or at least on the first one; a table replaces the previous one. Until the router has a table it counts no local spend, so the low-balance stop and the outage share do not fire and only the service's block stops an account (`hivenet_billing_price_table_entries` is `0`). `user_id` may also be a JSON number, for a service that keys accounts by integer; the router always sends it back as a string.
 
 A usage record is:
 
@@ -107,6 +106,7 @@ Records may arrive more than once (after a retry or a replay): store finals once
 | `hivenet_billing_lookups_total{result}` | Lookups to the service |
 | `hivenet_billing_push_stream_up` | `1` while the push stream is connected |
 | `hivenet_billing_usage_drain_up` | `1` while the last usage drain was acknowledged |
+| `hivenet_billing_price_table_entries` | Entries in the price table the service sent; `0` means none yet |
 | `hivenet_billing_usage_drain_lag_seconds` | Age of the oldest usage record not yet acknowledged; `0` when everything is sent. Alert when it grows past a few seconds |
 | `hivenet_billing_usage_buffered_records` | Usage held while the service is unreachable |
 | `hivenet_billing_usage_records_drained_total`, `hivenet_billing_usage_drain_failures_total` | Usage sent, and failed drains |

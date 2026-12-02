@@ -344,8 +344,6 @@ type Config struct {
 	//   BillingSpoolDir      outage buffer on local disk ("" = memory only)
 	//   BillingTTL           re-ask about an allowed user after this (45s)
 	//   BillingStaleCeiling  service unreachable: serve a cached user at most this long (2h)
-	//   BillingInputPrice / BillingOutputPrice  cost of a token, in the service's
-	//                        balance unit, until the service sends its prices
 	// Env: HIVENET_ROUTER_BILLING_MODE, HIVENET_ROUTER_BILLING_URL, HIVENET_ROUTER_BILLING_POLICLOUD,
 	// HIVENET_ROUTER_BILLING_SPOOL_DIR, HIVENET_ROUTER_BILLING_TTL,
 	// HIVENET_ROUTER_BILLING_STALE_CEILING, HIVENET_ROUTER_BILLING_INPUT_PRICE,
@@ -356,8 +354,6 @@ type Config struct {
 	BillingSpoolDir     string
 	BillingTTL          time.Duration
 	BillingStaleCeiling time.Duration
-	BillingInputPrice   float64
-	BillingOutputPrice  float64
 
 	// EnvErrors collects invalid environment values that LoadFromEnv could
 	// not apply and that must stop startup (see the key-store settings).
@@ -953,20 +949,6 @@ func loadBillingEnv(cfg *Config) {
 			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("%s=%q: must be a duration > 0", env, v))
 		} else {
 			*dst = d
-		}
-	}
-	for env, dst := range map[string]*float64{
-		"HIVENET_ROUTER_BILLING_INPUT_PRICE":  &cfg.BillingInputPrice,
-		"HIVENET_ROUTER_BILLING_OUTPUT_PRICE": &cfg.BillingOutputPrice,
-	} {
-		v := strings.TrimSpace(os.Getenv(env))
-		if v == "" {
-			continue
-		}
-		if f, err := strconv.ParseFloat(v, 64); err != nil || f < 0 {
-			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("%s=%q: must be a number >= 0", env, v))
-		} else {
-			*dst = f
 		}
 	}
 }

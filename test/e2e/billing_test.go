@@ -147,13 +147,12 @@ func (f *fakeBilling) finals() map[string]map[string]any {
 
 // billedStack starts a router (billing on, api-key auth with the given keys)
 // and one agent on backend, and waits until the model is served.
-func billedStack(t *testing.T, billingURL string, outputPrice float64, backend *httptest.Server, keys ...testKey) string {
+func billedStack(t *testing.T, billingURL string, backend *httptest.Server, keys ...testKey) string {
 	t.Helper()
 	auth := writeAuthYAML(keys...)
 	baseURL, cfg := startRouterWith(t, routerOpts{AuthYAML: auth, AdminKey: "admin-key-billing-e2e", Mutate: func(c *config.Config) {
 		c.BillingMode = config.BillingModeCentralGate
 		c.BillingURLs = []string{billingURL}
-		c.BillingOutputPrice = outputPrice
 		c.BillingSpoolDir = filepath.Join(t.TempDir(), "spool")
 		c.RouterID = "e2e-router"
 	}})
@@ -178,9 +177,10 @@ func TestBillingE2E_BlockCutsStream(t *testing.T) {
 		t.Skip("skipping e2e stack in -short mode")
 	}
 	f := newFakeBilling(t)
-	f.users["acme"] = map[string]any{"user_id": "acme", "authorized": true, "amount": 1e6, "subscribers": 1, "version": 1}
+	f.users["acme"] = map[string]any{"user_id": "acme", "authorized": true, "amount": 1e6, "subscribers": 1, "version": 1,
+		"prices": map[string]any{"*": map[string]float64{"output": 1}}}
 	backend := slowStreamBackend(t, 200, 20*time.Millisecond) // ~4 s
-	baseURL := billedStack(t, f.srv.URL, 1, backend, testKey{Token: "tok-acme", Owner: "acme", Name: "k"})
+	baseURL := billedStack(t, f.srv.URL, backend, testKey{Token: "tok-acme", Owner: "acme", Name: "k"})
 
 	resp, err := chat(baseURL, "tok-acme", true)
 	if err != nil {
@@ -251,7 +251,6 @@ func TestBillingE2E_ReservedKeyNeverCallsService(t *testing.T) {
 	baseURL, cfg := startRouterWith(t, routerOpts{AuthYAML: auth, AdminKey: "admin-key-billing-e2e", Mutate: func(c *config.Config) {
 		c.BillingMode = config.BillingModeCentralGate
 		c.BillingURLs = []string{f.srv.URL}
-		c.BillingOutputPrice = 1
 		c.RouterID = "e2e-router"
 	}})
 	startAgentWith(t, cfg, backend.URL, filepath.Join(t.TempDir(), "id.key"), func(ac *config.AgentConfig) {
@@ -281,22 +280,18 @@ func TestBillingE2E_ReservedKeyNeverCallsService(t *testing.T) {
 // TestBillingE2E_RigReconciliation runs traffic against an external billing
 // service (the billing-mocks rig's centralgate-uas) and reconciles: every
 // request the backend served appears once in the service's ledger, with the
-// backend's exact output tokens. Set HIVENET_TEST_BILLING_URL to the UAS and
-// HIVENET_TEST_BILLING_PRICE to its SPEND_PER_TOKEN; the tenant must be an
-// integer id the rig knows (HIVENET_TEST_BILLING_USER, default 1001).
+// backend's exact output tokens. Set HIVENET_TEST_BILLING_URL to the UAS; it
+// sends its own prices. The tenant must be an integer id the rig knows
+// (HIVENET_TEST_BILLING_USER, default 1001).
 func TestBillingE2E_RigReconciliation(t *testing.T) {
 	url := os.Getenv("HIVENET_TEST_BILLING_URL")
 	if url == "" {
 		t.Skip("HIVENET_TEST_BILLING_URL not set (point it at the billing-mocks centralgate-uas)")
 	}
 	user := envOr("HIVENET_TEST_BILLING_USER", "1001")
-	var price float64
-	if _, err := fmt.Sscanf(envOr("HIVENET_TEST_BILLING_PRICE", "1e-5"), "%g", &price); err != nil {
-		t.Fatal(err)
-	}
 	const chunks, requests = 40, 30
 	backend := slowStreamBackend(t, chunks, 2*time.Millisecond)
-	baseURL := billedStack(t, url, price, backend, testKey{Token: "tok-rig", Owner: user, Name: "rig"})
+	baseURL := billedStack(t, url, backend, testKey{Token: "tok-rig", Owner: user, Name: "rig"})
 
 	before := uasCounters(t, url)
 	var served atomic.Int32

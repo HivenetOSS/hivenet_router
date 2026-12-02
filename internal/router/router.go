@@ -2454,7 +2454,6 @@ func (r *Router) setupBilling() error {
 		SpoolDir:     cfg.BillingSpoolDir,
 		TTLAllowed:   cfg.BillingTTL,
 		StaleCeiling: cfg.BillingStaleCeiling,
-		DefaultPrice: billing.Price{Input: cfg.BillingInputPrice, Output: cfg.BillingOutputPrice},
 	})
 	if err != nil {
 		return err

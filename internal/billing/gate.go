@@ -65,11 +65,6 @@ type Config struct {
 	// SpoolDir, when set, keeps the outage buffer on disk there.
 	SpoolDir string
 
-	// DefaultPrice prices tokens until the service sends a price table. With
-	// no price at all the router cannot count local spend, so the low-balance
-	// stop and the outage cap never fire (the service's block still does).
-	DefaultPrice Price
-
 	// HTTPClient for calls; nil uses a pooled client.
 	HTTPClient *http.Client
 }
@@ -186,9 +181,6 @@ func New(cfg Config) (*Gate, error) {
 		}
 		g.spool = sp
 		g.replayLocked(recs)
-	}
-	if cfg.DefaultPrice == (Price{}) {
-		log.Warn("billing: no default price; local stops wait for the service's price table")
 	}
 	return g, nil
 }
@@ -390,6 +382,11 @@ func reasonOr(r string) string {
 	return r
 }
 
+// priceLocked is the cost of model's tokens from the service's price table
+// (the service owns pricing; the router has no price setting). A model the
+// table does not price, and "*" absent, costs 0: the router then counts no
+// local spend for it, so the low-balance stop and the outage cap do not fire
+// for it, and only the service's block stops it.
 func (g *Gate) priceLocked(model string) Price {
 	if p, ok := g.prices[model]; ok {
 		return p
@@ -397,7 +394,7 @@ func (g *Gate) priceLocked(model string) Price {
 	if p, ok := g.prices["*"]; ok {
 		return p
 	}
-	return g.cfg.DefaultPrice
+	return Price{}
 }
 
 // applyLocked installs a snapshot unless an older version; a block cuts the
@@ -405,6 +402,7 @@ func (g *Gate) priceLocked(model string) Price {
 func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
 	if s.Prices != nil {
 		g.prices = s.Prices
+		g.m.priced.Set(float64(len(s.Prices)))
 	}
 	e := g.entries[string(s.UserID)]
 	if e == nil {
