@@ -131,7 +131,7 @@ func newSitePolicy(t *testing.T, id string, healthy map[string]int, keys *auth.D
 	healthyCount := func(model string) int { return healthy[model] }
 	h := api.NewHandlers(
 		nil, nil, s.queue, 2*time.Second,
-		exec, nil, nil, lim,
+		exec, nil, lim,
 		nil, nil, nil, nil, keys, nil,
 		healthyCount,
 		nil, ctrl, nil, nil, nil, nil, nil,
@@ -673,7 +673,7 @@ func disable(t *testing.T, s *testSite) {
 	keys := testKeys(t)
 	lim := newCountingLimiter()
 	none := func(string) int { return 0 }
-	h := api.NewHandlers(nil, nil, s.queue, 2*time.Second, nil, nil, nil, lim,
+	h := api.NewHandlers(nil, nil, s.queue, 2*time.Second, nil, nil, lim,
 		nil, nil, nil, nil, keys, nil, none, nil, nil, nil, nil, nil, nil, nil)
 	s.engine = inferenceEngine(h, redirect.Wrap(nil, keys, keys), lim, none)
 }
@@ -1050,7 +1050,7 @@ func TestRedirect_RoundTrip(t *testing.T) {
 // TestSiblingMapAdmin: GET and POST /admin/sibling-map with the schema 3 format.
 func TestSiblingMapAdmin(t *testing.T) {
 	s := newSite(t, "a", nil, testKeys(t))
-	h := api.NewHandlers(nil, nil, nil, time.Second, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := api.NewHandlers(nil, nil, nil, time.Second, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	e := gin.New()
 	e.GET("/admin/sibling-map", h.GetSiblingMap)
 	e.POST("/admin/sibling-map", h.ReplaceSiblingMap)

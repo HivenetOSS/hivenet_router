@@ -147,23 +147,22 @@ type ChatResponse struct {
 	UsageEstimated bool `json:"-"`
 }
 
-// providerProcessedByPrefix marks a response served by a cloud provider
-// fallback (OpenAI/Anthropic) instead of a local agent; the providers stamp
-// ProcessedBy as "provider:<engine>".
+// providerProcessedByPrefix is the ProcessedBy stamp the provider clients
+// (OpenAI/Anthropic) put on their responses, "provider:<engine>"; the router
+// restamps a BYOK response "byok:<engine>" (BYOKProcessedByPrefix).
 const providerProcessedByPrefix = "provider:"
 
-// ServedByProvider reports whether this response came from the cloud provider
-// fallback rather than a local GPU replica. Provider tokens are billed to the
-// operator's provider account and consume no local KV cache or decode
-// throughput, so the local-resource accounting (OTPM charge, estimator
-// learning) must skip them.
+// ServedByProvider reports whether this response came from an external
+// provider (the client's own account, BYOK) rather than a local GPU replica.
+// Provider tokens consume no local KV cache or decode throughput, so the
+// local-resource accounting (OTPM charge, estimator learning) must skip them.
 func (r *ChatResponse) ServedByProvider() bool {
 	return strings.HasPrefix(r.ProcessedBy, providerProcessedByPrefix) || strings.HasPrefix(r.ProcessedBy, BYOKProcessedByPrefix)
 }
 
 // BYOKProcessedByPrefix marks a response served by the client's own provider
 // account (ProcessedBy "byok:openai"): the audit log and billing tell it
-// apart from the operator's provider ("provider:openai").
+// apart from local GPU work, since the client pays its provider directly.
 const BYOKProcessedByPrefix = "byok:"
 
 // Choice represents a response choice
