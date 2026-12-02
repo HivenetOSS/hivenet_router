@@ -2432,11 +2432,11 @@ func (r *Router) healthMonitor(ctx context.Context) {
 	}
 }
 
-// setupBilling connects the router to the billing service when one is
-// configured (internal/billing). Off otherwise.
+// setupBilling connects the router to the billing service when
+// BillingMode is central-gate (internal/billing). Off otherwise.
 func (r *Router) setupBilling() error {
 	cfg := r.cfg
-	if len(cfg.BillingURLs) == 0 {
+	if cfg.BillingMode != config.BillingModeCentralGate {
 		return nil
 	}
 	id := cfg.RouterID

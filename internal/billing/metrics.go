@@ -20,6 +20,7 @@ type gateMetrics struct {
 	drainUp        prometheus.Gauge
 	drained        prometheus.Counter
 	drainFailed    prometheus.Counter
+	drainLag       prometheus.Gauge
 	buffered       prometheus.Gauge
 	replayed       prometheus.Counter
 	spoolErrors    prometheus.Counter
@@ -56,6 +57,8 @@ func newGateMetrics() *gateMetrics {
 			Help: "Usage records acknowledged by the billing service."}),
 		drainFailed: prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "usage_drain_failures_total",
 			Help: "Usage drains that failed."}),
+		drainLag: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "usage_drain_lag_seconds",
+			Help: "Age of the oldest usage record not yet acknowledged, at the last drain (0 once all are acked)."}),
 		buffered: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "usage_buffered_records",
 			Help: "Usage records held while the billing service is unreachable (compacted)."}),
 		replayed: prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "usage_spool_replayed_total",
@@ -72,5 +75,5 @@ func (g *Gate) Collectors() []prometheus.Collector {
 	m := g.m
 	return []prometheus.Collector{m.lookups, m.denials, m.cuts, m.finals, m.pushEvents, m.pushUp,
 		m.pushSilent, m.pushBad, m.staleSnapshots, m.resynced, m.cached, m.drainUp, m.drained,
-		m.drainFailed, m.buffered, m.replayed, m.spoolErrors}
+		m.drainFailed, m.drainLag, m.buffered, m.replayed, m.spoolErrors}
 }

@@ -23,7 +23,7 @@ type recordingMeter struct {
 var _ domain.UsageMeter = (*recordingMeter)(nil)
 
 func (m *recordingMeter) Bind(context.CancelFunc) {}
-func (m *recordingMeter) Progress(n int) {
+func (m *recordingMeter) Track(n int) {
 	m.mu.Lock()
 	m.progress = append(m.progress, n)
 	m.mu.Unlock()

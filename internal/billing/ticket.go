@@ -53,9 +53,9 @@ func (t *Ticket) Cut() string {
 	return t.cut
 }
 
-// Progress records the output tokens streamed so far (a running count,
+// Track records the output tokens streamed so far (a running count,
 // estimated or exact). Spend grows with it, and a local stop can fire.
-func (t *Ticket) Progress(outputTokens int) {
+func (t *Ticket) Track(outputTokens int) {
 	if t == nil {
 		return
 	}

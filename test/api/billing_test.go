@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ type billingService struct {
 func newBillingService(t *testing.T, users ...billing.Snapshot) *billingService {
 	b := &billingService{users: map[string]billing.Snapshot{}}
 	for _, u := range users {
-		b.users[u.UserID] = u
+		b.users[string(u.UserID)] = u
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -194,4 +195,45 @@ func TestPassthrough_BillingOffByDefault(t *testing.T) {
 		t.Fatal("request not queued")
 	}
 	<-done
+}
+
+// TestPassthrough_BillingReservedNeverCallsService: a key with a reservation
+// runs on dedicated replicas and is never billed through the service: no
+// lookup, no meter, no usage.
+func TestPassthrough_BillingReservedNeverCallsService(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/push" {
+			calls.Add(1)
+		}
+		http.Error(w, "should not be called", http.StatusTeapot)
+	}))
+	defer srv.Close()
+	q := make(chan *domain.PendingRequest, 1)
+	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
+	h.SetBilling(newBillingGate(t, srv.URL))
+
+	c, w := newCtx("/v1/chat/completions", []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	c.Set("tenant_id", "acme")
+	c.Set("reservation", "acme-dedicated")
+	done := make(chan struct{})
+	go func() { h.Passthrough(c); close(done) }()
+	select {
+	case pending := <-q:
+		if pending.Usage != nil {
+			t.Fatal("reserved request carries a billing meter")
+		}
+		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{}`), ProcessedBy: "agent-1",
+			Usage: domain.Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2}}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("reserved request not queued (status %d)", w.Code)
+	}
+	<-done
+	time.Sleep(100 * time.Millisecond) // a drain would have run by now
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("reserved traffic made %d calls to the billing service", n)
+	}
+	if v, _ := c.Get("audit_billing_mode"); v != "reserved" {
+		t.Fatalf("billing_mode = %v, want reserved", v)
+	}
 }

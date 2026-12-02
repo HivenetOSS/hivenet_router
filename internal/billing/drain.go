@@ -74,6 +74,16 @@ func (g *Gate) drainOnce() {
 	g.buf = map[string]UsageRecord{}
 	g.mu.Unlock()
 
+	// lag: how long the oldest record waiting here has waited
+	var oldest int64
+	for _, rec := range all {
+		if oldest == 0 || rec.Ts < oldest {
+			oldest = rec.Ts
+		}
+	}
+	if oldest > 0 {
+		g.m.drainLag.Set(max(0, float64(g.now().UnixMilli()-oldest)/1000))
+	}
 	sent := 0
 	for len(all) > 0 {
 		n := min(drainBatch, len(all))
@@ -100,6 +110,7 @@ func (g *Gate) drainOnce() {
 		log.Info("billing: usage drain recovered, outage buffer shipped")
 		g.m.drainUp.Set(1)
 	}
+	g.m.drainLag.Set(0)
 	g.mu.Lock()
 	empty := len(g.buf) == 0
 	if empty && g.spool != nil {

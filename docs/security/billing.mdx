@@ -4,16 +4,18 @@ description: "Connect the router to an external billing service that admits each
 sidebarTitle: "Billing service"
 ---
 
-The router can defer the money decision to an external **billing service**. The service keeps each account's balance and charges it; the router asks it whether an account may be served, caches the answer, stops accounts it is told to stop, and sends it every request's token usage. Billing is off unless `HIVENET_ROUTER_BILLING_URL` is set.
+The router can defer the money decision to an external **billing service**. The service keeps each account's balance and charges it; the router asks it whether an account may be served, caches the answer, stops accounts it is told to stop, and sends it every request's token usage. Billing is off unless `HIVENET_ROUTER_BILLING_MODE=central-gate` is set (with `HIVENET_ROUTER_BILLING_URL`).
 
 The billed account is the API key's tenant (`metadata.owner` in `auth.yaml`, `owner` for keys pushed through `/admin/api-keys`).
+
+A key with a `reservation` (dedicated replicas) is not billed through the service: its requests never call it, carry no usage records, and are logged in the audit log with `billing_mode: reserved`. Every other billed request is logged with `billing_mode: central-gate`.
 
 ## What the router does
 
 | When | The router |
 |---|---|
 | First request of an account | Asks the service (`GET /users/{account}`) and caches the answer: 45 s for an allowed account, 10 s for a blocked one. Concurrent requests share one lookup. |
-| Account blocked | Refuses new requests with [`402 insufficient_credits`](/reference/error-codes#insufficient_credits) and **stops the account's running requests**. Tokens already streamed are billed. |
+| Account blocked | Refuses new requests with [`402 insufficient_credits`](/reference/error-codes#insufficient_credits). When the reason is `no_credits` (the balance ran out) it also **stops the account's running requests**, ending each stream with an `insufficient_credits` error frame; tokens already streamed are billed. Any other reason (a suspended account, say) lets running requests finish. |
 | Account's balance low | Counts the account's spend on this router against the balance the service pushed, and stops the account there itself, without waiting for the service's block. |
 | Every second | Sends usage (`POST /usage`): each running stream's latest token count, and one final record per finished request (exact counts when the backend reports them, the outcome `ok`, `aborted` or `error`). |
 | Service unreachable | Keeps serving accounts it already knows, for at most the stale ceiling (2 h) and at most this router's share of the last balance (`balance / routers holding the account`); running requests are stopped at that share. Accounts it does not know are refused with [`503 billing_unavailable`](/reference/error-codes#billing_unavailable). Usage is kept, compacted to the latest count per stream plus the finals, and sent when the service is back. |
@@ -26,6 +28,7 @@ Count-tokens requests (`/v1/messages/count_tokens`) are not billed. Embeddings a
 ## Turn it on
 
 ```bash
+HIVENET_ROUTER_BILLING_MODE=central-gate \
 HIVENET_ROUTER_BILLING_URL=https://billing-1.internal,https://billing-2.internal \
 HIVENET_ROUTER_BILLING_SPOOL_DIR=/var/lib/hivenet-router/billing \
 HIVENET_ROUTER_ROUTER_ID=router-eu-1 \
@@ -34,7 +37,8 @@ HIVENET_ROUTER_ROUTER_ID=router-eu-1 \
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HIVENET_ROUTER_BILLING_URL` | Empty (off) | Base URLs of the service replicas, comma-separated; a failed call moves to the next |
+| `HIVENET_ROUTER_BILLING_MODE` | `off` | `off` or `central-gate`. `central-gate` without a URL refuses to start |
+| `HIVENET_ROUTER_BILLING_URL` | Empty | Base URLs of the service replicas, comma-separated; a failed call moves to the next |
 | `HIVENET_ROUTER_BILLING_POLICLOUD` | Empty | Stamped on every usage record |
 | `HIVENET_ROUTER_BILLING_SPOOL_DIR` | Empty | Keep the outage buffer on local disk (fsynced every second). Size the disk for the longest outage you ride out |
 | `HIVENET_ROUTER_BILLING_TTL` | `45s` | Re-ask about an allowed account after this |
@@ -69,7 +73,7 @@ A state is:
 }
 ```
 
-`version` grows with every change of the account; the router ignores a state older than the one it holds. `subscribers` is how many routers hold the account (the divisor of the outage share). `prices` is optional and replaces the router's price table when present.
+`version` grows with every change of the account; the router ignores a state older than the one it holds. `subscribers` is how many routers hold the account (the divisor of the outage share). `prices` is optional and replaces the router's price table when present. `user_id` may also be a JSON number, for a service that keys accounts by integer; the router always sends it back as a string.
 
 A usage record is:
 
@@ -103,6 +107,7 @@ Records may arrive more than once (after a retry or a replay): store finals once
 | `hivenet_billing_lookups_total{result}` | Lookups to the service |
 | `hivenet_billing_push_stream_up` | `1` while the push stream is connected |
 | `hivenet_billing_usage_drain_up` | `1` while the last usage drain was acknowledged |
+| `hivenet_billing_usage_drain_lag_seconds` | Age of the oldest usage record not yet acknowledged; `0` when everything is sent. Alert when it grows past a few seconds |
 | `hivenet_billing_usage_buffered_records` | Usage held while the service is unreachable |
 | `hivenet_billing_usage_records_drained_total`, `hivenet_billing_usage_drain_failures_total` | Usage sent, and failed drains |
 | `hivenet_billing_requests_finished_total{outcome}` | Final records by outcome |

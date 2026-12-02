@@ -946,6 +946,12 @@ func (p *RequestProcessor) drainStream(
 	defer cancel()
 	defer pw.Close()
 	defer resp.Body.Close()
+	if pending.Usage != nil {
+		// A billing stop must end the copy below now: cancelling the context
+		// does not interrupt a body read on every transport (libp2p streams
+		// keep delivering), so the stop also closes the body.
+		pending.Usage.Bind(func() { cancel(); _ = resp.Body.Close() })
+	}
 	// Forward bytes to the client byte-exact while a copy feeds the token
 	// meter (TeeReader never alters the forwarded stream). The capturing
 	// reader records an upstream (agent) read failure separately so it can be
@@ -1165,7 +1171,7 @@ func contentObserver(pending *domain.PendingRequest) func(delta string) {
 		bytesSoFar += len(delta)
 		if tokens := bytesSoFar / 4; tokens > tokensSoFar {
 			tokensSoFar = tokens
-			u.Progress(tokens)
+			u.Track(tokens)
 		}
 	}
 }
