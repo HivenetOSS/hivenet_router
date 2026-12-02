@@ -38,6 +38,7 @@ func newBillingService(t *testing.T, users ...billing.Snapshot) *billingService 
 			http.NotFound(w, r)
 			return
 		}
+		s.Prices = map[string]billing.Price{"*": {Output: 1}} // the service owns pricing
 		_ = json.NewEncoder(w).Encode(s)
 	})
 	mux.HandleFunc("POST /usage", func(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +74,7 @@ func (b *billingService) final(id string) (billing.UsageRecord, bool) {
 func newBillingGate(t *testing.T, url string) *billing.Gate {
 	t.Helper()
 	g, err := billing.New(billing.Config{URLs: []string{url}, RouterID: "r-test",
-		DrainInterval: 20 * time.Millisecond, DefaultPrice: billing.Price{Output: 1}})
+		DrainInterval: 20 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
