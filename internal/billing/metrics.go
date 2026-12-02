@@ -31,7 +31,7 @@ func newGateMetrics() *gateMetrics {
 	const ns = "hivenet_billing"
 	m := &gateMetrics{
 		lookups: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "lookups_total",
-			Help: "Lookups to the billing service, by result (ok, failed)."}, []string{"result"}),
+			Help: "Lookups to the billing service, by result (ok, unknown, failed)."}, []string{"result"}),
 		denials: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "denials_total",
 			Help: "Requests refused by billing, by reason. billing_unavailable is a fail-closed refusal: alert on it."}, []string{"reason"}),
 		cuts: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "stream_cuts_total",

@@ -454,7 +454,7 @@ Only on a router with a [billing service](/security/billing) configured.
 HTTP 402
 ```
 
-The account may not use inference now. The message ends with the reason: `no_credits` (balance spent; the router may stop the account itself once the balance is low), `outage_cap` (the billing service is unreachable and this router's share of the last known balance is spent), or a reason the billing service sends (for example `suspended`). Do not retry until the account has credits; a top-up unblocks it within seconds.
+The account may not use inference now. The message ends with the reason: `no_credits` (balance spent; the router may stop the account itself once the balance is low), `outage_cap` (the billing service is unreachable and this router's share of the last known balance is spent), `unknown_account` (the billing service does not know the account), or a reason the billing service sends (for example `suspended`). Do not retry until the account has credits; a top-up unblocks it within seconds.
 
 A stream that billing stops mid-generation ends with a terminal error frame instead (HTTP `200` on the wire). The tokens streamed before it are billed.
 

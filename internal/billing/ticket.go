@@ -19,11 +19,16 @@ type Ticket struct {
 
 	input, output int     // latest counts
 	counted       float64 // spend already counted for this request
-	sentOutput    int     // output count of the last running record drained
-	sentAny       bool
-	cut           string // why the router cut it ("" = not cut)
-	cancel        context.CancelFunc
-	done          bool
+	// inEpoch is the part of counted in the entry's current amount epoch:
+	// what Discard or a true-up may take back from localSpend. Spend counted
+	// before a newer amount arrived is already in that amount.
+	inEpoch    float64
+	epoch      uint64
+	sentOutput int // output count of the last running record drained
+	sentAny    bool
+	cut        string // why the router cut it ("" = not cut)
+	cancel     context.CancelFunc
+	done       bool
 }
 
 // Bind registers the function that stops the request's backend call; a
@@ -33,13 +38,13 @@ func (t *Ticket) Bind(cancel context.CancelFunc) {
 		return
 	}
 	t.g.mu.Lock()
-	defer t.g.mu.Unlock()
+	defer t.g.unlock()
 	if t.done {
 		return
 	}
 	t.cancel = cancel
 	if t.cut != "" {
-		cancel()
+		t.g.cancels = append(t.g.cancels, cancel)
 	}
 }
 
@@ -61,7 +66,7 @@ func (t *Ticket) Track(outputTokens int) {
 	}
 	g := t.g
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlock()
 	if t.done || outputTokens <= t.output {
 		return
 	}
@@ -104,15 +109,28 @@ func (t *Ticket) Discard() {
 		return
 	}
 	t.done = true
-	t.e.localSpend -= t.counted
+	t.syncEpochLocked()
+	t.e.localSpend -= t.inEpoch
 	delete(t.e.running, t)
+}
+
+// syncEpochLocked drops inEpoch when a newer amount arrived since it was
+// counted: that spend is in the new amount, not in localSpend.
+func (t *Ticket) syncEpochLocked() {
+	if t.epoch != t.e.epoch {
+		t.epoch, t.inEpoch = t.e.epoch, 0
+	}
 }
 
 func (g *Gate) finishLocked(t *Ticket, in, out int, exact bool, outcome, reason string) {
 	p := g.priceLocked(t.model)
 	if total := p.Input*float64(in) + p.Output*float64(out); total != t.counted {
-		// true-up from the estimate to the final counts; never cuts (done)
-		t.e.localSpend += total - t.counted
+		// true-up from the estimate to the final counts; never cuts (done).
+		// A correction downwards takes back at most what is in this epoch.
+		t.syncEpochLocked()
+		delta := max(total-t.counted, -t.inEpoch)
+		t.e.localSpend += delta
+		t.inEpoch += delta
 		t.counted = total
 	}
 	t.done = true

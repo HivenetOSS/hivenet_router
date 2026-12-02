@@ -6,7 +6,7 @@ sidebarTitle: "Billing service"
 
 The router can defer the money decision to an external **billing service**. The service keeps each account's balance and charges it; the router asks it whether an account may be served, caches the answer, stops accounts it is told to stop, and sends it every request's token usage. Billing is off unless `HIVENET_ROUTER_BILLING_MODE=central-gate` is set (with `HIVENET_ROUTER_BILLING_URL`).
 
-The billed account is the API key's tenant (`metadata.owner` in `auth.yaml`, `owner` for keys pushed through `/admin/api-keys`).
+The billed account is the API key's tenant (`metadata.owner` in `auth.yaml`, `owner` for keys pushed through `/admin/api-keys`). A request with no account (API auth off, or a key without an owner) is refused with `402 insufficient_credits` without asking the service: there is nobody to bill. Turn on API-key auth before turning billing on.
 
 A key with a `reservation` (dedicated replicas) is not billed through the service: its requests never call it, carry no usage records, and are logged in the audit log with `billing_mode: reserved`. Every other billed request is logged with `billing_mode: central-gate`.
 
@@ -14,9 +14,9 @@ A key with a `reservation` (dedicated replicas) is not billed through the servic
 
 | When | The router |
 |---|---|
-| First request of an account | Asks the service (`GET /users/{account}`) and caches the answer: 45 s for an allowed account, 10 s for a blocked one. Concurrent requests share one lookup. |
+| First request of an account | Asks the service (`GET /users/{account}`) and caches the answer: 45 s for an allowed account, 10 s for a blocked one. Concurrent requests share one lookup. A `404` means the service does not know the account: the request is refused with `402 insufficient_credits` (`unknown_account`) and nothing is cached, so the account is asked about again on its next request. |
 | Account blocked | Refuses new requests with [`402 insufficient_credits`](/reference/error-codes#insufficient_credits). When the reason is `no_credits` (the balance ran out) it also **stops the account's running requests**, ending each stream with an `insufficient_credits` error frame; tokens already streamed are billed. Any other reason (a suspended account, say) lets running requests finish. |
-| Account's balance low | Counts the account's spend on this router against the balance the service pushed, and stops the account there itself, without waiting for the service's block. |
+| Account's balance low | Counts the account's spend on this router against the balance the service pushed, and stops the account there itself, without waiting for the service's block. The count restarts only when the service sends a newer `version` (a new balance); a re-lookup of the same version keeps it. |
 | Every second | Sends usage (`POST /usage`): each running stream's latest token count, and one final record per finished request (exact counts when the backend reports them, the outcome `ok`, `aborted` or `error`). |
 | Service unreachable | Keeps serving accounts it already knows, for at most the stale ceiling (2 h) and at most this router's share of the last balance (`balance / routers holding the account`); running requests are stopped at that share. Accounts it does not know are refused with [`503 billing_unavailable`](/reference/error-codes#billing_unavailable). Usage is kept, compacted to the latest count per stream plus the finals, and sent when the service is back. |
 | Router stops | Ends running requests as `aborted` and sends the usage once. With a spool directory, what could not be sent is replayed on the next start, and requests that died with the old process are closed as `aborted`. |

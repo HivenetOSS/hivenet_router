@@ -104,7 +104,7 @@ func (g *Gate) subscribeOnce(base string) (connected bool, err error) {
 		g.m.pushEvents.WithLabelValues(eventLabel(s.Event)).Inc()
 		g.mu.Lock()
 		g.applyLocked(s, g.now(), false)
-		g.mu.Unlock()
+		g.unlock()
 	}
 	if ctx.Err() != nil {
 		return true, nil
@@ -142,7 +142,7 @@ func (g *Gate) resync() {
 		for _, s := range out.States {
 			g.applyLocked(s, now, false)
 		}
-		g.mu.Unlock()
+		g.unlock()
 		g.m.resynced.Add(float64(len(chunk)))
 	}
 }
@@ -208,7 +208,11 @@ func (g *Gate) call(ctx context.Context, method, u string, body []byte, out any)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		return fmt.Errorf("%s %s: %s", method, u, resp.Status)
+		err := fmt.Errorf("%s %s: %s", method, u, resp.Status)
+		if resp.StatusCode == http.StatusNotFound {
+			err = fmt.Errorf("%w: %w", errUnknownUser, err)
+		}
+		return err
 	}
 	if out == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)

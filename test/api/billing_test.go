@@ -238,3 +238,32 @@ func TestPassthrough_BillingReservedNeverCallsService(t *testing.T) {
 		t.Fatalf("billing_mode = %v, want reserved", v)
 	}
 }
+
+// TestPassthrough_BillingRefusesAnonymous: with billing on, a request with no
+// account to bill (API auth off) is refused without asking the service.
+func TestPassthrough_BillingRefusesAnonymous(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/push" {
+			calls.Add(1)
+		}
+		http.Error(w, "should not be called", http.StatusTeapot)
+	}))
+	defer srv.Close()
+	q := make(chan *domain.PendingRequest, 1)
+	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
+	h.SetBilling(newBillingGate(t, srv.URL))
+
+	c, w := newCtx("/v1/chat/completions", []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	h.Passthrough(c) // no tenant_id: anonymous
+	if w.Code != http.StatusPaymentRequired {
+		t.Fatalf("status %d, want 402; body %s", w.Code, w.Body.String())
+	}
+	if len(q) != 0 {
+		t.Fatal("an anonymous request was queued")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("anonymous request made %d calls to the billing service", n)
+	}
+}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"hivenet_router/internal/auth"
 	"hivenet_router/internal/billing"
 	"hivenet_router/internal/domain"
 )
@@ -48,6 +49,13 @@ func (h *Handlers) admitBilling(c *gin.Context, model string, m reqMeta, inputEs
 		return nil, true
 	}
 	c.Set(auditKeyBillingMode, billingModeCentralGate)
+	if m.tenantID == "" || m.tenantID == auth.AnonymousID {
+		// No account to bill (API auth off, or a key without an owner): the
+		// service cannot be asked about it and serving it would be unpaid.
+		writeRouterError(c, http.StatusPaymentRequired, domain.ErrCodeInsufficientCredits,
+			"inference is not available without an account: billing needs an API key with an owner", domain.SourceRouter)
+		return nil, false
+	}
 	t, d := h.billing.Admit(c.Request.Context(), m.tenantID, m.keyID, model, m.requestID, inputEstimate)
 	if d.Admitted() {
 		return t, true
