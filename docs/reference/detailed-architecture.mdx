@@ -608,7 +608,7 @@ When zero healthy replicas exist, quota admission is skipped so routing can retu
 
 #### Cross-site redirect and hold at zero
 
-With [cross-site redirect](/routing/cross-site-redirect) enabled, a request for a model with no healthy agent here is checked against the sibling map before quota. When a sibling site in the request’s scope serves the model, the router answers `307` to it, and nothing is admitted, queued or charged here. When the map places the model on this site with `scale_from_zero: true` instead, and the key may use the model, the request passes quota and is then [held](/routing/hold-at-zero) until an agent for the model registers, before the model admission below. A request for a model the key may not use is never held.
+With [cross-site redirect](/routing/cross-site-redirect) enabled, a request for a model with no healthy agent here is checked against the sibling map before quota. When a sibling site in the request’s scope serves the model, the router answers `307` to it, and nothing is admitted, queued or charged here. A chat request for a model that is full here can also be redirected to a sibling with room, before quota or at admission (the [overload spill](/routing/cross-site-redirect#overload-spill)). When the map places the model on this site with `scale_from_zero: true` instead, and the key may use the model, the request passes quota and is then [held](/routing/hold-at-zero) until an agent for the model registers, before the model admission below. A request for a model the key may not use is never held.
 
 ### 4. Model authorization and admission
 

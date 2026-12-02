@@ -400,7 +400,7 @@ HTTP 307
 Location: https://<sibling-site>/v1/chat/completions?rt=<redirect token>
 ```
 
-Returned only when [cross-site redirect](/routing/cross-site-redirect) is enabled and no healthy agent on this site serves the model, while the sibling map lists another site that does. It applies to every inference endpoint, including `/v1/embeddings` and `/v1/rerank`. It is not a failure: the body explains the redirect to clients that do not follow redirects automatically.
+Returned only when [cross-site redirect](/routing/cross-site-redirect) is enabled and no healthy agent on this site serves the model, while the sibling map lists another site that does. It applies to every inference endpoint, including `/v1/embeddings` and `/v1/rerank`. A chat request for a model that is full on this site can also get it when a sibling has room (the [overload spill](/routing/cross-site-redirect#overload-spill)). It is not a failure: the body explains the redirect to clients that do not follow redirects automatically.
 
 ```json
 {

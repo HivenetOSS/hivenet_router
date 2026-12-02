@@ -559,7 +559,7 @@ Model and capability remain hard constraints throughout the chain. A fallback st
 
 Several Hivenet Router deployments, each called a site, can share one public hostname while running different models. With `--site-id` set and a sibling map pushed to every router, a request for a model that has no healthy agent on this site gets `307 Temporary Redirect` to a sibling site that serves it.
 
-- A redirect never replaces a working local agent: it happens only when no healthy agent here serves the model.
+- A redirect never replaces a working local agent with room. When the model is full here, the [overload spill](/routing/cross-site-redirect#overload-spill) can send a chat request to a sibling that runs the model and has room.
 - The redirect is decided before quota, so the redirecting router charges nothing.
 - It takes precedence over `fallback_provider`: when a sibling serves the model, the request goes to the sibling, not to an external provider.
 - `X-Hivenet-Scope` bounds where a request may go, by default the country it landed in.
