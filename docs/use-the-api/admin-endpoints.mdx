@@ -128,7 +128,40 @@ Response:
 
 It returns HTTP `200` while the router process is running. It does not report whether agents or inference backends are available.
 
-Use it for load balancers, process monitoring, and liveness probes.
+`/health` runs none of the router's HTTP middleware, so a stalled log output cannot delay its response. Its responses carry no `X-Request-ID` or CORS headers, and the probe does not appear in the HTTP server metrics, traces, access log or audit log.
+
+Use `/health` for process monitoring and liveness probes. Use [`/ready`](#readiness) for load-balancer health checks and readiness probes.
+
+## Readiness
+
+```text
+GET /ready
+```
+
+This endpoint does not use admin authentication.
+
+```bash
+curl http://localhost:8080/ready
+```
+
+Response:
+
+```json
+{
+  "status": "ready"
+}
+```
+
+It returns HTTP `200` while the router can serve requests. Like `/health`, it runs none of the router's HTTP middleware and is not audited.
+
+It returns HTTP `503` in two cases:
+
+| Reason | Response body |
+| --- | --- |
+| The process received `SIGTERM` | `{"status": "unready", "reason": "shutting down"}` |
+| The audit log cannot keep up, so the router is rejecting requests | `{"status": "unready", "reason": "audit log unavailable"}` |
+
+For the audit threshold, the recommended probe, `preStop` and `terminationGracePeriodSeconds` settings, and the metrics to alert on, see [Delivery guarantees](/observability/audit-logging#delivery-guarantees).
 
 ## Router health
 
