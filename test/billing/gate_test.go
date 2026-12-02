@@ -23,7 +23,7 @@ import (
 // fakeService is a billing service: users and their states, the usage it
 // received, a push stream, and switches to make it fail.
 type fakeService struct {
-	t   *testing.T
+	t   testing.TB
 	srv *httptest.Server
 
 	mu      sync.Mutex
@@ -39,7 +39,7 @@ type fakeService struct {
 	down atomic.Bool // every endpoint answers 503 (push stream closes)
 }
 
-func newFakeService(t *testing.T) *fakeService {
+func newFakeService(t testing.TB) *fakeService {
 	f := &fakeService{t: t, users: map[string]billing.Snapshot{}, subs: map[string]bool{},
 		push: make(chan billing.Snapshot, 64), prices: map[string]billing.Price{"*": price}}
 	mux := http.NewServeMux()
@@ -160,7 +160,7 @@ func (f *fakeService) lookupCount() int {
 // price: one output token costs 1, input tokens are free, so spend = output tokens.
 var price = billing.Price{Input: 0, Output: 1}
 
-func newGate(t *testing.T, f *fakeService, mod func(*billing.Config)) *billing.Gate {
+func newGate(t testing.TB, f *fakeService, mod func(*billing.Config)) *billing.Gate {
 	t.Helper()
 	cfg := billing.Config{
 		URLs: []string{f.srv.URL}, RouterID: "r1", Policloud: "pc1",
