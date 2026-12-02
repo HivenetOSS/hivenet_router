@@ -11,32 +11,42 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
+	"syscall"
 )
 
 // spool is the on-disk copy of the outage buffer: one JSON record per line,
 // appended and fsynced every second while the drain fails, emptied once the
 // buffer has shipped, replayed on start. Each record is written once; replay
-// compacts them again.
+// compacts them again. The file is named after the router id and locked, so
+// routers sharing a directory never touch each other's records.
 type spool struct {
 	path string
 
 	// guarded by Gate.mu
 	pending []UsageRecord
-	rewrite bool // truncate before writing pending (the file was compacted)
+	rewrite bool                // replace the file with pending (it was compacted)
+	dropped map[string]struct{} // request ids discarded since the last write
 
 	fmu sync.Mutex // the file
 	f   *os.File
 }
 
-func openSpool(dir string) (*spool, []UsageRecord, error) {
+var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
+
+func openSpool(dir, routerID string) (*spool, []UsageRecord, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, fmt.Errorf("billing: spool dir: %w", err)
 	}
-	path := filepath.Join(dir, "usage.spool")
+	path := filepath.Join(dir, "usage-"+unsafeName.ReplaceAllString(routerID, "_")+".spool")
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, nil, fmt.Errorf("billing: spool: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, nil, fmt.Errorf("billing: spool %s is held by another router process (same router id?): %w", path, err)
 	}
 	recs, err := readSpool(f)
 	if err != nil {
@@ -67,39 +77,102 @@ func readSpool(f *os.File) ([]UsageRecord, error) {
 	return out, nil
 }
 
-// spoolSync writes the pending records and fsyncs.
+// dropLocked forgets request id: its pending records are removed, and the
+// next write compacts the file without it. Safe on a nil spool.
+func (s *spool) dropLocked(id string) {
+	if s == nil {
+		return
+	}
+	kept := s.pending[:0]
+	for _, r := range s.pending {
+		if r.RequestID != id {
+			kept = append(kept, r)
+		}
+	}
+	s.pending = kept
+	if s.dropped == nil {
+		s.dropped = map[string]struct{}{}
+	}
+	s.dropped[id] = struct{}{}
+}
+
+// spoolSync writes the pending records and fsyncs. A rewrite (after replay,
+// or when records were dropped) replaces the file atomically with the whole
+// outage buffer.
 func (g *Gate) spoolSync() {
 	if g.spool == nil {
 		return
 	}
+	s := g.spool
+	// fmu is held across the snapshot and the write, so two syncs never
+	// interleave: an append cannot land in a file a rewrite is replacing.
+	s.fmu.Lock()
+	defer s.fmu.Unlock()
 	g.mu.Lock()
-	recs, rewrite := g.spool.pending, g.spool.rewrite
-	g.spool.pending, g.spool.rewrite = nil, false
+	recs, rewrite := s.pending, s.rewrite || len(s.dropped) > 0
+	if rewrite {
+		recs = make([]UsageRecord, 0, len(g.buf))
+		for _, r := range g.buf {
+			recs = append(recs, r)
+		}
+	}
+	s.pending, s.rewrite, s.dropped = nil, false, nil
 	g.mu.Unlock()
 	if len(recs) == 0 && !rewrite {
 		return
 	}
-	s := g.spool
-	s.fmu.Lock()
-	defer s.fmu.Unlock()
+	var err error
 	if rewrite {
-		if err := s.f.Truncate(0); err != nil {
-			log.Warnf("billing: spool truncate: %v", err)
-		}
-	}
-	w := bufio.NewWriter(s.f)
-	for _, r := range recs {
-		b, _ := json.Marshal(r)
-		_, _ = w.Write(append(b, '\n'))
-	}
-	err := w.Flush()
-	if err == nil {
-		err = s.f.Sync()
+		err = s.replaceLocked(recs)
+	} else {
+		err = writeRecords(s.f, recs)
 	}
 	if err != nil {
 		g.m.spoolErrors.Inc()
 		log.Warnf("billing: spool write: %v", err)
 	}
+}
+
+func writeRecords(f *os.File, recs []UsageRecord) error {
+	w := bufio.NewWriter(f)
+	for _, r := range recs {
+		b, _ := json.Marshal(r)
+		_, _ = w.Write(append(b, '\n'))
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// replaceLocked writes recs to a temp file, fsyncs it and renames it over the
+// spool, so a crash leaves either the old file or the new one, never a
+// truncated one. The lock moves to the new file.
+func (s *spool) replaceLocked(recs []UsageRecord) error {
+	tmp := s.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return err
+	}
+	if err := writeRecords(f, recs); err != nil {
+		f.Close()
+		return err
+	}
+	if err := os.Rename(tmp, s.path); err != nil {
+		f.Close()
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(s.path)); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	s.f.Close()
+	s.f = f
+	return nil
 }
 
 // spoolClear empties the file once the buffer has shipped.

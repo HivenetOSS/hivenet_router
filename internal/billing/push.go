@@ -12,7 +12,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,15 +45,26 @@ func (g *Gate) pushLoop() {
 
 // subscribeOnce reads one push stream until it ends, goes silent past
 // PushIdle, or the gate stops. connected reports whether it was accepted.
+// The connect itself is bounded (the transport's ResponseHeaderTimeout) and
+// cancelled by Close, so a service that accepts the connection and never
+// answers cannot hang the gate or shutdown.
 func (g *Gate) subscribeOnce(base string) (connected bool, err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go func() {
+		select {
+		case <-g.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		base+"/push?router="+url.QueryEscape(g.cfg.RouterID), nil)
 	if err != nil {
 		return false, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	g.authorize(req)
 	resp, err := g.sse.Do(req)
 	if err != nil {
 		return false, err
@@ -73,9 +86,6 @@ func (g *Gate) subscribeOnce(base string) (connected bool, err error) {
 		for {
 			select {
 			case <-done:
-				return
-			case <-g.stop:
-				cancel()
 				return
 			case <-t.C:
 				if g.now().Sub(time.UnixMilli(g.pushLast.Load())) > g.cfg.PushIdle {
@@ -157,21 +167,47 @@ func (g *Gate) pruneLoop() {
 			return
 		case <-t.C:
 		}
-		now := g.now()
-		var gone []string
-		g.mu.Lock()
-		for id, e := range g.entries {
-			if now.Sub(e.lastUsed) > g.cfg.IdleEvict && len(e.running) == 0 {
-				delete(g.entries, id)
-				gone = append(gone, id)
-			}
+		g.prune()
+	}
+}
+
+func (g *Gate) prune() {
+	now := g.now()
+	var gone []string
+	g.mu.Lock()
+	for id, e := range g.entries {
+		if now.Sub(e.lastUsed) > g.cfg.IdleEvict && len(e.running) == 0 {
+			delete(g.entries, id)
+			gone = append(gone, id)
 		}
-		g.m.cached.Set(float64(len(g.entries)))
-		g.mu.Unlock()
-		if len(gone) > 0 {
-			if err := g.post("/subs", SubsRequest{Router: g.cfg.RouterID, Remove: gone}, nil); err != nil {
-				log.Infof("billing: unsubscribe %d users: %v", len(gone), err)
+	}
+	g.m.cached.Set(float64(len(g.entries)))
+	g.mu.Unlock()
+	if len(gone) == 0 {
+		return
+	}
+	if err := g.post("/subs", SubsRequest{Router: g.cfg.RouterID, Remove: gone}, nil); err != nil {
+		log.Infof("billing: unsubscribe %d users: %v", len(gone), err)
+		return
+	}
+	// A user looked up again while the remove was in flight was subscribed
+	// by that lookup and then unsubscribed by the remove: subscribe it again.
+	g.mu.Lock()
+	var back []string
+	for _, id := range gone {
+		if _, ok := g.entries[id]; ok {
+			back = append(back, id)
+		}
+	}
+	g.mu.Unlock()
+	if len(back) > 0 {
+		var out SubsResponse
+		if err := g.post("/subs", SubsRequest{Router: g.cfg.RouterID, Add: back}, &out); err == nil {
+			g.mu.Lock()
+			for _, s := range out.States {
+				g.applyLocked(s, g.now(), false)
 			}
+			g.unlock()
 		}
 	}
 }
@@ -197,10 +233,10 @@ func (g *Gate) call(ctx context.Context, method, u string, body []byte, out any)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-Router", g.cfg.RouterID)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	g.authorize(req)
 	resp, err := g.client.Do(req)
 	if err != nil {
 		return err
@@ -209,7 +245,7 @@ func (g *Gate) call(ctx context.Context, method, u string, body []byte, out any)
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		err := fmt.Errorf("%s %s: %s", method, u, resp.Status)
-		if resp.StatusCode == http.StatusNotFound {
+		if resp.StatusCode == http.StatusNotFound && method == http.MethodGet {
 			err = fmt.Errorf("%w: %w", errUnknownUser, err)
 		}
 		return err
@@ -221,4 +257,67 @@ func (g *Gate) call(ctx context.Context, method, u string, body []byte, out any)
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
+// authorize stamps the router's identity and credential on a call.
+func (g *Gate) authorize(req *http.Request) {
+	req.Header.Set("X-Router", g.cfg.RouterID)
+	if g.token != nil {
+		if tok := g.token.get(); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
+}
+
 func pathEscape(s string) string { return url.PathEscape(s) }
+
+// tokenSource reads the bearer token from a file and re-reads it when the
+// file changes (a rotated secret), checking at most every few seconds.
+type tokenSource struct {
+	path string
+
+	mu      sync.Mutex
+	tok     string
+	mod     time.Time
+	checked time.Time
+}
+
+func newTokenSource(path string) (*tokenSource, error) {
+	s := &tokenSource{path: path}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	if s.tok == "" {
+		return nil, fmt.Errorf("billing: token file %s is empty", path)
+	}
+	return s, nil
+}
+
+func (s *tokenSource) load() error {
+	st, err := os.Stat(s.path)
+	if err != nil {
+		return fmt.Errorf("billing: token file: %w", err)
+	}
+	b, err := os.ReadFile(s.path)
+	if err != nil {
+		return fmt.Errorf("billing: token file: %w", err)
+	}
+	tok := strings.TrimSpace(string(b))
+	if tok == "" && s.tok != "" {
+		return fmt.Errorf("billing: token file %s is empty", s.path)
+	}
+	s.tok, s.mod = tok, st.ModTime()
+	return nil
+}
+
+func (s *tokenSource) get() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if time.Since(s.checked) > 5*time.Second {
+		s.checked = time.Now()
+		if st, err := os.Stat(s.path); err == nil && !st.ModTime().Equal(s.mod) {
+			if err := s.load(); err != nil {
+				log.Warnf("%v (keeping the previous token)", err)
+			}
+		}
+	}
+	return s.tok
+}

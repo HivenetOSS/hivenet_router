@@ -120,6 +120,13 @@ type PendingRequest struct {
 	// io.Copy returns (same visibility guarantee as the token totals).
 	StreamedPromptExact atomic.Bool
 
+	// StreamTruncated is why the processor ended a stream the backend broke
+	// ("upstream_error", "missing_terminal"), or "" when it was not. Written
+	// with the streamed totals, read by the handler after io.Copy returns
+	// (same visibility guarantee): billing records such a stream as
+	// interrupted, not billed.
+	StreamTruncated atomic.Value // string
+
 	// Reservation is the occupancy-budget reservation this request holds, or nil
 	// when the budget gate is inert for its model. The processor grows it as
 	// undeclared output streams; the handler releases it exactly once when the

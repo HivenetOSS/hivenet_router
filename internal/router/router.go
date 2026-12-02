@@ -907,8 +907,9 @@ func (r *Router) Close() error {
 		r.shared.Close()
 	}
 
-	// No request can reach an agent any more: close the running streams as
-	// aborted, drain the usage once; what is not acked stays in the spool.
+	// No request can reach an agent any more: give running requests a short
+	// grace to finish with their exact counts, close the rest as interrupted
+	// (not billed), drain the usage once; what is not acked stays in the spool.
 	if r.billing != nil {
 		r.billing.Close()
 	}
@@ -2447,13 +2448,26 @@ func (r *Router) setupBilling() error {
 		}
 		id = h
 	}
+	site := cfg.BillingSite
+	if site == "" {
+		site = cfg.SyncSite
+	}
+	if cfg.BillingInsecure {
+		log.Warn("Billing: HIVENET_ROUTER_BILLING_INSECURE is set: http:// service URLs accepted (tests only)")
+	}
+	if cfg.BillingTokenFile == "" {
+		log.Warn("Billing: no HIVENET_ROUTER_BILLING_TOKEN_FILE: calls to the billing service carry no credential")
+	}
 	g, err := billing.New(billing.Config{
-		URLs:         cfg.BillingURLs,
-		RouterID:     id,
-		Policloud:    cfg.BillingPolicloud,
-		SpoolDir:     cfg.BillingSpoolDir,
-		TTLAllowed:   cfg.BillingTTL,
-		StaleCeiling: cfg.BillingStaleCeiling,
+		URLs:          cfg.BillingURLs,
+		RouterID:      id,
+		Site:          site,
+		TokenFile:     cfg.BillingTokenFile,
+		CAFile:        cfg.BillingCAFile,
+		AllowInsecure: cfg.BillingInsecure,
+		SpoolDir:      cfg.BillingSpoolDir,
+		TTLAllowed:    cfg.BillingTTL,
+		StaleCeiling:  cfg.BillingStaleCeiling,
 	})
 	if err != nil {
 		return err

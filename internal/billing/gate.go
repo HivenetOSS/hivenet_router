@@ -9,11 +9,12 @@
 // unblock after a top-up, the balance itself) to the routers holding the
 // user. The router meters each request and drains its usage to the service
 // every second: a running count while a stream is open, one final record
-// when it ends. The service keeps the balance and charges it; the router
-// only stops users:
+// when it ends, and a heartbeat for this router instance so the service can
+// close the streams of a router that died. The service keeps the balance and
+// charges it; the router only stops users:
 //
-//   - blocked: new requests are refused (402); when the balance ran out
-//     (no_credits) running streams are cut too;
+//   - blocked: new requests are refused (402); when the service says so
+//     (Snapshot.Cut) running requests are stopped too;
 //   - low balance: the router counts the user's spend on it against the
 //     pushed amount and stops the user there, without waiting for the block;
 //   - service unreachable: cached users keep working for at most the stale
@@ -24,16 +25,24 @@
 // While the service is unreachable, usage is kept compacted (the latest
 // running count per stream plus the finals) and, with a spool directory,
 // written to disk every second, so a router restart during an outage
-// replays it. Streams that died with the process are closed as aborted.
+// replays it. Streams that died with the process are closed as interrupted
+// (not billed).
 //
-// The package is off unless a service URL is configured.
+// The package is off unless the router runs with billing mode central-gate.
 package billing
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,12 +55,22 @@ var log = logging.Logger("billing")
 
 // Config configures a Gate. Zero durations take the defaults below.
 type Config struct {
-	// URLs of the billing service replicas, tried in turn.
+	// URLs of the billing service replicas (active/standby, not shards),
+	// tried in turn. https unless AllowInsecure.
 	URLs []string
 	// RouterID names this router to the service (subscriptions, records).
 	RouterID string
-	// Policloud is stamped on usage records.
-	Policloud string
+	// Site is stamped on usage records.
+	Site string
+
+	// TokenFile holds the bearer token sent on every call ("" = none). It
+	// is read again when it changes, so a rotated token is picked up.
+	TokenFile string
+	// CAFile, when set, is the CA bundle the service's certificate must
+	// chain to (instead of the system roots).
+	CAFile string
+	// AllowInsecure accepts http:// URLs. For tests and local rigs only.
+	AllowInsecure bool
 
 	TTLAllowed    time.Duration // re-ask about an allowed user after this (45 s)
 	TTLBlocked    time.Duration // re-ask about a blocked user after this (10 s)
@@ -61,11 +80,23 @@ type Config struct {
 	DrainInterval time.Duration // usage drain period (1 s)
 	LookupTimeout time.Duration // per lookup attempt (2 s)
 	PostTimeout   time.Duration // usage and subscription calls (5 s)
+	CloseGrace    time.Duration // Close: wait this long for running requests to finish (3 s)
 
-	// SpoolDir, when set, keeps the outage buffer on disk there.
+	// UnpricedTokenCost is what one token costs when the service sent no
+	// price for the model: a deliberately high stand-in, so that without a
+	// price table the outage cap and the low-balance stop still bound a
+	// user instead of turning off. 0 takes the default (1, i.e. Amount
+	// read as a token count).
+	UnpricedTokenCost float64
+
+	// SpoolDir, when set, keeps the outage buffer on disk there (one file
+	// per RouterID, locked).
 	SpoolDir string
+	// SpoolMaxRecords bounds the outage buffer (and spool); the oldest
+	// running counts are dropped first, finals last (100k).
+	SpoolMaxRecords int
 
-	// HTTPClient for calls; nil uses a pooled client.
+	// HTTPClient for calls; nil builds one from TokenFile/CAFile.
 	HTTPClient *http.Client
 }
 
@@ -83,6 +114,37 @@ func (c *Config) defaults() {
 	set(&c.DrainInterval, time.Second)
 	set(&c.LookupTimeout, 2*time.Second)
 	set(&c.PostTimeout, 5*time.Second)
+	set(&c.CloseGrace, 3*time.Second)
+	if c.UnpricedTokenCost <= 0 {
+		c.UnpricedTokenCost = 1
+	}
+	if c.SpoolMaxRecords <= 0 {
+		c.SpoolMaxRecords = 100_000
+	}
+}
+
+// ValidateURLs checks billing service URLs: absolute, with a host, and https
+// unless insecure is set. Config loading and New both call it.
+func ValidateURLs(urls []string, insecure bool) ([]string, error) {
+	if len(urls) == 0 {
+		return nil, errors.New("billing: no service URL")
+	}
+	out := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		s := strings.TrimRight(strings.TrimSpace(raw), "/")
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return nil, fmt.Errorf("billing: service URL %q: want https://host[:port][/path]", raw)
+		}
+		if u.Scheme == "http" && !insecure {
+			return nil, fmt.Errorf("billing: service URL %q is not https (set the insecure opt-out only for tests)", raw)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("billing: service URL %q: no query or fragment", raw)
+		}
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 // Decision is the admission answer. Status 0 means admitted.
@@ -98,12 +160,14 @@ func (d Decision) Admitted() bool { return d.Status == 0 }
 type entry struct {
 	authorized  bool
 	reason      string
+	cut         bool
 	amount      float64
 	subscribers int
 	low         bool
 	version     int64
 	confirmedAt time.Time
 	lastUsed    time.Time
+	refreshing  bool    // a background refresh is in flight
 	localSpend  float64 // spend on this router since amount arrived
 	epoch       uint64  // bumped when a newer amount arrives (localSpend restarts)
 	running     map[*Ticket]struct{}
@@ -111,14 +175,17 @@ type entry struct {
 
 // Gate is the router side of the billing service. Safe for concurrent use.
 type Gate struct {
-	cfg    Config
-	client *http.Client
-	sse    *http.Client
-	now    func() time.Time
-	m      *gateMetrics
+	cfg      Config
+	client   *http.Client
+	sse      *http.Client
+	token    *tokenSource
+	instance string // this process; a restart is a new instance
+	now      func() time.Time
+	m        *gateMetrics
 
 	mu      sync.Mutex
 	entries map[string]*entry
+	running map[*Ticket]struct{} // every running ticket, for the drain
 	prices  map[string]Price
 	finals  []UsageRecord          // finished, not drained yet
 	cancels []func()               // cut functions to run once g.mu is released (see unlock)
@@ -146,38 +213,62 @@ type lookupCall struct {
 
 // New builds a Gate; Start begins its background work.
 func New(cfg Config) (*Gate, error) {
-	if len(cfg.URLs) == 0 {
-		return nil, errors.New("billing: no service URL")
+	urls, err := ValidateURLs(cfg.URLs, cfg.AllowInsecure)
+	if err != nil {
+		return nil, err
 	}
-	for i, u := range cfg.URLs {
-		cfg.URLs[i] = strings.TrimRight(strings.TrimSpace(u), "/")
-		if cfg.URLs[i] == "" {
-			return nil, errors.New("billing: empty service URL")
-		}
-	}
+	cfg.URLs = urls
 	if cfg.RouterID == "" {
 		return nil, errors.New("billing: router id required")
 	}
 	cfg.defaults()
 	g := &Gate{
-		cfg:     cfg,
-		client:  cfg.HTTPClient,
-		sse:     &http.Client{},
-		now:     time.Now,
-		m:       newGateMetrics(),
-		entries: map[string]*entry{},
-		buf:     map[string]UsageRecord{},
-		sf:      map[string]*lookupCall{},
-		stop:    make(chan struct{}),
+		cfg:      cfg,
+		client:   cfg.HTTPClient,
+		instance: newInstanceID(),
+		now:      time.Now,
+		m:        newGateMetrics(),
+		entries:  map[string]*entry{},
+		running:  map[*Ticket]struct{}{},
+		buf:      map[string]UsageRecord{},
+		sf:       map[string]*lookupCall{},
+		stop:     make(chan struct{}),
+	}
+	if cfg.TokenFile != "" {
+		if g.token, err = newTokenSource(cfg.TokenFile); err != nil {
+			return nil, err
+		}
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: cfg.PushIdle, // a push connect that never answers is a failure
+		ForceAttemptHTTP2:     true,
+	}
+	if cfg.CAFile != "" {
+		pem, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("billing: CA file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("billing: CA file %s: no certificate", cfg.CAFile)
+		}
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
 	if g.client == nil {
-		g.client = &http.Client{Transport: &http.Transport{
-			MaxIdleConns: 64, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second,
-		}}
+		g.client = &http.Client{Transport: tr}
 	}
+	// The push stream lives as long as it is fed: no overall timeout, only
+	// the header timeout above and the watchdog on silence.
+	g.sse = &http.Client{Transport: g.client.Transport}
 	g.drainUp.Store(true)
 	if cfg.SpoolDir != "" {
-		sp, recs, err := openSpool(cfg.SpoolDir)
+		sp, recs, err := openSpool(cfg.SpoolDir, cfg.RouterID)
 		if err != nil {
 			return nil, err
 		}
@@ -186,6 +277,15 @@ func New(cfg Config) (*Gate, error) {
 	}
 	return g, nil
 }
+
+func newInstanceID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// Instance is this process's instance id, sent on every usage record.
+func (g *Gate) Instance() string { return g.instance }
 
 // Start runs the push stream, the drain, the spool and idle eviction.
 func (g *Gate) Start() {
@@ -200,19 +300,29 @@ func (g *Gate) loop(f func()) {
 	go func() { defer g.stopped.Done(); f() }()
 }
 
-// Close stops the background work, closes every running stream as aborted
-// and drains once; what is not acked stays in the spool.
+// Close waits up to CloseGrace for running requests to finish with their
+// own counts, then stops the background work, closes what still runs as
+// interrupted (not billed) and drains once; what is not acked stays in the
+// spool.
 func (g *Gate) Close() {
 	g.closing.Do(func() {
+		deadline := time.Now().Add(g.cfg.CloseGrace)
+		for time.Now().Before(deadline) {
+			g.mu.Lock()
+			n := len(g.running)
+			g.mu.Unlock()
+			if n == 0 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		close(g.stop)
 		g.stopped.Wait()
 		g.mu.Lock()
-		for _, e := range g.entries {
-			for t := range e.running {
-				g.finishLocked(t, t.input, t.output, false, OutcomeAborted, "shutdown")
-			}
+		for t := range g.running {
+			g.finishLocked(t, t.input, t.output, false, OutcomeInterrupted, ReasonShutdown)
 		}
-		g.mu.Unlock()
+		g.unlock()
 		g.drainOnce()
 		g.spoolSync()
 		if g.spool != nil {
@@ -251,33 +361,42 @@ func (g *Gate) next(from uint32) {
 
 // Admit decides whether user may be served now. On admission it returns a
 // Ticket that meters the request; the caller must end it (Finish or Discard).
-// inputTokens is the prompt estimate, counted as spend at once.
-func (g *Gate) Admit(ctx context.Context, user, key, model, requestID string, inputTokens int) (*Ticket, Decision) {
+// inputTokens is the prompt estimate, counted as spend at once (AddInput adds
+// to it later).
+func (g *Gate) Admit(ctx context.Context, user, key, model, kind, requestID string, inputTokens int) (*Ticket, Decision) {
 	now := g.now()
 	g.mu.Lock()
 	if e := g.entries[user]; e != nil {
 		e.lastUsed = now
 		if d, ok := g.decideLocked(e, now); ok {
-			t := g.admitLocked(d, e, user, key, model, requestID, inputTokens, now)
+			t := g.admitLocked(d, e, user, key, model, kind, requestID, inputTokens, now)
+			refresh := g.refreshDueLocked(e, now)
 			g.unlock()
+			if refresh {
+				go g.refresh(user)
+			}
 			return t, d
 		}
 	}
 	g.unlock()
 
 	snap, err := g.lookup(ctx, user)
+	if err != nil && ctx.Err() != nil && !errors.Is(err, errUnknownUser) {
+		// the caller went away while waiting: not a service failure
+		return nil, Decision{Status: http.StatusServiceUnavailable, Reason: "canceled"}
+	}
 	now = g.now()
 	g.mu.Lock()
 	defer g.unlock()
 	if err == nil {
 		g.m.lookups.WithLabelValues("ok").Inc()
-		e := g.applyLocked(snap, now, true)
+		e := g.applyLookupLocked(snap, now)
 		e.lastUsed = now
 		d := Decision{}
 		if !e.authorized {
 			d = Decision{Status: http.StatusPaymentRequired, Reason: reasonOr(e.reason)}
 		}
-		return g.admitLocked(d, e, user, key, model, requestID, inputTokens, now), d
+		return g.admitLocked(d, e, user, key, model, kind, requestID, inputTokens, now), d
 	}
 	if errors.Is(err, errUnknownUser) {
 		// not cached: a top-up or a new account must be seen on the next try
@@ -288,26 +407,30 @@ func (g *Gate) Admit(ctx context.Context, user, key, model, requestID string, in
 	g.m.lookups.WithLabelValues("failed").Inc()
 	e := g.entries[user]
 	if e == nil {
-		g.m.denials.WithLabelValues("fail_closed").Inc()
-		return nil, Decision{Status: http.StatusServiceUnavailable, Reason: "billing_unavailable"}
+		g.m.denials.WithLabelValues(reasonUnavailable).Inc()
+		return nil, Decision{Status: http.StatusServiceUnavailable, Reason: reasonUnavailable}
 	}
 	d := g.outageRuleLocked(e, now)
-	return g.admitLocked(d, e, user, key, model, requestID, inputTokens, now), d
+	return g.admitLocked(d, e, user, key, model, kind, requestID, inputTokens, now), d
 }
 
-func (g *Gate) admitLocked(d Decision, e *entry, user, key, model, requestID string, inputTokens int, now time.Time) *Ticket {
+// reasonUnavailable is the fail-closed refusal: the single label to alert on.
+const reasonUnavailable = "billing_unavailable"
+
+func (g *Gate) admitLocked(d Decision, e *entry, user, key, model, kind, requestID string, inputTokens int, now time.Time) *Ticket {
 	if !d.Admitted() {
 		if d.Status == http.StatusPaymentRequired || d.Status == http.StatusServiceUnavailable {
 			g.m.denials.WithLabelValues(d.Reason).Inc()
 		}
 		return nil
 	}
-	t := &Ticket{g: g, e: e, id: requestID, user: user, key: key, model: model,
+	t := &Ticket{g: g, e: e, id: requestID, user: user, key: key, model: model, kind: kind,
 		started: now, input: inputTokens, epoch: e.epoch}
 	if e.running == nil {
 		e.running = map[*Ticket]struct{}{}
 	}
 	e.running[t] = struct{}{}
+	g.running[t] = struct{}{}
 	g.spendLocked(t, g.priceLocked(model).Input*float64(inputTokens))
 	return t
 }
@@ -333,16 +456,45 @@ func (g *Gate) decideLocked(e *entry, now time.Time) (Decision, bool) {
 	return Decision{}, true
 }
 
+// refreshDueLocked reports whether an allowed, active user's state should be
+// re-read in the background now, before its TTL runs out, so a hot user's
+// request never waits on the lookup at expiry. Marks it refreshing.
+func (g *Gate) refreshDueLocked(e *entry, now time.Time) bool {
+	if !e.authorized || e.refreshing || !g.Reachable() {
+		return false
+	}
+	if now.Sub(e.confirmedAt) < g.cfg.TTLAllowed*3/4 {
+		return false
+	}
+	e.refreshing = true
+	return true
+}
+
+// refresh re-reads user's state in the background.
+func (g *Gate) refresh(user string) {
+	snap, err := g.lookup(context.Background(), user)
+	now := g.now()
+	g.mu.Lock()
+	defer g.unlock()
+	if e := g.entries[user]; e != nil {
+		e.refreshing = false
+	}
+	if err == nil {
+		g.m.lookups.WithLabelValues("refresh").Inc()
+		g.applyLookupLocked(snap, now)
+	}
+}
+
 // outageRuleLocked is the rule while the service cannot be asked.
 func (g *Gate) outageRuleLocked(e *entry, now time.Time) Decision {
 	if now.Sub(e.confirmedAt) > g.cfg.StaleCeiling {
-		return Decision{Status: http.StatusServiceUnavailable, Reason: "billing_unavailable"}
+		return Decision{Status: http.StatusServiceUnavailable, Reason: reasonUnavailable}
 	}
 	if !e.authorized {
 		return Decision{Status: http.StatusPaymentRequired, Reason: reasonOr(e.reason)}
 	}
 	if g.overShareLocked(e) {
-		return Decision{Status: http.StatusPaymentRequired, Reason: "outage_cap"}
+		return Decision{Status: http.StatusPaymentRequired, Reason: ReasonOutageCap}
 	}
 	return Decision{}
 }
@@ -373,7 +525,7 @@ func (g *Gate) spendLocked(t *Ticket, cost float64) {
 	case g.lowStopLocked(e):
 		g.cutUserLocked(e, ReasonNoCredits)
 	case !g.Reachable() && g.overShareLocked(e):
-		g.cutUserLocked(e, "outage_cap")
+		g.cutUserLocked(e, ReasonOutageCap)
 	}
 }
 
@@ -389,15 +541,6 @@ func (g *Gate) cutUserLocked(e *entry, reason string) {
 	}
 }
 
-// ReasonNoCredits is the block reason of a spent balance.
-const ReasonNoCredits = "no_credits"
-
-// cutsRunning reports whether a block for reason stops running requests too.
-// Only a spent balance does: the tokens are being served unpaid. Any other
-// reason (a suspended account, say) refuses new requests and lets running
-// ones finish.
-func cutsRunning(reason string) bool { return reason == ReasonNoCredits }
-
 func reasonOr(r string) string {
 	if r == "" {
 		return "blocked"
@@ -407,9 +550,9 @@ func reasonOr(r string) string {
 
 // priceLocked is the cost of model's tokens from the service's price table
 // (the service owns pricing; the router has no price setting). A model the
-// table does not price, and "*" absent, costs 0: the router then counts no
-// local spend for it, so the low-balance stop and the outage cap do not fire
-// for it, and only the service's block stops it.
+// table does not price, with no "*" entry, costs UnpricedTokenCost per
+// token: a high stand-in so the outage cap and the low stop keep bounding
+// the user rather than turning off.
 func (g *Gate) priceLocked(model string) Price {
 	if p, ok := g.prices[model]; ok {
 		return p
@@ -417,16 +560,30 @@ func (g *Gate) priceLocked(model string) Price {
 	if p, ok := g.prices["*"]; ok {
 		return p
 	}
-	return Price{}
+	g.m.unpriced.Inc()
+	c := g.cfg.UnpricedTokenCost
+	return Price{Input: c, Output: c}
 }
 
-// applyLocked installs a snapshot unless an older version; a block cuts the
-// user's running streams. create=false ignores users no longer held.
-func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
-	if s.Prices != nil {
-		g.prices = s.Prices
-		g.m.priced.Set(float64(len(s.Prices)))
+// applyLookupLocked installs a lookup answer. A lookup is authoritative: the
+// service just answered for this user, so an older version than the cached
+// one means the service's versions went backwards (a restart that did not
+// keep them). The answer is taken anyway, so the user is not looked up on
+// every request against a state that never refreshes.
+func (g *Gate) applyLookupLocked(s Snapshot, now time.Time) *entry {
+	if e := g.entries[string(s.UserID)]; e != nil && s.Version < e.version {
+		g.m.staleSnapshots.Inc()
+		log.Warnf("billing: lookup for %s answered version %d < cached %d: the service's versions went backwards; taking the answer",
+			s.UserID, s.Version, e.version)
+		e.version = s.Version - 1 // so the answer is newer and restarts the amount
 	}
+	return g.applyLocked(s, now, true)
+}
+
+// applyLocked installs a snapshot unless an older version; a blocking one
+// with Cut stops the user's running requests. create=false ignores users no
+// longer held.
+func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
 	e := g.entries[string(s.UserID)]
 	created := false
 	if e == nil {
@@ -435,23 +592,39 @@ func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
 		}
 		e, created = &entry{}, true
 		g.entries[string(s.UserID)] = e
+		g.m.cached.Set(float64(len(g.entries)))
 	} else if s.Version < e.version {
 		g.m.staleSnapshots.Inc()
 		return e
 	}
-	// A newer version carries a new amount, which already accounts for what
-	// this router has spent so far: local spend restarts there. The same
-	// version again (a TTL re-lookup, a resync) only reconfirms the state;
-	// the spend counted against its amount stands, or a low user could spend
-	// the amount again on every re-lookup.
-	if created || s.Version > e.version {
-		e.amount, e.localSpend = s.Amount, 0
-		e.epoch++
+	// prices only from a state that is not stale
+	if s.Prices != nil {
+		g.prices = s.Prices
+		g.m.priced.Set(float64(len(s.Prices)))
+	} else {
+		g.m.noPrices.Inc()
 	}
-	e.authorized, e.reason, e.subscribers, e.low, e.version = s.Authorized, s.Reason, s.Subscribers, s.Low, s.Version
+	// A newer version carries a new amount, which already accounts for what
+	// this router has spent and shipped so far: local spend restarts there.
+	// Not while the drain is down: the new amount cannot include what this
+	// router has not shipped, so restarting would grant a fresh outage share.
+	// The same version again (a TTL re-lookup, a resync) only reconfirms the
+	// state; the spend counted against its amount stands.
+	if created || s.Version > e.version {
+		e.amount = s.Amount
+		if created || g.drainUp.Load() {
+			e.localSpend = 0
+			e.epoch++
+		}
+	}
+	e.authorized, e.reason, e.cut, e.subscribers, e.low, e.version = s.Authorized, s.Reason, s.Cut, s.Subscribers, s.Low, s.Version
 	e.confirmedAt = now
-	if !e.authorized && cutsRunning(e.reason) {
-		g.cutUserLocked(e, e.reason)
+	if !e.authorized && e.cut {
+		reason := e.reason
+		if reason == "" || reason == ReasonOutageCap {
+			reason = ReasonServiceCut
+		}
+		g.cutUserLocked(e, reason)
 	}
 	return e
 }
@@ -462,10 +635,6 @@ func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
 // not an outage: the account does not exist there, so the user is refused
 // (402 unknown_account) instead of failing closed with a retryable 503.
 var errUnknownUser = errors.New("billing: unknown account")
-
-// ReasonUnknownAccount is the refusal reason for an account the service
-// does not know.
-const ReasonUnknownAccount = "unknown_account"
 
 func (g *Gate) lookup(ctx context.Context, user string) (Snapshot, error) {
 	g.sfMu.Lock()

@@ -514,17 +514,11 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 		h.onRequestReceived(MetricContext{TenantID: m.tenantID, KeyID: m.keyID, DeploymentID: m.deploymentID})
 	}
 
-	// Billing (off unless configured): refused users are answered here,
-	// before any budget is charged. The ticket meters the request and is
-	// ended once the response is written, whatever the exit path.
-	var billed *billing.Ticket
-	if !countOnly {
-		var ok bool
-		if billed, ok = h.admitBilling(c, req.Model, m, inputEstimate); !ok {
-			return
-		}
-		defer finishBilling(c, billed)
-	}
+	// Billing admitted the request in BillingAdmit (before any wake or
+	// reservation) and ends its ticket after the response; the prompt
+	// estimate is known only now.
+	billed := billingTicket(c)
+	billed.AddInput(inputEstimate)
 
 	// Per-key rate caps before the daily-budget charge: reserveInputBudget
 	// deducts daily tokens, so charging it only after the cheaper per-minute
@@ -1443,6 +1437,9 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 		c.Set(auditKeyInputTokens, pt)
 	}
 	c.Set(ctxKeyUsageExact, pending.StreamedPromptExact.Load())
+	if r, _ := pending.StreamTruncated.Load().(string); r != "" {
+		c.Set(ctxKeyStreamTruncated, r)
+	}
 	if ct := pending.StreamedCompletionTokens.Load(); ct > 0 {
 		c.Set(auditKeyOutputTokens, ct)
 	}
@@ -1840,6 +1837,10 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 	pending.EstimatedInputTokens = estimate
 	pending.DailyHold = hold
 	pending.HeldInputTokens = estimate
+	if billed := billingTicket(c); billed != nil {
+		billed.AddInput(estimate)
+		pending.Usage = billed
+	}
 
 	select {
 	case h.requestQueue <- pending:

@@ -163,7 +163,7 @@ var price = billing.Price{Input: 0, Output: 1}
 func newGate(t testing.TB, f *fakeService, mod func(*billing.Config)) *billing.Gate {
 	t.Helper()
 	cfg := billing.Config{
-		URLs: []string{f.srv.URL}, RouterID: "r1", Policloud: "pc1",
+		URLs: []string{f.srv.URL}, RouterID: "r1", Site: "pc1", AllowInsecure: true, CloseGrace: time.Millisecond,
 		DrainInterval: 50 * time.Millisecond, PushIdle: 2 * time.Second,
 		LookupTimeout: 300 * time.Millisecond, PostTimeout: 300 * time.Millisecond,
 	}
@@ -193,7 +193,7 @@ func eventually(t *testing.T, what string, cond func() bool) {
 
 func admit(t *testing.T, g *billing.Gate, user, id string) (*billing.Ticket, billing.Decision) {
 	t.Helper()
-	return g.Admit(context.Background(), user, "k1", "m1", id, 0)
+	return g.Admit(context.Background(), user, "k1", "m1", billing.KindChat, id, 0)
 }
 
 // TestAdmitAllowedAndBlocked: the lookup answer decides, and is cached.
@@ -208,7 +208,7 @@ func TestAdmitAllowedAndBlocked(t *testing.T) {
 	if !d.Admitted() || tk == nil {
 		t.Fatalf("alice refused: %+v", d)
 	}
-	tk.Finish(10, 5, true, billing.OutcomeOK)
+	tk.Finish(10, 5, true, billing.OutcomeOK, "")
 	if _, d := admit(t, g, "alice", "req-2"); !d.Admitted() {
 		t.Fatalf("alice refused on the cached answer: %+v", d)
 	}
@@ -225,8 +225,8 @@ func TestAdmitAllowedAndBlocked(t *testing.T) {
 	})
 }
 
-// TestBlockPushCutsRunningStream: a block pushed by the service refuses new
-// requests and cuts the running one, which is billed as aborted.
+// TestBlockPushCutsRunningStream: a block the service pushes with cut set
+// refuses new requests and cuts the running one, which is billed as aborted.
 func TestBlockPushCutsRunningStream(t *testing.T) {
 	f := newFakeService(t)
 	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 100, Subscribers: 1, Version: 1})
@@ -241,7 +241,7 @@ func TestBlockPushCutsRunningStream(t *testing.T) {
 	tk.Bind(cancel)
 	tk.Track(3)
 
-	f.push <- billing.Snapshot{UserID: "alice", Event: "block", Authorized: false, Reason: "no_credits", Version: 2}
+	f.push <- billing.Snapshot{UserID: "alice", Event: "block", Authorized: false, Reason: "no_credits", Cut: true, Version: 2}
 	select {
 	case <-ctx.Done():
 	case <-time.After(3 * time.Second):
@@ -253,7 +253,7 @@ func TestBlockPushCutsRunningStream(t *testing.T) {
 	if _, d := admit(t, g, "alice", "req-2"); d.Status != http.StatusPaymentRequired {
 		t.Fatalf("new request after the block: %+v", d)
 	}
-	tk.Finish(10, 3, false, billing.OutcomeOK)
+	tk.Finish(10, 3, false, billing.OutcomeOK, "")
 	eventually(t, "aborted final", func() bool {
 		r, ok := f.finals()["req-1"]
 		return ok && r.Outcome == billing.OutcomeAborted && r.Reason == "no_credits" && r.OutputTokens == 3
@@ -302,27 +302,34 @@ func TestLowBalanceLocalStop(t *testing.T) {
 	}
 }
 
-// TestPricesComeFromTheService: the router has no price of its own. With no
-// price table from the service it counts no local spend (only the service's
-// block stops the user); once the service sends prices, the local stop works.
+// TestPricesComeFromTheService: the router has no price of its own; the
+// service's table prices tokens. Without one (the contract requires it) the
+// router does not turn its local stops off: it counts every token at the
+// unpriced cost, so the stops still bound the user, and says so in a metric.
 func TestPricesComeFromTheService(t *testing.T) {
 	f := newFakeService(t)
 	f.prices = nil
 	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 1})
-	g := newGate(t, f, nil)
+	g := newGate(t, f, func(c *billing.Config) { c.UnpricedTokenCost = 1 })
 	eventually(t, "push stream", g.Reachable)
 
 	tk, _ := admit(t, g, "alice", "req-1")
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	tk.Bind(cancel)
-	tk.Track(100)
+	tk.Track(9)
 	if ctx.Err() != nil {
-		t.Fatal("cut with no price table: the router priced tokens on its own")
+		t.Fatal("cut below the amount")
 	}
-	tk.Finish(0, 100, true, billing.OutcomeOK)
+	tk.Track(10) // 10 tokens at the unpriced cost of 1 = the amount
+	if ctx.Err() == nil {
+		t.Fatal("no price table turned the low-balance stop off")
+	}
+	tk.Finish(0, 10, true, billing.OutcomeOK, "")
 
+	// with the service's price (input free, output 1 per token) the same holds
 	f.mu.Lock()
-	f.prices = map[string]billing.Price{"*": price}
+	f.prices = map[string]billing.Price{"*": {Input: 0, Output: 0.5}}
 	f.mu.Unlock()
 	f.push <- billing.Snapshot{UserID: "alice", Event: "amount", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 2}
 	eventually(t, "price table applied", func() bool {
@@ -334,9 +341,31 @@ func TestPricesComeFromTheService(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		tk.Bind(cancel)
-		tk.Track(10)
-		return ctx.Err() != nil
+		tk.Track(19) // 9.5 at the service's price: no stop
+		return ctx.Err() == nil
 	})
+}
+
+// TestStalePricesIgnored: a stale state does not replace the price table.
+func TestStalePricesIgnored(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 5})
+	g := newGate(t, f, nil) // "*": output 1
+	eventually(t, "push stream", g.Reachable)
+	tk, _ := admit(t, g, "alice", "req-1")
+	f.mu.Lock()
+	f.prices = map[string]billing.Price{"*": {Output: 0.001}}
+	f.mu.Unlock()
+	f.push <- billing.Snapshot{UserID: "alice", Event: "amount", Authorized: true, Amount: 10, Subscribers: 1, Low: true, Version: 3}
+	f.push <- billing.Snapshot{UserID: "bob", Event: "amount", Authorized: true, Amount: 1, Version: 1} // a no-op line to know the first was read
+	time.Sleep(200 * time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tk.Bind(cancel)
+	tk.Track(10)
+	if ctx.Err() == nil {
+		t.Fatal("a stale state's prices replaced the table")
+	}
 }
 
 // TestReLookupKeepsLocalSpend: a re-lookup that returns the same version (the
@@ -350,7 +379,7 @@ func TestReLookupKeepsLocalSpend(t *testing.T) {
 
 	tk, _ := admit(t, g, "alice", "req-1")
 	tk.Track(8)
-	tk.Finish(0, 8, true, billing.OutcomeOK)
+	tk.Finish(0, 8, true, billing.OutcomeOK, "")
 	time.Sleep(80 * time.Millisecond) // past the TTL: the next admit looks up again (same version)
 	before := f.lookupCount()
 	tk2, d := admit(t, g, "alice", "req-2")
@@ -518,13 +547,15 @@ func TestDrainBuffersAndCompactsInOutage(t *testing.T) {
 	f.down.Store(true)
 	eventually(t, "outage noticed", func() bool { return !g.Reachable() })
 	running, _ := admit(t, g, "alice", "run-1")
+	running.Bind(func() {}) // dispatched: running records go out from now on
 	for i := 1; i <= 20; i++ {
 		running.Track(i * 10)
 		time.Sleep(15 * time.Millisecond)
 	}
 	done, _ := admit(t, g, "alice", "fin-1")
+	done.Bind(func() {})
 	done.Track(5)
-	done.Finish(7, 6, true, billing.OutcomeOK)
+	done.Finish(7, 6, true, billing.OutcomeOK, "")
 
 	before := len(f.records())
 	f.down.Store(false)
@@ -549,9 +580,10 @@ func TestDrainBuffersAndCompactsInOutage(t *testing.T) {
 }
 
 // TestSpoolReplayClosesDeadStreams: the outage buffer survives a crash; a
-// stream running when the old process died is closed as aborted. The crash
-// is simulated by copying the first router's spool, as it is on disk at that
-// moment, into the directory a second router starts from.
+// stream running when the old process died is closed as interrupted (not
+// billed). The crash is simulated by copying the first router's spool, as it
+// is on disk at that moment, into the directory the restarted router (same
+// router id, new instance) starts from.
 func TestSpoolReplayClosesDeadStreams(t *testing.T) {
 	dir1, dir2 := t.TempDir(), t.TempDir()
 	f := newFakeService(t)
@@ -563,35 +595,40 @@ func TestSpoolReplayClosesDeadStreams(t *testing.T) {
 	f.down.Store(true)
 	eventually(t, "outage noticed", func() bool { return !g1.Reachable() })
 	tk, _ := admit(t, g1, "alice", "run-1")
+	tk.Bind(func() {})
 	tk.Track(42)
 	fin, _ := admit(t, g1, "alice", "fin-1")
-	fin.Finish(3, 4, true, billing.OutcomeOK)
+	fin.Bind(func() {})
+	fin.Finish(3, 4, true, billing.OutcomeOK, "")
+	spoolFile := "usage-r1.spool"
 	eventually(t, "spool written", func() bool {
-		b, _ := os.ReadFile(filepath.Join(dir1, "usage.spool"))
+		b, _ := os.ReadFile(filepath.Join(dir1, spoolFile))
 		return strings.Contains(string(b), `"fin-1"`) && strings.Contains(string(b), `"run-1"`)
 	})
-	b, err := os.ReadFile(filepath.Join(dir1, "usage.spool"))
+	b, err := os.ReadFile(filepath.Join(dir1, spoolFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir2, "usage.spool"), b, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir2, spoolFile), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	// a second service sees only what the restarted router ships
 	f2 := newFakeService(t)
-	g2 := newGate(t, f2, func(c *billing.Config) { c.SpoolDir = dir2; c.RouterID = "r1-restarted" })
+	g2 := newGate(t, f2, func(c *billing.Config) { c.SpoolDir = dir2 })
 	eventually(t, "replayed records shipped", func() bool {
 		fs := f2.finals()
 		r, ok := fs["run-1"]
-		return ok && r.Outcome == billing.OutcomeAborted && r.Reason == "router_restart" &&
+		return ok && r.Outcome == billing.OutcomeInterrupted && r.Reason == billing.ReasonRouterRestart &&
 			r.OutputTokens == 42 && fs["fin-1"].OutputTokens == 4
 	})
 	eventually(t, "spool emptied after the ship", func() bool {
-		st, err := os.Stat(filepath.Join(dir2, "usage.spool"))
+		st, err := os.Stat(filepath.Join(dir2, spoolFile))
 		return err == nil && st.Size() == 0
 	})
-	_ = g2
+	if g1.Instance() == g2.Instance() {
+		t.Fatal("a restarted router kept its instance id")
+	}
 }
 
 // TestReplicaFailover: a lookup that fails on one replica is retried on the
@@ -617,12 +654,12 @@ func TestDiscardBillsNothing(t *testing.T) {
 	f.prices = map[string]billing.Price{"*": {Input: 1, Output: 1}}
 	g := newGate(t, f, nil)
 	eventually(t, "push stream", g.Reachable)
-	tk, d := g.Admit(context.Background(), "alice", "k1", "m1", "req-1", 9)
+	tk, d := g.Admit(context.Background(), "alice", "k1", "m1", billing.KindChat, "req-1", 9)
 	if !d.Admitted() {
 		t.Fatal(d)
 	}
 	tk.Discard()
-	if _, d := g.Admit(context.Background(), "alice", "k1", "m1", "req-2", 9); !d.Admitted() {
+	if _, d := g.Admit(context.Background(), "alice", "k1", "m1", billing.KindChat, "req-2", 9); !d.Admitted() {
 		t.Fatalf("the discarded request's spend was kept: %+v", d)
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -687,7 +724,7 @@ func TestNumericUserID(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	g, err := billing.New(billing.Config{URLs: []string{srv.URL}, RouterID: "r1"})
+	g, err := billing.New(billing.Config{URLs: []string{srv.URL}, RouterID: "r1", AllowInsecure: true})
 	if err != nil {
 		t.Fatal(err)
 	}

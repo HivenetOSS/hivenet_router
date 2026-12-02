@@ -79,7 +79,7 @@ func benchTickets(b *testing.B, users, streams int, mods ...func(*billing.Config
 	})
 	tickets := make([]*billing.Ticket, streams)
 	for i := range tickets {
-		t, d := g.Admit(context.Background(), fmt.Sprint("u", i%users), "k", "m", fmt.Sprint("req-", i), 0)
+		t, d := g.Admit(context.Background(), fmt.Sprint("u", i%users), "k", "m", billing.KindChat, fmt.Sprint("req-", i), 0)
 		if !d.Admitted() {
 			b.Fatalf("admit %d: %+v", i, d)
 		}
