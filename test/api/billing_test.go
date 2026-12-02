@@ -4,6 +4,7 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +13,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
+	"hivenet_router/internal/api"
 	"hivenet_router/internal/billing"
 	"hivenet_router/internal/domain"
 )
+
+const billedChat = `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+
+// serveBilled runs one request through BillingAdmit and Passthrough, as the
+// server chains them, with the caller identity the auth middleware would
+// set (keys: tenant_id, key_id, reservation). It returns the gin context
+// the handler saw, once the response is written.
+func serveBilled(h *api.Handlers, path, body string, ids map[string]string) (*gin.Context, *httptest.ResponseRecorder) {
+	w := httptest.NewRecorder()
+	var seen *gin.Context
+	r := gin.New()
+	r.POST(path, func(c *gin.Context) {
+		for k, v := range ids {
+			c.Set(k, v)
+		}
+		seen = c
+		c.Next()
+	}, h.BillingAdmit(), h.Passthrough)
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(body)))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	return seen, w
+}
 
 // billingService answers lookups from a fixed table and records usage.
 type billingService struct {
@@ -73,7 +100,7 @@ func (b *billingService) final(id string) (billing.UsageRecord, bool) {
 
 func newBillingGate(t *testing.T, url string) *billing.Gate {
 	t.Helper()
-	g, err := billing.New(billing.Config{URLs: []string{url}, RouterID: "r-test",
+	g, err := billing.New(billing.Config{URLs: []string{url}, RouterID: "r-test", AllowInsecure: true,
 		DrainInterval: 20 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
@@ -81,6 +108,29 @@ func newBillingGate(t *testing.T, url string) *billing.Gate {
 	g.Start()
 	t.Cleanup(g.Close)
 	return g
+}
+
+// countUserCalls is a billing service that counts calls about users
+// (lookups, subscriptions, usage records), not the router's own heartbeats
+// or push connects, and refuses them all.
+func countUserCalls(calls *atomic.Int32) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/push":
+		case "/usage":
+			var b billing.UsageBatch
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			for _, rec := range b.Records {
+				if !rec.Heartbeat {
+					calls.Add(1)
+				}
+			}
+			return
+		default:
+			calls.Add(1)
+		}
+		http.Error(w, "should not be called", http.StatusTeapot)
+	})
 }
 
 // TestPassthrough_BillingRefusesBlockedUser: a tenant the billing service
@@ -91,9 +141,7 @@ func TestPassthrough_BillingRefusesBlockedUser(t *testing.T) {
 	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
 	h.SetBilling(newBillingGate(t, svc.srv.URL))
 
-	c, w := newCtx("/v1/chat/completions", []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
-	c.Set("tenant_id", "acme")
-	h.Passthrough(c)
+	_, w := serveBilled(h, "/v1/chat/completions", billedChat, map[string]string{"tenant_id": "acme"})
 
 	if w.Code != http.StatusPaymentRequired {
 		t.Fatalf("status %d, want 402; body %s", w.Code, w.Body.String())
@@ -118,9 +166,7 @@ func TestPassthrough_BillingFailClosed(t *testing.T) {
 	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
 	h.SetBilling(g)
 
-	c, w := newCtx("/v1/chat/completions", []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
-	c.Set("tenant_id", "newcomer")
-	h.Passthrough(c)
+	_, w := serveBilled(h, "/v1/chat/completions", billedChat, map[string]string{"tenant_id": "newcomer"})
 
 	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
 		t.Fatalf("status %d, Retry-After %q; want 503 with Retry-After", w.Code, w.Header().Get("Retry-After"))
@@ -139,11 +185,12 @@ func TestPassthrough_BillingRecordsUsage(t *testing.T) {
 	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
 	h.SetBilling(newBillingGate(t, svc.srv.URL))
 
-	c, w := newCtx("/v1/chat/completions", []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
-	c.Set("tenant_id", "acme")
-	c.Set("key_id", "key-1")
+	var w *httptest.ResponseRecorder
 	done := make(chan struct{})
-	go func() { h.Passthrough(c); close(done) }()
+	go func() {
+		_, w = serveBilled(h, "/v1/chat/completions", billedChat, map[string]string{"tenant_id": "acme", "key_id": "key-1"})
+		close(done)
+	}()
 
 	var id string
 	select {
@@ -203,22 +250,18 @@ func TestPassthrough_BillingOffByDefault(t *testing.T) {
 // lookup, no meter, no usage.
 func TestPassthrough_BillingReservedNeverCallsService(t *testing.T) {
 	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/push" {
-			calls.Add(1)
-		}
-		http.Error(w, "should not be called", http.StatusTeapot)
-	}))
+	srv := httptest.NewServer(countUserCalls(&calls))
 	defer srv.Close()
 	q := make(chan *domain.PendingRequest, 1)
 	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
 	h.SetBilling(newBillingGate(t, srv.URL))
 
-	c, w := newCtx("/v1/chat/completions", []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
-	c.Set("tenant_id", "acme")
-	c.Set("reservation", "acme-dedicated")
+	var c *gin.Context
 	done := make(chan struct{})
-	go func() { h.Passthrough(c); close(done) }()
+	go func() {
+		c, _ = serveBilled(h, "/v1/chat/completions", billedChat, map[string]string{"tenant_id": "acme", "reservation": "acme-dedicated"})
+		close(done)
+	}()
 	select {
 	case pending := <-q:
 		if pending.Usage != nil {
@@ -227,7 +270,7 @@ func TestPassthrough_BillingReservedNeverCallsService(t *testing.T) {
 		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{}`), ProcessedBy: "agent-1",
 			Usage: domain.Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2}}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("reserved request not queued (status %d)", w.Code)
+		t.Fatal("reserved request not queued")
 	}
 	<-done
 	time.Sleep(100 * time.Millisecond) // a drain would have run by now
@@ -243,27 +286,71 @@ func TestPassthrough_BillingReservedNeverCallsService(t *testing.T) {
 // account to bill (API auth off) is refused without asking the service.
 func TestPassthrough_BillingRefusesAnonymous(t *testing.T) {
 	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/push" {
-			calls.Add(1)
-		}
-		http.Error(w, "should not be called", http.StatusTeapot)
-	}))
+	srv := httptest.NewServer(countUserCalls(&calls))
 	defer srv.Close()
 	q := make(chan *domain.PendingRequest, 1)
 	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
 	h.SetBilling(newBillingGate(t, srv.URL))
 
-	c, w := newCtx("/v1/chat/completions", []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
-	h.Passthrough(c) // no tenant_id: anonymous
-	if w.Code != http.StatusPaymentRequired {
-		t.Fatalf("status %d, want 402; body %s", w.Code, w.Body.String())
-	}
-	if len(q) != 0 {
-		t.Fatal("an anonymous request was queued")
+	// no tenant at all, the no-auth tenant, and the router's own identities
+	for _, tenant := range []string{"", "default", "Default", "admin", "anonymous"} {
+		ids := map[string]string{}
+		if tenant != "" {
+			ids["tenant_id"] = tenant
+		}
+		_, w := serveBilled(h, "/v1/chat/completions", billedChat, ids)
+		if w.Code != http.StatusPaymentRequired {
+			t.Fatalf("tenant %q: status %d, want 402; body %s", tenant, w.Code, w.Body.String())
+		}
+		if len(q) != 0 {
+			t.Fatalf("tenant %q: request was queued", tenant)
+		}
 	}
 	time.Sleep(50 * time.Millisecond)
 	if n := calls.Load(); n != 0 {
 		t.Fatalf("anonymous request made %d calls to the billing service", n)
+	}
+}
+
+// TestBillingAdmit_CountTokensNotBilled: count_tokens generates nothing, so
+// it never asks the service, even for a blocked user.
+func TestBillingAdmit_CountTokensNotBilled(t *testing.T) {
+	svc := newBillingService(t, billing.Snapshot{UserID: "acme", Authorized: false, Reason: "no_credits", Version: 1})
+	h := newTestHandlers(make(chan *domain.PendingRequest, 1), &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
+	h.SetBilling(newBillingGate(t, svc.srv.URL))
+	_, w := serveBilled(h, "/v1/messages/count_tokens", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{"tenant_id": "acme"})
+	if w.Code == http.StatusPaymentRequired {
+		t.Fatal("count_tokens was refused by billing")
+	}
+}
+
+// TestBillingAdmit_ProviderAnswerNotBilled: a request a customer's own
+// provider answered (BYOK) is paid to that provider: its ticket is
+// discarded and no usage reaches the billing service.
+func TestBillingAdmit_ProviderAnswerNotBilled(t *testing.T) {
+	svc := newBillingService(t, billing.Snapshot{UserID: "acme", Authorized: true, Amount: 1000, Subscribers: 1, Version: 1})
+	q := make(chan *domain.PendingRequest, 1)
+	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
+	h.SetBilling(newBillingGate(t, svc.srv.URL))
+	done := make(chan struct{})
+	go func() {
+		serveBilled(h, "/v1/chat/completions", billedChat, map[string]string{"tenant_id": "acme"})
+		close(done)
+	}()
+	var id string
+	select {
+	case pending := <-q:
+		id = pending.ID
+		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`),
+			ProcessedBy: domain.BYOKProcessedByPrefix + "openai",
+			Usage:       domain.Usage{PromptTokens: 5, CompletionTokens: 7, TotalTokens: 12}}
+	case <-time.After(2 * time.Second):
+		t.Fatal("request not queued")
+	}
+	<-done
+	time.Sleep(150 * time.Millisecond) // several drains
+	if r, ok := svc.final(id); ok {
+		t.Fatalf("a provider-answered request was billed: %+v", r)
 	}
 }

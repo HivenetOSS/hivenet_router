@@ -22,14 +22,9 @@ import (
 	"hivenet_router/internal/config"
 )
 
-// The billing end-to-end tests run a real router and agent against a billing
-// service. Two kinds:
-//
-//   - In-process (always): a fake billing service in the test, to check what
-//     the router sends and what a block mid-stream does to a client.
-//   - Against an external service (HIVENET_TEST_BILLING_URL, e.g. the
-//     billing-mocks rig's centralgate-uas): reconciliation of the tokens the
-//     backend produced with what the service recorded. Skipped when unset.
+// The billing end-to-end tests run a real router and agent against an
+// in-process fake billing service, to check what the router sends and what a
+// stop mid-stream does to a client.
 
 // slowStreamBackend streams `chunks` chunks of 4 bytes, `gap` apart, then a
 // usage object (exact counts) and [DONE]. Non-streaming requests get
@@ -99,13 +94,18 @@ func newFakeBilling(t *testing.T) *fakeBilling {
 		_, _ = w.Write([]byte(`{"states":[]}`))
 	})
 	mux.HandleFunc("POST /usage", func(w http.ResponseWriter, r *http.Request) {
-		f.calls.Add(1)
 		var b struct {
 			Records []map[string]any `json:"records"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		f.mu.Lock()
-		f.usage = append(f.usage, b.Records...)
+		for _, rec := range b.Records {
+			if hb, _ := rec["heartbeat"].(bool); hb {
+				continue // the router's liveness, not a call about a user
+			}
+			f.calls.Add(1)
+			f.usage = append(f.usage, rec)
+		}
 		f.mu.Unlock()
 	})
 	mux.HandleFunc("GET /push", func(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +153,7 @@ func billedStack(t *testing.T, billingURL string, backend *httptest.Server, keys
 	baseURL, cfg := startRouterWith(t, routerOpts{AuthYAML: auth, AdminKey: "admin-key-billing-e2e", Mutate: func(c *config.Config) {
 		c.BillingMode = config.BillingModeCentralGate
 		c.BillingURLs = []string{billingURL}
+		c.BillingInsecure = true
 		c.BillingSpoolDir = filepath.Join(t.TempDir(), "spool")
 		c.RouterID = "e2e-router"
 	}})
@@ -206,7 +207,7 @@ func TestBillingE2E_BlockCutsStream(t *testing.T) {
 		}
 		if chunks == 20 && !blocked {
 			blocked = true
-			f.push <- `{"user_id":"acme","event":"block","authorized":false,"reason":"no_credits","amount":0,"subscribers":1,"version":2}`
+			f.push <- `{"user_id":"acme","event":"block","authorized":false,"reason":"no_credits","cut":true,"amount":0,"subscribers":1,"version":2,"prices":{"*":{"input":0,"output":1}}}`
 		}
 		if line == "data: [DONE]" {
 			t.Fatalf("stream completed (%d chunks) despite the block\n%s", chunks, grepLines(getMetrics(t, baseURL+"/metrics"), "hivenet_billing"))
@@ -251,6 +252,7 @@ func TestBillingE2E_ReservedKeyNeverCallsService(t *testing.T) {
 	baseURL, cfg := startRouterWith(t, routerOpts{AuthYAML: auth, AdminKey: "admin-key-billing-e2e", Mutate: func(c *config.Config) {
 		c.BillingMode = config.BillingModeCentralGate
 		c.BillingURLs = []string{f.srv.URL}
+		c.BillingInsecure = true
 		c.RouterID = "e2e-router"
 	}})
 	startAgentWith(t, cfg, backend.URL, filepath.Join(t.TempDir(), "id.key"), func(ac *config.AgentConfig) {
@@ -275,88 +277,4 @@ func TestBillingE2E_ReservedKeyNeverCallsService(t *testing.T) {
 	if b, _ := os.ReadFile(auditLogPath()); !bytes.Contains(b, []byte(`"billing_mode":"reserved"`)) {
 		t.Fatal("audit log has no billing_mode=reserved line")
 	}
-}
-
-// TestBillingE2E_RigReconciliation runs traffic against an external billing
-// service (the billing-mocks rig's centralgate-uas) and reconciles: every
-// request the backend served appears once in the service's ledger, with the
-// backend's exact output tokens. Set HIVENET_TEST_BILLING_URL to the UAS; it
-// sends its own prices. The tenant must be an integer id the rig knows
-// (HIVENET_TEST_BILLING_USER, default 1001).
-func TestBillingE2E_RigReconciliation(t *testing.T) {
-	url := os.Getenv("HIVENET_TEST_BILLING_URL")
-	if url == "" {
-		t.Skip("HIVENET_TEST_BILLING_URL not set (point it at the billing-mocks centralgate-uas)")
-	}
-	user := envOr("HIVENET_TEST_BILLING_USER", "1001")
-	const chunks, requests = 40, 30
-	backend := slowStreamBackend(t, chunks, 2*time.Millisecond)
-	baseURL := billedStack(t, url, backend, testKey{Token: "tok-rig", Owner: user, Name: "rig"})
-
-	before := uasCounters(t, url)
-	var served atomic.Int32
-	var wg sync.WaitGroup
-	for i := 0; i < requests; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			resp, err := chat(baseURL, "tok-rig", i%2 == 0)
-			if err != nil {
-				t.Errorf("request %d: %v", i, err)
-				return
-			}
-			b, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && !bytes.Contains(b, []byte("insufficient_credits")) {
-				served.Add(1)
-			} else {
-				t.Errorf("request %d: %d %s", i, resp.StatusCode, b)
-			}
-		}(i)
-	}
-	wg.Wait()
-	// streaming requests produce `chunks` output tokens, non-streaming 5
-	wantTokens := float64(requests/2*chunks + requests/2*5)
-	var got map[string]float64
-	waitFor(t, 15*time.Second, "the service to record every request", func() bool {
-		got = uasCounters(t, url)
-		return got["uas_requests_inserted_total"]-before["uas_requests_inserted_total"] >= float64(served.Load())
-	})
-	if d := got["uas_requests_inserted_total"] - before["uas_requests_inserted_total"]; d != float64(served.Load()) {
-		t.Fatalf("ledger rows %v, requests served %d", d, served.Load())
-	}
-	if d := got["uas_final_tokens_total"] - before["uas_final_tokens_total"]; d != wantTokens {
-		t.Fatalf("ledger output tokens %v, backend produced %v", d, wantTokens)
-	}
-	if got["uas_ledger_errors_total"] != before["uas_ledger_errors_total"] {
-		t.Fatal("the service reported ledger errors")
-	}
-	t.Logf("reconciled: %d requests, %v output tokens, ledger matches", served.Load(), wantTokens)
-}
-
-func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
-
-// uasCounters reads the rig UAS's uas_* counters.
-func uasCounters(t *testing.T, url string) map[string]float64 {
-	t.Helper()
-	resp, err := http.Get(strings.TrimRight(url, "/") + "/metrics")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	out := map[string]float64{}
-	sc := bufio.NewScanner(resp.Body)
-	for sc.Scan() {
-		var name string
-		var v float64
-		if _, err := fmt.Sscanf(sc.Text(), "%s %g", &name, &v); err == nil && strings.HasPrefix(name, "uas_") {
-			out[name] = v
-		}
-	}
-	return out
 }

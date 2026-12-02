@@ -1002,6 +1002,7 @@ func (p *RequestProcessor) drainStream(
 		}
 	} else {
 		p.metrics.StreamTruncated(model, truncReason)
+		pending.StreamTruncated.Store(truncReason)
 		extra := ""
 		if srcErr != nil {
 			extra = ": " + srcErr.Error()
