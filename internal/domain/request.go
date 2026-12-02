@@ -120,6 +120,14 @@ type PendingRequest struct {
 	// io.Copy returns (same visibility guarantee as the token totals).
 	StreamedPromptExact atomic.Bool
 
+	// StreamedCachedTokens is the prompt tokens the engine reported serving
+	// from its prefix cache on a streamed response, bounded to
+	// StreamedPromptTokens, and StreamedCachedKnown whether it reported them
+	// at all. Billed as cached input on the audit line; never a router
+	// prediction. Same writer, reader and visibility as the token totals.
+	StreamedCachedTokens atomic.Int64
+	StreamedCachedKnown  atomic.Bool
+
 	// Reservation is the occupancy-budget reservation this request holds, or nil
 	// when the budget gate is inert for its model. The processor grows it as
 	// undeclared output streams; the handler releases it exactly once when the

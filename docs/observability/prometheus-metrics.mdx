@@ -1147,6 +1147,20 @@ sum by (model, reason) (
 )
 ```
 
+### Cached input clamped
+
+```promql
+hivenet_cached_input_clamped_total
+```
+
+Labels:
+
+```text
+model
+```
+
+Counts responses whose engine-reported cached prompt tokens were above the prompt tokens, or negative. The router bounds the count to the prompt tokens, so `cached_input_tokens` never exceeds `input_tokens`. A steady rate points to an engine that reports `input_tokens` without the cached tokens.
+
 ### Prefix-aware routing
 
 ```promql
@@ -1345,9 +1359,30 @@ sum by (tenant_id, deployment_id) (
 ```promql
 hivenet_tenant_input_tokens_total
 hivenet_tenant_output_tokens_total
+hivenet_tenant_cached_input_tokens_total
 ```
 
 Embedding and reranking requests add their input tokens to `hivenet_tenant_input_tokens_total` and no output tokens.
+
+`hivenet_tenant_cached_input_tokens_total` counts the part of the input tokens that the engine reported serving from its prefix cache. It is a subset of `hivenet_tenant_input_tokens_total` and has the same labels. It only grows when the engine reports cached tokens: vLLM with `--enable-prompt-tokens-details`, SGLang with `--enable-cache-report`, or `cache_read_input_tokens` on `/v1/messages`. Streamed chat completions report them only in the final usage chunk: the client sets `"stream_options": {"include_usage": true}`, or the engine always sends it (vLLM `--enable-force-include-usage`). On `/v1/messages` the input counter takes the whole prompt (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`). The router never counts its own prediction. Embedding and reranking requests add nothing. The per-request count is `cached_input_tokens` in the [audit log](/observability/audit-logging#cached-input).
+
+Prefix-cache hit rate of input tokens by tenant:
+
+```promql
+sum by (tenant_id) (
+  rate(
+    hivenet_tenant_cached_input_tokens_total[1h]
+  )
+)
+/
+sum by (tenant_id) (
+  rate(
+    hivenet_tenant_input_tokens_total[1h]
+  )
+)
+```
+
+Only engines that report cached tokens are measured: the input tokens of the others count in the denominator.
 
 Token rate by tenant and model:
 

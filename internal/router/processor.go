@@ -735,7 +735,9 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		p.chargePoolingTokens(pending, tokens)
 
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, tokens, 0)
+		// Embeddings and rerank: no engine reports a prefix-cache hit, so
+		// nothing is metered as cached input.
+		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, tokens, 0, 0)
 		decrement()
 		p.counters.RecordSuccess(agent, tokens, 0, rttMs)
 		headers := resp.Header.Clone()
@@ -856,6 +858,13 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
 		return nil, rttMs, fmt.Errorf("invalid response format: %w", err)
 	}
+	// Cached input is billed from the engine's count only, bounded to the
+	// prompt it is part of. The prefix check compares the prediction with
+	// the engine's raw count, as before.
+	rawCached := chatResp.Usage.CachedTokens
+	if chatResp.Usage.ClampCached() {
+		p.metrics.CachedInputClamped(model)
+	}
 
 	// Daily budget: settle the hold set at admission with the tokens the
 	// backend reports (its prompt and completion; the held estimate for a
@@ -894,8 +903,8 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	}
 
 	p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens)
-	p.checkPrefix(agent, pending, chatResp.Usage.CachedTokens, chatResp.Usage.CachedKnown)
+	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens, chatResp.Usage.CachedTokens)
+	p.checkPrefix(agent, pending, rawCached, chatResp.Usage.CachedKnown)
 	decrement()
 	p.counters.RecordSuccess(agent, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens, rttMs)
 	chatResp.ProcessedBy = agent.ID.String()
@@ -1002,6 +1011,21 @@ func (p *RequestProcessor) drainStream(
 	pending.StreamedPromptTokens.Store(int64(prompt))
 	pending.StreamedCompletionTokens.Store(int64(completion))
 	pending.StreamedPromptExact.Store(meter.HaveUsage())
+	// Cached input: the engine's count only (OpenAI final usage chunk,
+	// Anthropic message_start / message_delta), bounded to the prompt.
+	rawCached, reported := meter.Cached()
+	// Without an exact prompt count the prompt is the router's estimate: the
+	// engine's cached count cannot be bounded against it, so it is not billed.
+	cachedKnown := reported && meter.HaveUsage()
+	cached := 0
+	if cachedKnown {
+		var clamped bool
+		if cached, clamped = domain.BoundCached(rawCached, prompt); clamped {
+			p.metrics.CachedInputClamped(model)
+		}
+	}
+	pending.StreamedCachedTokens.Store(int64(cached))
+	pending.StreamedCachedKnown.Store(cachedKnown)
 	exactPrompt := 0
 	if meter.HaveUsage() {
 		exactPrompt = prompt
@@ -1015,9 +1039,11 @@ func (p *RequestProcessor) drainStream(
 			p.metrics.TenantTokenLimited(pending.TenantID, pending.KeyID, pending.DeploymentID, "output")
 		}
 	}
-	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, prompt, completion)
-	if cached, known := meter.Cached(); known {
-		p.checkPrefix(agent, pending, cached, true)
+	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, prompt, completion, cached)
+	// The prefix check does not need the bound: it sees the engine's raw
+	// count, as before.
+	if reported {
+		p.checkPrefix(agent, pending, rawCached, true)
 	}
 	// Release the in-flight slot before recording the success, mirroring the
 	// non-streaming path (decrement before RecordSuccess) so the
@@ -1274,7 +1300,10 @@ func (p *RequestProcessor) serveExternally(pending *domain.PendingRequest, t *ex
 			// The operator's fallback only: BYOK is counted under kind "byok".
 			p.metrics.PolicyProviderFallbackRouted(pending.Request.Model)
 		}
-		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+		if resp.Usage.ClampCached() {
+			p.metrics.CachedInputClamped(pending.Request.Model)
+		}
+		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.CachedTokens)
 		// The daily budgets count an externally served request at its held
 		// prompt estimate, as before holds: the provider's usage is not
 		// local GPU work.

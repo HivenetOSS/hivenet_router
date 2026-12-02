@@ -1388,6 +1388,9 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	c.Set(auditKeyAgentID, resp.ProcessedBy)
 	if resp.Body == nil {
 		c.Set(auditKeyUsageSource, usageSource(usageExact))
+		// After the estimate fallback above, which drops any cached count:
+		// a usage the engine did not report has no cache hit to bill.
+		setCachedAudit(c, int64(resp.Usage.CachedTokens), resp.Usage.CachedKnown, int64(resp.Usage.PromptTokens))
 	}
 	h.copyBackendHeaders(c, resp.HttpHeaders, m.requestID)
 	c.Status(http.StatusOK)
@@ -1426,6 +1429,7 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 		c.Set(auditKeyOutputTokens, ct)
 	}
 	c.Set(auditKeyUsageSource, usageSource(pending.StreamedPromptExact.Load()))
+	setCachedAudit(c, pending.StreamedCachedTokens.Load(), pending.StreamedCachedKnown.Load(), pending.StreamedPromptTokens.Load())
 	h.chargeOutputRate(c, req, m, int(pending.StreamedCompletionTokens.Load()))
 	h.chargeInputShortfall(c, req, m, pending, int(pending.StreamedPromptTokens.Load()), pending.StreamedPromptExact.Load())
 	h.learnInputTokens(req, pending, int(pending.StreamedPromptTokens.Load()), pending.StreamedPromptExact.Load())
@@ -1496,6 +1500,7 @@ func writeErrorResponse(c *gin.Context, pending *domain.PendingRequest, err erro
 	if re.Usage != nil {
 		c.Set(auditKeyInputTokens, int64(re.Usage.PromptTokens))
 		c.Set(auditKeyOutputTokens, int64(re.Usage.CompletionTokens))
+		setCachedAudit(c, int64(re.Usage.CachedTokens), re.Usage.CachedKnown, int64(re.Usage.PromptTokens))
 	}
 	if re.AgentID != "" {
 		c.Set(auditKeyAgentID, re.AgentID)
@@ -1833,6 +1838,8 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 		c.Set(auditKeyInputTokens, int64(resp.Usage.PromptTokens))
 		c.Set(auditKeyOutputTokens, int64(0))
 		c.Set(auditKeyUsageSource, usageSource(!resp.UsageEstimated))
+		// Embeddings and rerank: "unknown" unless the engine reported a cache hit.
+		setCachedAudit(c, int64(resp.Usage.CachedTokens), resp.Usage.CachedKnown, int64(resp.Usage.PromptTokens))
 		if pending.RemainingTokens >= 0 {
 			c.Header(headerRateLimitRemainingTokens, strconv.Itoa(pending.RemainingTokens))
 		}
