@@ -12,7 +12,8 @@
 // when it ends. The service keeps the balance and charges it; the router
 // only stops users:
 //
-//   - blocked: new requests are refused (402) and running streams are cut;
+//   - blocked: new requests are refused (402); when the balance ran out
+//     (no_credits) running streams are cut too;
 //   - low balance: the router counts the user's spend on it against the
 //     pushed amount and stops the user there, without waiting for the block;
 //   - service unreachable: cached users keep working for at most the stale
@@ -314,7 +315,7 @@ func (g *Gate) decideLocked(e *entry, now time.Time) (Decision, bool) {
 		return Decision{Status: http.StatusPaymentRequired, Reason: reasonOr(e.reason)}, true
 	}
 	if g.lowStopLocked(e) {
-		return Decision{Status: http.StatusPaymentRequired, Reason: "no_credits"}, true
+		return Decision{Status: http.StatusPaymentRequired, Reason: ReasonNoCredits}, true
 	}
 	return Decision{}, true
 }
@@ -355,7 +356,7 @@ func (g *Gate) spendLocked(t *Ticket, cost float64) {
 	}
 	switch {
 	case g.lowStopLocked(e):
-		g.cutUserLocked(e, "no_credits")
+		g.cutUserLocked(e, ReasonNoCredits)
 	case !g.Reachable() && g.overShareLocked(e):
 		g.cutUserLocked(e, "outage_cap")
 	}
@@ -372,6 +373,15 @@ func (g *Gate) cutUserLocked(e *entry, reason string) {
 		}
 	}
 }
+
+// ReasonNoCredits is the block reason of a spent balance.
+const ReasonNoCredits = "no_credits"
+
+// cutsRunning reports whether a block for reason stops running requests too.
+// Only a spent balance does: the tokens are being served unpaid. Any other
+// reason (a suspended account, say) refuses new requests and lets running
+// ones finish.
+func cutsRunning(reason string) bool { return reason == ReasonNoCredits }
 
 func reasonOr(r string) string {
 	if r == "" {
@@ -396,13 +406,13 @@ func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
 	if s.Prices != nil {
 		g.prices = s.Prices
 	}
-	e := g.entries[s.UserID]
+	e := g.entries[string(s.UserID)]
 	if e == nil {
 		if !create {
 			return nil
 		}
 		e = &entry{}
-		g.entries[s.UserID] = e
+		g.entries[string(s.UserID)] = e
 	} else if s.Version < e.version {
 		g.m.staleSnapshots.Inc()
 		return e
@@ -410,8 +420,8 @@ func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
 	e.authorized, e.reason, e.subscribers, e.low, e.version = s.Authorized, s.Reason, s.Subscribers, s.Low, s.Version
 	e.amount, e.localSpend = s.Amount, 0
 	e.confirmedAt = now
-	if !e.authorized {
-		g.cutUserLocked(e, reasonOr(e.reason))
+	if !e.authorized && cutsRunning(e.reason) {
+		g.cutUserLocked(e, e.reason)
 	}
 	return e
 }
@@ -463,9 +473,9 @@ func (g *Gate) lookupAt(base, user string) (Snapshot, error) {
 	var s Snapshot
 	err := g.call(ctx, http.MethodGet, base+"/users/"+pathEscape(user), nil, &s)
 	if err == nil && s.UserID == "" {
-		s.UserID = user
+		s.UserID = ID(user)
 	}
-	if err == nil && s.UserID != user {
+	if err == nil && string(s.UserID) != user {
 		err = fmt.Errorf("lookup answered user %q, asked %q", s.UserID, user)
 	}
 	return s, err

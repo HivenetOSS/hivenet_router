@@ -162,8 +162,8 @@ type UsageMeter interface {
 	// Bind registers the cancel func of the backend call; billing calls it
 	// to cut the request (at once if it was already cut).
 	Bind(cancel context.CancelFunc)
-	// Progress reports the output tokens streamed so far.
-	Progress(outputTokens int)
+	// Track reports the output tokens streamed so far.
+	Track(outputTokens int)
 	// Cut reports why billing stopped the request ("" if it did not).
 	Cut() string
 }

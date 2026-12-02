@@ -123,7 +123,7 @@ func newFakeService(t *testing.T) *fakeService {
 
 func (f *fakeService) set(s billing.Snapshot) {
 	f.mu.Lock()
-	f.users[s.UserID] = s
+	f.users[string(s.UserID)] = s
 	f.mu.Unlock()
 }
 
@@ -232,7 +232,7 @@ func TestBlockPushCutsRunningStream(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	tk.Bind(cancel)
-	tk.Progress(3)
+	tk.Track(3)
 
 	f.push <- billing.Snapshot{UserID: "alice", Event: "block", Authorized: false, Reason: "no_credits", Version: 2}
 	select {
@@ -282,11 +282,11 @@ func TestLowBalanceLocalStop(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	tk.Bind(cancel)
-	tk.Progress(9)
+	tk.Track(9)
 	if ctx.Err() != nil {
 		t.Fatal("cut before the amount was reached")
 	}
-	tk.Progress(10)
+	tk.Track(10)
 	if ctx.Err() == nil || tk.Cut() != "no_credits" {
 		t.Fatalf("not cut at the amount (cut=%q)", tk.Cut())
 	}
@@ -303,7 +303,7 @@ func TestHealthyBalanceNoLocalStop(t *testing.T) {
 	g := newGate(t, f, nil)
 	eventually(t, "push stream", g.Reachable)
 	tk, _ := admit(t, g, "alice", "req-1")
-	tk.Progress(50)
+	tk.Track(50)
 	if tk.Cut() != "" {
 		t.Fatalf("healthy user cut locally: %q", tk.Cut())
 	}
@@ -329,11 +329,11 @@ func TestOutageCap(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	tk.Bind(cancel)
-	tk.Progress(24)
+	tk.Track(24)
 	if ctx.Err() != nil {
 		t.Fatal("cut below the share")
 	}
-	tk.Progress(25) // share = 100 / 4
+	tk.Track(25) // share = 100 / 4
 	if ctx.Err() == nil || tk.Cut() != "outage_cap" {
 		t.Fatalf("not cut at the share (cut=%q)", tk.Cut())
 	}
@@ -383,11 +383,11 @@ func TestDrainBuffersAndCompactsInOutage(t *testing.T) {
 	eventually(t, "outage noticed", func() bool { return !g.Reachable() })
 	running, _ := admit(t, g, "alice", "run-1")
 	for i := 1; i <= 20; i++ {
-		running.Progress(i * 10)
+		running.Track(i * 10)
 		time.Sleep(15 * time.Millisecond)
 	}
 	done, _ := admit(t, g, "alice", "fin-1")
-	done.Progress(5)
+	done.Track(5)
 	done.Finish(7, 6, true, billing.OutcomeOK)
 
 	before := len(f.records())
@@ -427,7 +427,7 @@ func TestSpoolReplayClosesDeadStreams(t *testing.T) {
 	f.down.Store(true)
 	eventually(t, "outage noticed", func() bool { return !g1.Reachable() })
 	tk, _ := admit(t, g1, "alice", "run-1")
-	tk.Progress(42)
+	tk.Track(42)
 	fin, _ := admit(t, g1, "alice", "fin-1")
 	fin.Finish(3, 4, true, billing.OutcomeOK)
 	eventually(t, "spool written", func() bool {
@@ -514,4 +514,53 @@ func TestResyncAfterReconnect(t *testing.T) {
 		_, d := admit(t, g, "alice", "probe-"+fmt.Sprint(time.Now().UnixNano()))
 		return d.Status == http.StatusPaymentRequired && strings.Contains(d.Reason, "no_credits")
 	})
+}
+
+// TestSuspendedDoesNotCutRunning: a block for a reason other than a spent
+// balance refuses new requests but lets running ones finish.
+func TestSuspendedDoesNotCutRunning(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 100, Subscribers: 1, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+	tk, _ := admit(t, g, "alice", "req-1")
+	ctx, cancel := context.WithCancel(context.Background())
+	tk.Bind(cancel)
+	f.push <- billing.Snapshot{UserID: "alice", Event: "block", Authorized: false, Reason: "suspended", Version: 2}
+	eventually(t, "block applied", func() bool {
+		_, d := admit(t, g, "alice", "probe")
+		return d.Status == http.StatusPaymentRequired && d.Reason == "suspended"
+	})
+	if ctx.Err() != nil || tk.Cut() != "" {
+		t.Fatalf("a suspended account's running request was cut (%q)", tk.Cut())
+	}
+}
+
+// TestNumericUserID: a service keying accounts by integer answers with a
+// JSON number; the router reads it as the same account.
+func TestNumericUserID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/users/"):
+			fmt.Fprint(w, `{"user_id":42,"authorized":true,"amount":5,"subscribers":1,"version":1}`)
+		case r.URL.Path == "/push":
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+	g, err := billing.New(billing.Config{URLs: []string{srv.URL}, RouterID: "r1", DefaultPrice: price})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Start()
+	defer g.Close()
+	if _, d := admit(t, g, "42", "req-1"); !d.Admitted() {
+		t.Fatalf("numeric user_id not accepted: %+v", d)
+	}
+	var s billing.Snapshot
+	if err := json.Unmarshal([]byte(`{"user_id":"abc"}`), &s); err != nil || s.UserID != "abc" {
+		t.Fatalf("string id: %v %q", err, s.UserID)
+	}
 }

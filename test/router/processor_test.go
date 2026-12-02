@@ -451,7 +451,7 @@ type cutMeter struct {
 }
 
 func (m *cutMeter) Bind(c context.CancelFunc) { m.mu.Lock(); m.cancel = c; m.mu.Unlock(); c() }
-func (m *cutMeter) Progress(int)              {}
+func (m *cutMeter) Track(int)                 {}
 func (m *cutMeter) Cut() string               { return "no_credits" }
 
 // TestProcessor_BillingCutIsNotRetried: a request billing stops while its

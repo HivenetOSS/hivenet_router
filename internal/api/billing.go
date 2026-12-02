@@ -23,13 +23,31 @@ const ctxKeyUsageExact = "billing_usage_exact"
 // billingRetryAfter is the Retry-After of a fail-closed refusal, in seconds.
 const billingRetryAfter = "5"
 
+// Billing modes of a request, in the audit log's billing_mode field.
+const (
+	billingModeCentralGate = "central-gate"
+	// billingModeReserved: the key runs on its own reserved (dedicated)
+	// replicas, paid for as capacity, so the billing service is never asked
+	// and nothing is drained to it.
+	billingModeReserved = "reserved"
+)
+
+// auditKeyBillingMode records how a request was billed (absent when
+// billing is off).
+const auditKeyBillingMode = "audit_billing_mode"
+
 // admitBilling asks billing whether the caller may be served. It returns the
-// request's ticket (nil when billing is off) and false after writing the
-// refusal. The billed user is the key's tenant.
+// request's ticket (nil when billing is off or the key is reserved) and false
+// after writing the refusal. The billed user is the key's tenant.
 func (h *Handlers) admitBilling(c *gin.Context, model string, m reqMeta, inputEstimate int) (*billing.Ticket, bool) {
 	if h.billing == nil {
 		return nil, true
 	}
+	if requestPool(c) != "" {
+		c.Set(auditKeyBillingMode, billingModeReserved)
+		return nil, true
+	}
+	c.Set(auditKeyBillingMode, billingModeCentralGate)
 	t, d := h.billing.Admit(c.Request.Context(), m.tenantID, m.keyID, model, m.requestID, inputEstimate)
 	if d.Admitted() {
 		return t, true

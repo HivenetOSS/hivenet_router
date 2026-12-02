@@ -3,6 +3,11 @@
 
 package billing
 
+import (
+	"bytes"
+	"encoding/json"
+)
+
 // Wire contract between the router and the billing service (HTTP/JSON):
 //
 //	GET  {url}/users/{user_id}   lookup: the user's Snapshot. Subscribes the
@@ -21,7 +26,7 @@ package billing
 // Snapshot is the per-user authorization state the billing service hands a
 // router, on a lookup and on every push.
 type Snapshot struct {
-	UserID     string `json:"user_id"`
+	UserID     ID     `json:"user_id"`
 	Event      string `json:"event,omitempty"` // block | unblock | amount; empty on lookups
 	Authorized bool   `json:"authorized"`
 	Reason     string `json:"reason,omitempty"` // why not authorized, e.g. no_credits
@@ -89,4 +94,27 @@ type UsageRecord struct {
 // UsageBatch is the body of POST /usage.
 type UsageBatch struct {
 	Records []UsageRecord `json:"records"`
+}
+
+// ID is an account id. The router sends it as a string; it reads it as a
+// string or as a JSON number, for services that key accounts by integer.
+type ID string
+
+// UnmarshalJSON accepts "abc" and 123.
+func (id *ID) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) > 0 && b[0] != '"' && !bytes.Equal(b, []byte("null")) {
+		var n json.Number
+		if err := json.Unmarshal(b, &n); err != nil {
+			return err
+		}
+		*id = ID(n.String())
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	*id = ID(s)
+	return nil
 }

@@ -4,6 +4,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -332,9 +333,12 @@ type Config struct {
 	// Flag: --cache-salt-secret-file   Env: HIVENET_ROUTER_CACHE_SALT_SECRET
 	CacheSaltSecret string
 
-	// Billing service (internal/billing): when BillingURLs is set, every
-	// inference request is admitted by the billing service and its usage is
-	// drained to it; the billed user is the API key's tenant. Off when empty.
+	// Billing service (internal/billing). BillingMode "central-gate" admits
+	// every inference request through the billing service and drains its
+	// usage to it; the billed user is the API key's tenant. "off" (default)
+	// changes nothing. Keys with a reservation (dedicated replicas) are never
+	// billed through it.
+	//   BillingMode          off | central-gate (needs BillingURLs)
 	//   BillingURLs          comma-separated base URLs of the service replicas
 	//   BillingPolicloud     stamped on usage records
 	//   BillingSpoolDir      outage buffer on local disk ("" = memory only)
@@ -342,10 +346,11 @@ type Config struct {
 	//   BillingStaleCeiling  service unreachable: serve a cached user at most this long (2h)
 	//   BillingInputPrice / BillingOutputPrice  cost of a token, in the service's
 	//                        balance unit, until the service sends its prices
-	// Env: HIVENET_ROUTER_BILLING_URL, HIVENET_ROUTER_BILLING_POLICLOUD,
+	// Env: HIVENET_ROUTER_BILLING_MODE, HIVENET_ROUTER_BILLING_URL, HIVENET_ROUTER_BILLING_POLICLOUD,
 	// HIVENET_ROUTER_BILLING_SPOOL_DIR, HIVENET_ROUTER_BILLING_TTL,
 	// HIVENET_ROUTER_BILLING_STALE_CEILING, HIVENET_ROUTER_BILLING_INPUT_PRICE,
 	// HIVENET_ROUTER_BILLING_OUTPUT_PRICE. The router id is RouterID.
+	BillingMode         string
 	BillingURLs         []string
 	BillingPolicloud    string
 	BillingSpoolDir     string
@@ -387,6 +392,7 @@ type ProviderConfig struct {
 func DefaultConfig() *Config {
 	return &Config{
 		HTTPPort:         ":8080",
+		BillingMode:      BillingModeOff,
 		GRPCPort:         ":50051",
 		MetricsPort:      ":2112",
 		P2PPort:          "9000",
@@ -917,10 +923,21 @@ func DefaultAgentConfig() *AgentConfig {
 
 // loadBillingEnv reads the billing service settings (see Config.BillingURLs).
 func loadBillingEnv(cfg *Config) {
+	cfg.BillingMode = BillingModeOff
+	switch v := strings.TrimSpace(os.Getenv("HIVENET_ROUTER_BILLING_MODE")); v {
+	case "", BillingModeOff:
+	case BillingModeCentralGate:
+		cfg.BillingMode = v
+	default:
+		cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("HIVENET_ROUTER_BILLING_MODE=%q: must be off or central-gate", v))
+	}
 	for _, u := range strings.Split(os.Getenv("HIVENET_ROUTER_BILLING_URL"), ",") {
 		if u = strings.TrimSpace(u); u != "" {
 			cfg.BillingURLs = append(cfg.BillingURLs, u)
 		}
+	}
+	if cfg.BillingMode == BillingModeCentralGate && len(cfg.BillingURLs) == 0 {
+		cfg.EnvErrors = append(cfg.EnvErrors, errors.New("HIVENET_ROUTER_BILLING_MODE=central-gate needs HIVENET_ROUTER_BILLING_URL"))
 	}
 	cfg.BillingPolicloud = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_BILLING_POLICLOUD"))
 	cfg.BillingSpoolDir = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_BILLING_SPOOL_DIR"))
@@ -953,3 +970,9 @@ func loadBillingEnv(cfg *Config) {
 		}
 	}
 }
+
+// Billing modes (Config.BillingMode).
+const (
+	BillingModeOff         = "off"
+	BillingModeCentralGate = "central-gate"
+)

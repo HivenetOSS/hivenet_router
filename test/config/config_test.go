@@ -438,3 +438,27 @@ func TestLoadFromEnv_IsolationSwitches(t *testing.T) {
 			c.CacheSalt, c.CacheSaltSecret, c.HideAgentIdentity, c.MultiTenant, c.MetricsBearerToken, c.EnvErrors)
 	}
 }
+
+// TestBillingMode: off by default; central-gate needs a URL; anything else
+// refuses startup.
+func TestBillingMode(t *testing.T) {
+	if got := config.LoadFromEnv().BillingMode; got != config.BillingModeOff {
+		t.Fatalf("default billing mode %q, want off", got)
+	}
+	if got := config.DefaultConfig().BillingMode; got != config.BillingModeOff {
+		t.Fatalf("DefaultConfig billing mode %q, want off", got)
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_MODE", "central-gate")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("central-gate without a URL accepted")
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_URL", "http://uas-1, http://uas-2")
+	c := config.LoadFromEnv()
+	if len(c.EnvErrors) != 0 || c.BillingMode != config.BillingModeCentralGate || len(c.BillingURLs) != 2 || c.BillingURLs[1] != "http://uas-2" {
+		t.Fatalf("central-gate config: mode %q urls %q errors %v", c.BillingMode, c.BillingURLs, c.EnvErrors)
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_MODE", "edge-wallet")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("unknown billing mode accepted")
+	}
+}
