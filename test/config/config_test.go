@@ -438,3 +438,44 @@ func TestLoadFromEnv_IsolationSwitches(t *testing.T) {
 			c.CacheSalt, c.CacheSaltSecret, c.HideAgentIdentity, c.MultiTenant, c.MetricsBearerToken, c.EnvErrors)
 	}
 }
+
+// TestBillingMode: off by default; central-gate needs a URL; anything else
+// refuses startup.
+func TestBillingMode(t *testing.T) {
+	if got := config.LoadFromEnv().BillingMode; got != config.BillingModeOff {
+		t.Fatalf("default billing mode %q, want off", got)
+	}
+	if got := config.DefaultConfig().BillingMode; got != config.BillingModeOff {
+		t.Fatalf("DefaultConfig billing mode %q, want off", got)
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_MODE", "central-gate")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("central-gate without a URL accepted")
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_URL", "http://billing-1, http://billing-2")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("http:// service URLs accepted without HIVENET_ROUTER_BILLING_INSECURE")
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_URL", "billing-1:8080")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("a service URL without a scheme accepted")
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_URL", "https://billing-1, https://billing-2/")
+	t.Setenv("HIVENET_ROUTER_BILLING_TOKEN_FILE", "/run/secrets/billing-token")
+	t.Setenv("HIVENET_ROUTER_BILLING_SITE", "site-a")
+	c := config.LoadFromEnv()
+	if len(c.EnvErrors) != 0 || c.BillingMode != config.BillingModeCentralGate || len(c.BillingURLs) != 2 ||
+		c.BillingURLs[1] != "https://billing-2" || c.BillingTokenFile != "/run/secrets/billing-token" || c.BillingSite != "site-a" {
+		t.Fatalf("central-gate config: mode %q urls %q errors %v", c.BillingMode, c.BillingURLs, c.EnvErrors)
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_URL", "http://billing-1")
+	t.Setenv("HIVENET_ROUTER_BILLING_INSECURE", "true")
+	c = config.LoadFromEnv()
+	if len(c.EnvErrors) != 0 || !c.BillingInsecure {
+		t.Fatalf("central-gate config: mode %q urls %q errors %v", c.BillingMode, c.BillingURLs, c.EnvErrors)
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_MODE", "edge-wallet")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("unknown billing mode accepted")
+	}
+}

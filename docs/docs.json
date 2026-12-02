@@ -87,7 +87,8 @@
           "security/auth-yaml-reference",
           "security/model-restrictions",
           "security/key-rotation",
-          "security/multi-tenant-isolation"
+          "security/multi-tenant-isolation",
+          "security/billing"
         ]
       },
       {

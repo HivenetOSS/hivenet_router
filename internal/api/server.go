@@ -291,6 +291,10 @@ func (s *Server) registerRoutes() {
 	// so the redirecting router charges nothing. No-op when disabled.
 	inference.Use(s.handlers.RedirectDecision())
 	inference.Use(QuotaMiddlewareWithReplicas(s.rateLimiter, s.routerMetrics, s.handlers.QuotaReplicas(s.healthyAgentCount)))
+	// Billing admission (off unless configured): a tenant the billing
+	// service refuses is answered here, before a scaled-to-zero model is
+	// woken for it or any capacity is reserved.
+	inference.Use(s.handlers.BillingAdmit())
 	// Hold a request for a model that is scaled to zero here until it wakes:
 	// after the redirect (a warm sibling is better than a wait) and the quota
 	// check (an over-quota key is refused at once), before the handler's

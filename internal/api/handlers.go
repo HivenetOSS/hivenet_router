@@ -15,6 +15,7 @@ import (
 
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/auth"
+	"hivenet_router/internal/billing"
 	"hivenet_router/internal/domain"
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/redirect"
@@ -304,6 +305,9 @@ type Handlers struct {
 	wakeCfg WakeConfig
 	// isolation holds the tenant-isolation switches (see SetIsolation).
 	isolation Isolation
+
+	// billing is the billing service client; nil = billing off.
+	billing *billing.Gate
 }
 
 // NewHandlers initializes a Handlers instance with all required dependencies.
@@ -510,6 +514,12 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 		h.onRequestReceived(MetricContext{TenantID: m.tenantID, KeyID: m.keyID, DeploymentID: m.deploymentID})
 	}
 
+	// Billing admitted the request in BillingAdmit (before any wake or
+	// reservation) and ends its ticket after the response; the prompt
+	// estimate is known only now.
+	billed := billingTicket(c)
+	billed.AddInput(inputEstimate)
+
 	// Per-key rate caps before the daily-budget charge: reserveInputBudget
 	// deducts daily tokens, so charging it only after the cheaper per-minute
 	// caps means a rate rejection never spends a tenant's daily budget.
@@ -562,6 +572,9 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 	pending.HeldInputTokens = heldInput
 	if len(reservation) > 0 {
 		pending.Reservation = reservation // processor grows it as undeclared output streams
+	}
+	if billed != nil {
+		pending.Usage = billed // processor reports streamed output; billing may cut it
 	}
 
 	if !h.enqueueRequest(c, pending, m.requestID, req.Model) {
@@ -1362,6 +1375,7 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	// Whether the backend reported real usage, captured before the estimate
 	// fallback below overwrites it — only an exact count feeds the estimator.
 	usageExact := resp.Usage.TotalTokens > 0
+	c.Set(ctxKeyUsageExact, usageExact)
 	// Fall back to local estimation only if the engine omitted usage.
 	if resp.Usage.TotalTokens == 0 && len(resp.Choices) > 0 && resp.Choices[0].Message != nil {
 		promptTokens := domain.EstimateTokens(domain.GetMessageSlice(req.Messages))
@@ -1421,6 +1435,10 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	// when the goroutine finished writing these — so the values are visible.
 	if pt := pending.StreamedPromptTokens.Load(); pt > 0 {
 		c.Set(auditKeyInputTokens, pt)
+	}
+	c.Set(ctxKeyUsageExact, pending.StreamedPromptExact.Load())
+	if r, _ := pending.StreamTruncated.Load().(string); r != "" {
+		c.Set(ctxKeyStreamTruncated, r)
 	}
 	if ct := pending.StreamedCompletionTokens.Load(); ct > 0 {
 		c.Set(auditKeyOutputTokens, ct)
@@ -1819,6 +1837,10 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 	pending.EstimatedInputTokens = estimate
 	pending.DailyHold = hold
 	pending.HeldInputTokens = estimate
+	if billed := billingTicket(c); billed != nil {
+		billed.AddInput(estimate)
+		pending.Usage = billed
+	}
 
 	select {
 	case h.requestQueue <- pending:

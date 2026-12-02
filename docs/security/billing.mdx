@@ -1,0 +1,158 @@
+---
+title: "Billing service"
+description: "Connect the router to an external billing service that admits each account, stops it when its credits run out, and receives its metered usage."
+sidebarTitle: "Billing service"
+---
+
+The router can defer the money decision to an external **billing service**. The service keeps each account's balance and charges it; the router asks it whether an account may be served, caches the answer, stops accounts it is told to stop, and sends it every request's token usage. Billing is off unless `HIVENET_ROUTER_BILLING_MODE=central-gate` is set (with `HIVENET_ROUTER_BILLING_URL`).
+
+Billing admits a request after authentication and the [rate and token quotas](/security/auth-yaml-reference) and before anything is reserved for it: a refused request never wakes a scaled-to-zero model or takes a slot on a backend.
+
+The billed account is the API key's tenant (`metadata.owner` in `auth.yaml`, `owner` for keys pushed through `/admin/api-keys`). A request with no account (API auth off, a key without an owner, or the router's own `admin` and `anonymous` identities) is refused with `402 insufficient_credits` without asking the service: there is nobody to bill. Turn on API-key auth before turning billing on.
+
+A key with a `reservation` (dedicated replicas) is not billed through the service: its requests never call it, carry no usage records, and are logged in the audit log with `billing_mode: reserved`. Every other billed request is logged with `billing_mode: central-gate`.
+
+## What the router does
+
+| When | The router |
+|---|---|
+| First request of an account | Asks the service (`GET /users/{account}`) and caches the answer: 45 s for an allowed account, 10 s for a blocked one. Concurrent requests share one lookup. A `404` means the service does not know the account: the request is refused with `402 insufficient_credits` (`unknown_account`) and nothing is cached. An account that keeps sending requests is re-read in the background before its cache entry expires, so its requests do not wait on the lookup. |
+| Account blocked | Refuses new requests with [`402 insufficient_credits`](/reference/error-codes#insufficient_credits). When the state also says `cut`, it **stops the account's running requests**, ending each stream with an `insufficient_credits` error frame. The service decides when to cut (a spent balance, a stolen key); a block without `cut` lets running requests finish. |
+| Account's balance low | Counts the account's spend on this router against the balance the service pushed, and stops the account there itself, without waiting for the service's block. The count restarts only when the service sends a newer `version` (a new balance) while usage is being delivered; a newer balance that cannot include this router's undelivered usage keeps the count. |
+| A request is dispatched | From the moment a backend takes the request, sends its running token count every second, and one final record when it ends. A request that never reached a backend (refused by the queue, no capacity) sends nothing. |
+| Every second | Sends usage (`POST /usage`): the running counts that moved, the finals, and a heartbeat of this router instance. |
+| Service unreachable | Keeps serving accounts it already knows, for at most the stale ceiling (2 h) and at most this router's share of the last balance (`balance / routers holding the account`); running requests are stopped at that share (`outage_cap`). Accounts it does not know are refused with [`503 billing_unavailable`](/reference/error-codes#billing_unavailable). Usage is kept, compacted to the latest count per stream plus the finals (capped at 100,000 records, oldest running counts dropped first), and sent when the service is back. |
+| Router stops | Lets running requests finish for up to 3 s, then ends the rest as `interrupted` (not billed) and sends the usage once. With a spool directory, what could not be sent is replayed on the next start, and requests that died with the old process are closed as `interrupted` (`router_restart`). |
+
+The service pushes every change (a block, an unblock after a top-up, the balance) on a server-sent-events stream to the routers holding the account, so a block reaches the router in about a second, not after the cache TTL. The stream carries a heartbeat; after 15 s of silence the router reconnects and re-sends the accounts it holds, and the service answers their current state. The service URLs are tried in order: a failed lookup, push connect or usage call moves to the next.
+
+Chat completions and messages are billed as `chat`, embeddings as `embedding`, rerank as `rerank`. Count-tokens requests (`/v1/messages/count_tokens`) are not billed. A request answered by the customer's own provider key (BYOK) is not billed: the customer pays that provider.
+
+### Outcomes and reasons
+
+Every finished request has one final record. Its `outcome` says whether it is billed:
+
+| `outcome` | `reason` | Billed | When |
+|---|---|---|---|
+| `ok` | — | Yes | The request completed |
+| `error` | — | Yes, what the backend reports | The backend answered with an error |
+| `aborted` | `no_credits` | Yes, the tokens served | The service blocked the account with `cut` because the balance ran out, or the router stopped it at the low balance |
+| `aborted` | `outage_cap` | Yes, the tokens served | The service was unreachable and this router's share of the balance was spent |
+| `aborted` | any other reason the service sends with `cut` (`cut` when it sends none) | Yes, the tokens served | The service cut the account |
+| `aborted` | `client_gone` | Yes, the tokens served | The client disconnected |
+| `interrupted` | `shutdown` | No | The router stopped while the request ran |
+| `interrupted` | `router_restart` | No | The router died while the request ran; closed on its next start |
+| `interrupted` | `upstream_error`, `missing_terminal` | No | The backend's stream broke mid-generation |
+| `interrupted` | `discarded` | No | The request had sent a running count but ended without being billed (zero tokens) |
+
+A router that dies without a spool (or loses its disk) cannot close its running requests itself. Every record carries the router's `instance` (new on every start) and every drain carries a heartbeat: the service closes the open requests of an instance whose heartbeats stop.
+
+## Turn it on
+
+```bash
+HIVENET_ROUTER_BILLING_MODE=central-gate \
+HIVENET_ROUTER_BILLING_URL=https://billing-1.internal,https://billing-2.internal \
+HIVENET_ROUTER_BILLING_TOKEN_FILE=/run/secrets/billing-token \
+HIVENET_ROUTER_BILLING_SPOOL_DIR=/var/lib/hivenet-router/billing \
+HIVENET_ROUTER_ROUTER_ID=router-eu-1 \
+./bin/hivenet-router
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HIVENET_ROUTER_BILLING_MODE` | `off` | `off` or `central-gate`. `central-gate` without a valid URL refuses to start |
+| `HIVENET_ROUTER_BILLING_URL` | Empty | Base URLs of the service replicas, comma-separated. Must be `https://` |
+| `HIVENET_ROUTER_BILLING_TOKEN_FILE` | Empty | File holding the bearer token sent on every call. Re-read when it changes, so a rotated secret needs no restart. Without it the calls are unauthenticated (logged as a warning) |
+| `HIVENET_ROUTER_BILLING_CA_FILE` | Empty (system roots) | PEM bundle the service's certificate must chain to |
+| `HIVENET_ROUTER_BILLING_INSECURE` | `false` | Accept `http://` URLs. Local rigs and tests only |
+| `HIVENET_ROUTER_BILLING_SITE` | `HIVENET_ROUTER_SYNC_SITE` | Stamped on every usage record as `site` |
+| `HIVENET_ROUTER_BILLING_SPOOL_DIR` | Empty | Keep the outage buffer on local disk (fsynced every second) in `usage-<router id>.spool`. The file is locked: two routers with the same `HIVENET_ROUTER_ROUTER_ID` cannot share it, so give each router its own id |
+| `HIVENET_ROUTER_BILLING_TTL` | `45s` | Re-ask about an allowed account after this |
+| `HIVENET_ROUTER_BILLING_STALE_CEILING` | `2h` | Service unreachable: serve a known account at most this long |
+| `HIVENET_ROUTER_ROUTER_ID` | Hostname | This router's name to the service |
+
+## The service contract
+
+All bodies are JSON, over HTTPS. Every call carries `Authorization: Bearer <token>` (when a token file is set) and `X-Router: <router id>`.
+
+The URLs are **replicas** of one service (active/standby behind each URL, or several active replicas sharing one store), not shards: the router may send any account's lookup, subscription or usage to any of them, and moves to the next on a failure.
+
+| Call | Body | Answer |
+|---|---|---|
+| `GET /users/{account}` | — | The account's state; subscribes the router to its changes. `404`: unknown account |
+| `POST /subs` | `{"router", "add": [...], "remove": [...]}` | `{"states": [...]}` for `add` |
+| `GET /push?router={id}` | — | `text/event-stream`: `data: <state>` per change; any line is a heartbeat (send one at least every 5 s) |
+| `POST /usage` | `{"records": [...]}` | `200` once every record is stored; anything else and the router keeps them |
+
+A state is:
+
+```json
+{
+  "user_id": "acme",
+  "event": "block",
+  "authorized": false,
+  "reason": "no_credits",
+  "cut": true,
+  "amount": 0.0,
+  "subscribers": 3,
+  "low": true,
+  "version": 42,
+  "prices": {"*": {"input": 0.0000005, "output": 0.0000015}}
+}
+```
+
+- `version` grows with every change of the account and **must survive a service restart** (keep it in the store). The router ignores a pushed state older than the one it holds; a lookup answer older than the cache is taken anyway (the service just answered) and logged as a warning.
+- `cut` stops the account's running requests as well as new ones. Without it a block only refuses new requests.
+- `subscribers` is how many routers hold the account (the divisor of the outage share).
+- `prices` is **required**: the cost of one token per model (`"*"` for every model not listed), in the unit of `amount`. Pricing belongs to the service; the router has no price setting. Send the table on every lookup and push. A state without one is counted in `hivenet_billing_states_without_prices_total`, and the router keeps the last table it had. A model with no price is counted at 1 per token (input and output) in `hivenet_billing_unpriced_charges_total`, so the low-balance stop and the outage share still bound it.
+- `user_id` may also be a JSON number, for a service that keys accounts by integer; the router always sends it back as a string.
+
+A usage record is:
+
+```json
+{
+  "request_id": "0192f6d3-...",
+  "user_id": "acme",
+  "key_id": "key-1",
+  "model": "llama-3-70b",
+  "kind": "chat",
+  "input_tokens": 812,
+  "output_tokens": 240,
+  "exact": true,
+  "final": true,
+  "outcome": "aborted",
+  "reason": "no_credits",
+  "site": "eu-1",
+  "router_id": "router-eu-1",
+  "instance": "9f3c2a17d04b6e81",
+  "started_at": 1764000000000,
+  "ts": 1764000004200
+}
+```
+
+A heartbeat record is `{"heartbeat": true, "router_id", "instance", "site", "ts"}` with no usage. Records may arrive more than once (after a retry or a replay): store finals once per `request_id`, and for running records (`final: false`) keep the latest count.
+
+## Metrics
+
+| Metric | Meaning |
+|---|---|
+| `hivenet_billing_denials_total{reason}` | Requests refused by billing. Alert on `billing_unavailable`: those are fail-closed refusals |
+| `hivenet_billing_stream_cuts_total{reason}` | Running requests stopped by billing |
+| `hivenet_billing_lookups_total{result}` | Lookups to the service: `ok`, `refresh` (background), `unknown`, `failed` |
+| `hivenet_billing_cached_users` | Accounts in the cache |
+| `hivenet_billing_push_stream_up` | `1` while the push stream is connected |
+| `hivenet_billing_push_stream_silent_total` | Push streams dropped after a silence |
+| `hivenet_billing_push_events_total{event}`, `hivenet_billing_push_events_invalid_total` | Pushed changes, and lines that could not be parsed |
+| `hivenet_billing_resynced_users_total` | Accounts re-sent after a push reconnect |
+| `hivenet_billing_stale_snapshots_total` | States older than the cached one |
+| `hivenet_billing_price_table_entries` | Entries in the last price table; `0` means none yet |
+| `hivenet_billing_states_without_prices_total` | States that carried no price table. Alert on it: the contract requires one |
+| `hivenet_billing_unpriced_charges_total` | Charges counted at the unpriced cost (a model missing from the table). Alert on it |
+| `hivenet_billing_usage_drain_up` | `1` while the last usage drain was acknowledged |
+| `hivenet_billing_usage_drain_lag_seconds` | Age of the oldest usage record not yet acknowledged; `0` when everything is sent. Alert when it grows past a few seconds |
+| `hivenet_billing_usage_records_drained_total`, `hivenet_billing_usage_drain_failures_total` | Usage sent, and failed drains |
+| `hivenet_billing_usage_buffered_records` | Usage held while the service is unreachable |
+| `hivenet_billing_usage_buffer_dropped_total` | Records dropped at the buffer cap. Alert on it: usage was lost |
+| `hivenet_billing_usage_spool_replayed_total`, `hivenet_billing_usage_spool_errors_total` | Spooled records read at start, and failed spool writes |
+| `hivenet_billing_requests_finished_total{outcome}` | Final records by outcome |
+| `hivenet_billing_requests_discarded_total` | Admitted requests ended without billing (never dispatched, or BYOK) |

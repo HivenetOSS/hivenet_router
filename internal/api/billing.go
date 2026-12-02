@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Hive Computing Services SA
+
+package api
+
+import (
+	"net/http"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+
+	"hivenet_router/internal/auth"
+	"hivenet_router/internal/billing"
+	"hivenet_router/internal/domain"
+)
+
+// SetBilling connects the handlers to a billing service (internal/billing).
+// nil, the default, leaves billing off. Call before serving.
+func (h *Handlers) SetBilling(g *billing.Gate) { h.billing = g }
+
+// ctxKeyUsageExact marks a response whose token counts came from the
+// backend's usage object rather than the router's estimate.
+const ctxKeyUsageExact = "billing_usage_exact"
+
+// ctxKeyBillingTicket carries the request's billing ticket from the
+// BillingAdmit middleware to the handler (nil: not billed).
+const ctxKeyBillingTicket = "billing_ticket"
+
+// ctxKeyStreamTruncated carries why the processor ended a stream the backend
+// broke, for the billing outcome (set by the handler after the stream).
+const ctxKeyStreamTruncated = "billing_stream_truncated"
+
+// billingRetryAfter is the Retry-After of a fail-closed refusal, in seconds.
+const billingRetryAfter = "5"
+
+// Billing modes of a request, in the audit log's billing_mode field.
+const (
+	billingModeCentralGate = "central-gate"
+	// billingModeReserved: the key runs on its own reserved (dedicated)
+	// replicas, paid for as capacity, so the billing service is never asked
+	// and nothing is drained to it.
+	billingModeReserved = "reserved"
+)
+
+// auditKeyBillingMode records how a request was billed (absent when
+// billing is off).
+const auditKeyBillingMode = "audit_billing_mode"
+
+// BillingAdmit asks the billing service whether the caller may be served,
+// before a scaled-to-zero model is woken or any capacity is reserved, and
+// ends the request's ticket once the handler has written the response. It
+// sits after the quota middleware and before WakeHold. No-op when billing is
+// off, for count_tokens (it generates nothing), and for keys with a
+// reservation (dedicated replicas, billed as capacity).
+func (h *Handlers) BillingAdmit() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if h.billing == nil {
+			c.Next()
+			return
+		}
+		kind := billingKind(c.FullPath())
+		if kind == "" {
+			c.Next()
+			return
+		}
+		if requestPool(c) != "" {
+			c.Set(auditKeyBillingMode, billingModeReserved)
+			c.Next()
+			return
+		}
+		c.Set(auditKeyBillingMode, billingModeCentralGate)
+		tenant, key, _ := callerIDs(c)
+		if auth.IsReservedTenant(tenant) {
+			// No customer account to bill (API auth off, an admin key): the
+			// service cannot be asked about it and serving it would be unpaid.
+			writeRouterError(c, http.StatusPaymentRequired, domain.ErrCodeInsufficientCredits,
+				"inference is not available without an account: billing needs an API key with an owner", domain.SourceRouter)
+			c.Abort()
+			return
+		}
+		t, d := h.billing.Admit(c.Request.Context(), tenant, key, peekModel(c), kind, requestIDFrom(c), 0)
+		if !d.Admitted() {
+			if d.Status == http.StatusServiceUnavailable {
+				c.Header("Retry-After", billingRetryAfter)
+				writeRouterError(c, http.StatusServiceUnavailable, domain.ErrCodeBillingUnavailable,
+					"billing is unavailable, please retry", domain.SourceRouter)
+			} else {
+				writeRouterError(c, http.StatusPaymentRequired, domain.ErrCodeInsufficientCredits,
+					"inference is not available for this account: "+d.Reason, domain.SourceRouter)
+			}
+			c.Abort()
+			return
+		}
+		c.Set(ctxKeyBillingTicket, t)
+		defer finishBilling(c, t)
+		c.Next()
+	}
+}
+
+// billingKind maps an inference route to the usage record's kind; "" for a
+// route that is not billed.
+func billingKind(route string) string {
+	switch {
+	case strings.HasSuffix(route, "/chat/completions"), strings.HasSuffix(route, "/messages"):
+		return billing.KindChat
+	case strings.HasSuffix(route, "/embeddings"):
+		return billing.KindEmbedding
+	case strings.HasSuffix(route, "/rerank"):
+		return billing.KindRerank
+	}
+	return "" // count_tokens and anything else
+}
+
+// billingTicket is the request's ticket, or nil when it is not billed.
+func billingTicket(c *gin.Context) *billing.Ticket {
+	t, _ := c.Value(ctxKeyBillingTicket).(*billing.Ticket)
+	return t
+}
+
+// finishBilling ends the ticket with the counts the audit log carries:
+//
+//   - never reached a backend (no agent, no tokens): discarded, nothing billed;
+//   - answered by a provider (the customer's own, BYOK): discarded, the
+//     customer pays that provider;
+//   - a stream the backend broke (truncated): interrupted, not billed;
+//   - the client went away: aborted, billed for what was served;
+//   - an error after reaching a backend: error, billed for what it reports;
+//   - otherwise ok.
+//
+// A request billing cut is recorded as aborted by the ticket itself.
+func finishBilling(c *gin.Context, t *billing.Ticket) {
+	agent := c.GetString(auditKeyAgentID)
+	in, out := auditInt(c, auditKeyInputTokens), auditInt(c, auditKeyOutputTokens)
+	if agent == "" && in == 0 && out == 0 {
+		t.Discard()
+		return
+	}
+	if strings.HasPrefix(agent, domain.BYOKProcessedByPrefix) || strings.HasPrefix(agent, "provider:") {
+		t.Discard()
+		return
+	}
+	outcome, reason := billing.OutcomeOK, ""
+	switch status := c.Writer.Status(); {
+	case c.GetString(ctxKeyStreamTruncated) != "":
+		outcome, reason = billing.OutcomeInterrupted, c.GetString(ctxKeyStreamTruncated)
+	case c.Request.Context().Err() != nil:
+		outcome, reason = billing.OutcomeAborted, billing.ReasonClientGone
+	case status >= 400 && c.GetString(auditKeyErrorCode) != "":
+		outcome = billing.OutcomeError
+	}
+	t.Finish(in, out, c.GetBool(ctxKeyUsageExact), outcome, reason)
+}
+
+func auditInt(c *gin.Context, key string) int {
+	switch v := c.Value(key).(type) {
+	case int64:
+		return int(v)
+	case int:
+		return v
+	}
+	return 0
+}
