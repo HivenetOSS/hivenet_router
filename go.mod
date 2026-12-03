@@ -10,7 +10,7 @@ go 1.27.4
 // ── Indirect (transitive) dependencies ──────────────────────────────────────
 require (
 	github.com/NVIDIA/go-nvml v0.13.4-1
-	github.com/alicebob/miniredis/v2 v2.40.0
+	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/dgraph-io/badger/v4 v4.9.6
 	// Gin is the HTTP framework used to expose the OpenAI-compatible REST API.
@@ -19,12 +19,12 @@ require (
 	github.com/goccy/go-yaml v1.19.2
 	github.com/google/uuid v1.6.0
 	github.com/ipfs/go-log/v2 v2.9.2
-	github.com/lestrrat-go/jwx/v3 v3.4.0
+	github.com/lestrrat-go/jwx/v3 v3.5.0
 
 	// go-libp2p is the core networking stack that builds the peer-to-peer
 	// overlay between router and agent nodes (discovery, streams, NAT traversal).
 	github.com/libp2p/go-libp2p v0.51.0
-	github.com/mr-tron/base58 v1.3.0
+	github.com/mr-tron/base58 v1.3.1
 
 	// go-multiaddr provides the multi-protocol address format ("/ip4/.../tcp/...")
 	// used by libp2p to identify and connect to peers.
@@ -81,7 +81,7 @@ require (
 	github.com/go-playground/universal-translator v0.18.2 // indirect
 	github.com/go-playground/validator/v10 v10.30.5 // indirect
 	github.com/go-zeromq/goczmq/v4 v4.2.2 // indirect
-	github.com/goccy/go-json v0.11.2 // indirect
+	github.com/goccy/go-json v0.12.0 // indirect
 	github.com/google/flatbuffers v25.2.10+incompatible // indirect
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0 // indirect
