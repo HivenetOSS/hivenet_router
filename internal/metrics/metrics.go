@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -2095,6 +2096,16 @@ func (m *RouterMetrics) ObserveHTTPClientRequest(provider string, statusCode int
 func (m *RouterMetrics) ServeMetrics(addr, token string) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", m.MetricsHandler(token))
+	// /debug/pprof — in-cluster diagnostics (goroutine/heap dumps, trace).
+	// It is what lets a storage hang be diagnosed while it is in progress
+	// (HAI-404): one GET /debug/pprof/goroutine?debug=1 names the stuck
+	// goroutine. Guarded by the same bearer token as /metrics, and only
+	// mounted on the (unrouted) metrics port, never the API server.
+	pp := http.StripPrefix("/debug/pprof", pprofMux())
+	if token != "" {
+		pp = m.bearerGate(token, pp)
+	}
+	mux.Handle("/debug/pprof/", pp)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -2102,11 +2113,26 @@ func (m *RouterMetrics) ServeMetrics(addr, token string) {
 		IdleTimeout:       2 * time.Minute,
 	}
 	go func() {
-		log.Infof("Prometheus metrics server listening on %s/metrics", addr)
+		log.Infof("Prometheus metrics server listening on %s/metrics (pprof under /debug/pprof)", addr)
 		if err := srv.ListenAndServe(); err != nil {
 			log.Errorf("metrics server error: %v", err)
 		}
 	}()
+}
+
+// pprofMux mounts the standard net/http/pprof profiles. The caller strips the
+// /debug/pprof prefix, so handlers live at /, /goroutine, ...
+func pprofMux() http.Handler {
+	pm := http.NewServeMux()
+	pm.HandleFunc("/", pprof.Index)
+	pm.HandleFunc("/cmdline", pprof.Cmdline)
+	pm.HandleFunc("/profile", pprof.Profile)
+	pm.HandleFunc("/symbol", pprof.Symbol)
+	pm.HandleFunc("/trace", pprof.Trace)
+	for _, profile := range []string{"goroutine", "heap", "allocs", "threadcreate", "block", "mutex"} {
+		pm.Handle("/"+profile, pprof.Handler(profile))
+	}
+	return pm
 }
 
 // metricsReadHeaderTimeout bounds how long the metrics server waits for a
@@ -2183,6 +2209,13 @@ func (m *RouterMetrics) MetricsHandler(token string) http.Handler {
 	if token == "" {
 		return h
 	}
+	return m.bearerGate(token, h)
+}
+
+// bearerGate guards next with the same bearer token as /metrics, using a
+// constant-time comparison of the SHA-256 of the full "Authorization" value
+// (the token never leaves this process in plaintext form on the wire).
+func (m *RouterMetrics) bearerGate(token string, next http.Handler) http.Handler {
 	want := sha256.Sum256([]byte("Bearer " + token))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
@@ -2191,7 +2224,7 @@ func (m *RouterMetrics) MetricsHandler(token string) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		h.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	})
 }
 
