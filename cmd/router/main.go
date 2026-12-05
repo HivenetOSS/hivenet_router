@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"os"
 	"os/signal"
@@ -448,8 +449,7 @@ func main() {
 	// This does NOT start listening yet — that happens in r.Start().
 	r, err := router.New(cfg)
 	if err != nil {
-		log.Errorf("Failed to create router: %v", err)
-		os.Exit(1)
+		fatalExit(err, "Failed to create router")
 	}
 
 	// Set up graceful shutdown handler.
@@ -475,7 +475,7 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
 		r.ShutdownHTTP(shutdownCtx)
 		cancel()
-		r.Close()
+		closeRouter(r)
 		api.SyncAuditLog()
 		logger.Close()
 		os.Exit(0)
@@ -489,7 +489,39 @@ func main() {
 	// 5. Starts the HTTP API server in a goroutine
 	// 6. Blocks forever with select{}
 	if err := r.Start(); err != nil {
-		log.Errorf("Router error: %v", err)
-		os.Exit(1)
+		// The router may have served for a while before failing: flush its
+		// counters and storage before exiting, like the signal path does.
+		closeRouter(r)
+		fatalExit(err, "Router error")
 	}
+}
+
+// storageCloseBudget bounds each disk-bound stage of the router close (three
+// stages, see Router.CloseWithTimeout): a faulted volume must never hold the
+// process past the container's termination grace (HAI-404: a router whose
+// store was frozen sat "Terminating" until the thaw, then SIGKILLed with 137).
+// 3×8s plus the 5s HTTP grace sits inside the 45s grace this pairing assumes;
+// on a healthy store the steps finish in milliseconds.
+const storageCloseBudget = 8 * time.Second
+
+// closeRouter closes r within storageCloseBudget per stage, logging the outcome.
+func closeRouter(r *router.Router) {
+	if err := r.CloseWithTimeout(storageCloseBudget); err != nil {
+		if errors.Is(err, router.ErrCloseTimeout) {
+			log.Warnf("a disk-bound close stage exceeded %v (storage faulted?) — exiting anyway", storageCloseBudget)
+		} else {
+			log.Errorf("Error shutting down router: %v", err)
+		}
+	}
+}
+
+// fatalExit logs a fatal startup error and exits with status 1. The line goes
+// through the bounded async writer installed by logger.Setup, so the writers
+// must be flushed before the process dies — otherwise the fatal line (the
+// only clue why the container exited 1) never reaches the container log.
+func fatalExit(err error, what string) {
+	log.Errorf("%s: %v", what, err)
+	api.SyncAuditLog() // no-op when the audit log was never opened
+	logger.Close()
+	os.Exit(1)
 }

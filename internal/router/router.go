@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hivenet_router/internal/shared"
 	"net/http"
@@ -852,37 +853,69 @@ func (r *Router) Start() error {
 	select {}
 }
 
-// Close gracefully shuts down router and its components.
-// Shutdown order is critical:
-//  1. Final FlushAll — persist any counters written since the last periodic flush.
-//  2. Cancel processorCtx — stops the periodic-flush goroutine and the processor.
-//  3. WaitFlush — block until the flush goroutine has fully exited.
-//  4. Close libp2p — no new requests can arrive after this.
-//  5. Close storage — safe now that no goroutine will write to it.
+// ErrCloseTimeout is returned by CloseWithTimeout when a disk-bound step
+// (counter flushes, side-store closes, storage close) did not finish within
+// its budget and was abandoned. It is expected on a faulted storage volume.
+//
+// The abandoned step keeps running in its goroutine: the caller must exit the
+// process after this error rather than reuse the router or reopen its stores.
+var ErrCloseTimeout = errors.New("close: disk-bound steps abandoned, budget exceeded (storage faulted?)")
+
+// Close shuts the router down, waiting as long as storage needs (the legacy
+// contract every existing caller and test relies on).
 func (r *Router) Close() error {
+	return r.CloseWithTimeout(0)
+}
+
+// CloseWithTimeout shuts the router down with a per-stage budget for the
+// disk-bound steps. budget <= 0 means unbounded: every step runs to
+// completion, no matter how long a faulted volume takes to answer. With a
+// positive budget each of the three disk-bound stages below gets its own
+// budget, so the worst case is 3×budget plus the bounded shared-store
+// release — a faulted volume can never hold the process past the container's
+// termination grace (HAI-404: a router whose store was frozen sat
+// "Terminating" until the thaw, then SIGKILLed with 137). Giving each stage
+// its own budget (rather than sharing one) means a slow-but-healthy flush can
+// never starve the storage close into a false "faulted" skip.
+//
+//  1. counter flushes + periodic-flush wait
+//  2. side-store closes (decision log, access-log drain, key store) — these
+//     write files and may share the faulted volume
+//  3. storage close — skipped when stage 1 timed out: closing under a
+//     still-running flush goroutine can panic ("DB closed")
+//
+// libp2p and the shared store are network-bound and closed unbounded (the
+// credit release has its own 2s timeout).
+func (r *Router) CloseWithTimeout(budget time.Duration) error {
 	log.Info("Shutting down router...")
 
-	// 1. Flush all in-process counters to diskDB before stopping anything.
-	if r.counters != nil {
-		log.Info("Flushing universal counters to diskDB...")
-		r.counters.FlushAll()
-	}
-	if bl, ok := r.rateLimiter.(*auth.BadgerLimiter); ok {
-		log.Info("Flushing quota counters to diskDB...")
-		bl.Flush()
-	}
-
-	// 2. Stop processor and periodic-flush goroutines.
-	if r.processorCancel != nil {
+	// Stage 1: flush all in-process counters to diskDB before stopping
+	// anything, stop the processor and periodic-flush goroutines, then wait
+	// for the periodic-flush goroutine to exit.
+	flushOK := runBounded(budget, "counter flush", func() {
+		if r.counters != nil {
+			log.Info("Flushing universal counters to diskDB...")
+			r.counters.FlushAll()
+		}
+		if bl, ok := r.rateLimiter.(*auth.BadgerLimiter); ok {
+			log.Info("Flushing quota counters to diskDB...")
+			bl.Flush()
+		}
+		if r.processorCancel != nil {
+			r.processorCancel()
+		}
+		if r.counters != nil {
+			r.counters.WaitFlush()
+		}
+	})
+	if !flushOK && r.processorCancel != nil {
+		// The stuck flush never reached the cancel: stop the processor and
+		// periodic-flush goroutines here so they do not keep running against
+		// the components torn down below. Cancel is idempotent.
 		r.processorCancel()
 	}
 
-	// 3. Wait for the periodic-flush goroutine to exit before closing storage.
-	if r.counters != nil {
-		r.counters.WaitFlush()
-	}
-
-	// 4. Close libp2p host and all associated streams.
+	// Close libp2p host and all associated streams.
 	if r.p2pHost != nil {
 		r.p2pHost.Close()
 	}
@@ -899,29 +932,73 @@ func (r *Router) Close() error {
 		r.shared.Close()
 	}
 
-	// 5. Flush the semantic decision log (nil-safe). The HTTP server is still
-	//    serving here; DecisionLog.Write is safe after Close and drops the record.
-	if err := r.decisionLog.Close(); err != nil {
-		log.Warnf("closing semantic decision log: %v", err)
-	}
-
-	// 5b. Stop the HTTP server's bounded access-log drain goroutine. The HTTP
-	// server itself is stopped by the process exiting; closing the writer
-	// here stops its goroutine and flushes what it can.
-	if s := r.apiServer.Load(); s != nil {
-		s.Close()
-	}
-
-	// 6. Close the dynamic key store (nil-safe; stops its background retry).
-	//    Admin mutations still arriving are applied in memory and answered 503.
-	if r.keyRegistry != nil {
-		if err := r.keyRegistry.CloseKeyStore(); err != nil {
-			log.Warnf("closing key store: %v", err)
+	// Stage 2: file-backed side stores. They may live on the same volume as
+	// storage, so they are bounded too.
+	sideOK := runBounded(budget, "side-store close", func() {
+		// Flush the semantic decision log (nil-safe). The HTTP server is
+		// still serving here; DecisionLog.Write is safe after Close and drops
+		// the record.
+		if err := r.decisionLog.Close(); err != nil {
+			log.Warnf("closing semantic decision log: %v", err)
 		}
-	}
+		// Stop the HTTP server's bounded access-log drain goroutine. The HTTP
+		// server itself is stopped by the process exiting; closing the writer
+		// here stops its goroutine and flushes what it can.
+		if s := r.apiServer.Load(); s != nil {
+			s.Close()
+		}
+		// Close the dynamic key store (nil-safe; stops its background retry).
+		// Admin mutations still arriving are applied in memory and answered 503.
+		if r.keyRegistry != nil {
+			if err := r.keyRegistry.CloseKeyStore(); err != nil {
+				log.Warnf("closing key store: %v", err)
+			}
+		}
+	})
 
-	// 7. Close storage (safe — no goroutine can write to it now).
-	return r.storage.Close()
+	// Stage 3: close storage, but only if the flushes finished: closing under
+	// a still-running (stuck) flush goroutine can panic ("DB closed"), and a
+	// storage close on a frozen volume would block as long as the flush did.
+	if !flushOK {
+		log.Warn("skipping storage close: the counter flush is still running")
+		return ErrCloseTimeout
+	}
+	var closeErr error
+	if !runBounded(budget, "storage close", func() { closeErr = r.storage.Close() }) {
+		return ErrCloseTimeout
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if !sideOK {
+		return ErrCloseTimeout
+	}
+	return nil
+}
+
+// runBounded runs fn and waits for it up to budget (budget <= 0: unbounded).
+// It reports whether fn finished; on timeout fn keeps running in its
+// goroutine and a warning names the stage. Results fn writes must only be
+// read when runBounded returned true.
+func runBounded(budget time.Duration, stage string, fn func()) bool {
+	if budget <= 0 {
+		fn()
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	t := time.NewTimer(budget)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		log.Warnf("%s did not complete within %v — storage likely faulted; abandoning it", stage, budget)
+		return false
+	}
 }
 
 // startGRPCServer initializes and runs the gRPC auth server.
