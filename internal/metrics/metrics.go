@@ -2099,13 +2099,13 @@ func (m *RouterMetrics) ServeMetrics(addr, token string) {
 	// /debug/pprof — in-cluster diagnostics (goroutine/heap dumps, trace).
 	// It is what lets a storage hang be diagnosed while it is in progress
 	// (HAI-404): one GET /debug/pprof/goroutine?debug=1 names the stuck
-	// goroutine. Guarded by the same bearer token as /metrics, and only
-	// mounted on the (unrouted) metrics port, never the API server.
-	pp := http.StripPrefix("/debug/pprof", pprofMux())
-	if token != "" {
-		pp = m.bearerGate(token, pp)
+	// goroutine. Mounted only when a bearer token is configured: unlike
+	// /metrics, pprof exposes the process command line and lets a caller run
+	// long CPU profiles/traces, so it is never served unauthenticated.
+	pprofOn := token != ""
+	if pprofOn {
+		mux.Handle("/debug/pprof/", m.bearerGate(token, pprofHandler()))
 	}
-	mux.Handle("/debug/pprof/", pp)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -2113,25 +2113,28 @@ func (m *RouterMetrics) ServeMetrics(addr, token string) {
 		IdleTimeout:       2 * time.Minute,
 	}
 	go func() {
-		log.Infof("Prometheus metrics server listening on %s/metrics (pprof under /debug/pprof)", addr)
+		if pprofOn {
+			log.Infof("Prometheus metrics server listening on %s/metrics (pprof under /debug/pprof, token-gated)", addr)
+		} else {
+			log.Infof("Prometheus metrics server listening on %s/metrics (pprof disabled: no metrics token)", addr)
+		}
 		if err := srv.ListenAndServe(); err != nil {
 			log.Errorf("metrics server error: %v", err)
 		}
 	}()
 }
 
-// pprofMux mounts the standard net/http/pprof profiles. The caller strips the
-// /debug/pprof prefix, so handlers live at /, /goroutine, ...
-func pprofMux() http.Handler {
+// pprofHandler serves the standard net/http/pprof endpoints under
+// /debug/pprof/. pprof.Index dispatches named profiles (goroutine, heap, ...)
+// itself and answers 404 for an unknown one, so only the non-profile
+// endpoints need their own routes.
+func pprofHandler() http.Handler {
 	pm := http.NewServeMux()
-	pm.HandleFunc("/", pprof.Index)
-	pm.HandleFunc("/cmdline", pprof.Cmdline)
-	pm.HandleFunc("/profile", pprof.Profile)
-	pm.HandleFunc("/symbol", pprof.Symbol)
-	pm.HandleFunc("/trace", pprof.Trace)
-	for _, profile := range []string{"goroutine", "heap", "allocs", "threadcreate", "block", "mutex"} {
-		pm.Handle("/"+profile, pprof.Handler(profile))
-	}
+	pm.HandleFunc("/debug/pprof/", pprof.Index)
+	pm.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	pm.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	pm.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	pm.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	return pm
 }
 
@@ -2213,8 +2216,10 @@ func (m *RouterMetrics) MetricsHandler(token string) http.Handler {
 }
 
 // bearerGate guards next with the same bearer token as /metrics, using a
-// constant-time comparison of the SHA-256 of the full "Authorization" value
-// (the token never leaves this process in plaintext form on the wire).
+// constant-time comparison of the SHA-256 of the full "Authorization" value.
+// Hashing only makes the comparison length-independent and constant-time: the
+// client still sends the token in plaintext, so it is only as safe as the
+// network path to the metrics port.
 func (m *RouterMetrics) bearerGate(token string, next http.Handler) http.Handler {
 	want := sha256.Sum256([]byte("Bearer " + token))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

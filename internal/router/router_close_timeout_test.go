@@ -4,7 +4,9 @@
 package router
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,5 +52,53 @@ func TestCloseWithTimeout_HealthyStorage(t *testing.T) {
 	err := r.CloseWithTimeout(5 * time.Second)
 	if !errors.Is(err, errStorageClose) {
 		t.Fatalf("want the storage error to propagate, got %v", err)
+	}
+}
+
+// TestRunBounded: a step that finishes in time reports true; a stuck step is
+// abandoned after the budget and reports false; budget <= 0 waits.
+func TestRunBounded(t *testing.T) {
+	if !runBounded(time.Second, "fast", func() {}) {
+		t.Fatal("fast step: want true")
+	}
+	block := make(chan struct{})
+	defer close(block)
+	start := time.Now()
+	if runBounded(100*time.Millisecond, "stuck", func() { <-block }) {
+		t.Fatal("stuck step: want false")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stuck step held runBounded for %v", elapsed)
+	}
+	ran := false
+	if !runBounded(0, "unbounded", func() { time.Sleep(10 * time.Millisecond); ran = true }) || !ran {
+		t.Fatal("unbounded step: want true and the step run to completion")
+	}
+}
+
+// TestCloseWithTimeout_CancelsProcessorOnStuckFlush: when the flush stage
+// times out, the processor context is still cancelled so the processor does
+// not keep running against the components torn down after it.
+func TestCloseWithTimeout_CancelsProcessorOnStuckFlush(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	// A processorCancel that blocks on its first call simulates the flush
+	// stage being stuck before it; the second (fallback) call cancels.
+	var calls atomic.Int32
+	hold := make(chan struct{})
+	defer close(hold)
+	r := &Router{storage: stuckStorage{}, processorCancel: func() {
+		if calls.Add(1) == 1 {
+			<-hold
+			return
+		}
+		cancel()
+	}}
+	if err := r.CloseWithTimeout(100 * time.Millisecond); !errors.Is(err, ErrCloseTimeout) {
+		t.Fatalf("want ErrCloseTimeout, got %v", err)
+	}
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("processor context not cancelled after the flush stage timed out")
 	}
 }

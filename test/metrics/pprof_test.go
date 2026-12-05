@@ -14,27 +14,24 @@ import (
 	"hivenet_router/internal/metrics"
 )
 
-// TestServeMetrics_Pprof: the metrics server serves the standard net/http/
-// pprof profiles under /debug/pprof/ so a hung router can be diagnosed
-// while the hang is in progress (HAI-404): one GET
-// /debug/pprof/goroutine?debug=1 names the stuck goroutine. Without a
-// configured token the endpoint is open, like /metrics itself.
-func TestServeMetrics_Pprof(t *testing.T) {
+// TestServeMetrics_PprofOffWithoutToken: without a configured token pprof is
+// not mounted at all — it exposes the command line and lets a caller run long
+// CPU profiles, so it is never served unauthenticated.
+func TestServeMetrics_PprofOffWithoutToken(t *testing.T) {
 	addr := serveMetrics(t, "")
-	body, status := getBody(t, "http://"+addr+"/debug/pprof/goroutine?debug=1", "")
-	if status != http.StatusOK {
-		t.Fatalf("goroutine dump: want 200, got %d", status)
+	if _, status := getBody(t, "http://"+addr+"/debug/pprof/goroutine?debug=1", ""); status != http.StatusNotFound {
+		t.Fatalf("no token configured: want 404, got %d", status)
 	}
-	if !strings.Contains(body, "goroutine") {
-		t.Fatalf("goroutine dump: body does not look like a goroutine dump: %.200s", body)
-	}
-	if _, status := getBody(t, "http://"+addr+"/debug/pprof/", ""); status != http.StatusOK {
-		t.Fatalf("pprof index: want 200, got %d", status)
+	if _, status := getBody(t, "http://"+addr+"/metrics", ""); status != http.StatusOK {
+		t.Fatalf("/metrics without token: want 200, got %d", status)
 	}
 }
 
-// TestServeMetrics_PprofToken: with a configured token the pprof endpoint is
-// gated by the same bearer auth as /metrics.
+// TestServeMetrics_PprofToken: with a configured token the metrics server
+// serves the standard pprof profiles under /debug/pprof/, gated by the same
+// bearer auth as /metrics, so a hung router can be diagnosed while the hang is
+// in progress (HAI-404): one GET /debug/pprof/goroutine?debug=1 names the
+// stuck goroutine.
 func TestServeMetrics_PprofToken(t *testing.T) {
 	const token = "s3cret"
 	addr := serveMetrics(t, token)
@@ -48,6 +45,13 @@ func TestServeMetrics_PprofToken(t *testing.T) {
 		t.Fatalf("right token: want 200, got %d", status)
 	} else if !strings.Contains(body, "goroutine") {
 		t.Fatalf("right token: body does not look like a goroutine dump: %.200s", body)
+	}
+	if _, status := getBody(t, "http://"+addr+"/debug/pprof/", "Bearer "+token); status != http.StatusOK {
+		t.Fatalf("pprof index: want 200, got %d", status)
+	}
+	// A misspelled profile is a 404, not the index page.
+	if _, status := getBody(t, "http://"+addr+"/debug/pprof/goroutines", "Bearer "+token); status != http.StatusNotFound {
+		t.Fatalf("unknown profile: want 404, got %d", status)
 	}
 	// /metrics keeps working under the same gate.
 	if _, status := getBody(t, "http://"+addr+"/metrics", "Bearer "+token); status != http.StatusOK {
