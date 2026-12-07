@@ -647,7 +647,7 @@ curl -X POST \
   }"
 ```
 
-The operation validates every entry before replacing the registry.
+The operation validates every entry before replacing the registry. On a `--multi-tenant` router, replace one owner at a time with `?owner=` (see [One version per owner](#one-version-per-owner-multi-tenant)).
 
 A malformed entry prevents the entire replacement.
 
@@ -740,6 +740,40 @@ rev_10
 
 because lexical ordering places `rev_10` before `rev_9`.
 
+### One version per owner (multi-tenant)
+
+A router started with `--multi-tenant` keeps **one version per owner** instead of one for the whole registry. Each tenant's keys usually come from that tenant's own revision sequence, so one shared version would reject one tenant's writes as stale against another's, and a full replace from one tenant would remove every other tenant's keys.
+
+With per-owner versions:
+
+- an upsert is checked against the version of the entry's `owner`;
+- a replace and a delete name the owner with `?owner=<owner>` and are checked against that owner's version;
+- a replace with `?owner=` swaps that owner's keys only. Every key in the body must belong to that owner (`400` otherwise). An empty `keys` list removes all of that owner's keys;
+- a replace or a delete **without** `?owner=` is refused with `400`, so one push can never replace or remove every tenant's keys;
+- a write never moves a key between owners. An upsert, replace or delete that names another owner than the one the key (its `id` or its `key_hash`) is registered to is refused with `409`. To move a key, delete it under its owner and create it under the new one;
+- `GET /admin/api-keys/version?owner=<owner>` returns that owner's version and key count. Without `?owner=` the response has `"per_owner": true` and an empty `version`;
+- a `409 stale version` reports the owner's `current_version`.
+
+```bash
+curl -X POST \
+  "http://localhost:8080/admin/api-keys/replace?owner=acme-corp" \
+  -H "Authorization: Bearer <admin-key>" \
+  -H "Content-Type: application/json" \
+  -d '{"version": "rev_00000042", "keys": [ ... acme-corp keys only ... ]}'
+
+curl -X DELETE \
+  "http://localhost:8080/admin/api-keys/acme-prod?version=rev_00000043&owner=acme-corp" \
+  -H "Authorization: Bearer <admin-key>"
+```
+
+With the persistent key store, the per-owner versions are saved and restored with the keys.
+
+Without `--multi-tenant` nothing changes: one registry version, and `?owner=` on a replace is refused with `400`.
+
+<Warning>
+  Upgrading a router that already runs `--multi-tenant`: a full replace or a delete without `?owner=` is refused from this version on. Switch the key-sync service to one replace per owner and send `?owner=` on deletes.
+</Warning>
+
 ## Disable or revoke a dynamic key
 
 To disable a key without removing its metadata, update it with:
@@ -757,6 +791,8 @@ To remove the entry, call:
 ```text
 DELETE /admin/api-keys/{id}?version={version}
 ```
+
+On a `--multi-tenant` router, add `&owner={owner}` (see [One version per owner](#one-version-per-owner-multi-tenant)).
 
 Deletion is idempotent.
 

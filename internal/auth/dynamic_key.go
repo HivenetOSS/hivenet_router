@@ -25,6 +25,16 @@ import (
 // less than any non-empty string, so the first operation always succeeds.
 var ErrStaleVersion = errors.New("auth: stale version")
 
+// ErrOwnerRequired is returned by the whole-registry operations (ReplaceAll,
+// Delete without an owner) when the registry keeps one version per owner
+// (SetPerOwnerVersions): every write must then name the owner it belongs to.
+var ErrOwnerRequired = errors.New("auth: this registry keeps one version per owner: name the owner (owner query parameter)")
+
+// ErrOwnerMismatch is returned when a write names an owner other than the one
+// the key is registered to: a key never moves between owners in place. Delete
+// it under its owner first, then create it under the new one.
+var ErrOwnerMismatch = errors.New("auth: key belongs to another owner")
+
 // DynamicKeyEntry is one API key managed by the upstream key-sync service.
 // KeyHash is the SHA-256 hex of the raw bearer token — the raw key is never stored.
 type DynamicKeyEntry struct {
@@ -63,6 +73,14 @@ type DynamicKeyProvider struct {
 	version  string                      // opaque version string, from the upstream key-sync service
 	onChange func()                      // optional, fires after a successful registry mutation
 
+	// perOwner switches versioning from one registry-wide version to one
+	// version per owner (ownerVersions): a multi-tenant router receives each
+	// tenant's keys from its own revision sequence, so a single version would
+	// reject one tenant's writes as stale against another's. Set once before
+	// the registry serves traffic; see SetPerOwnerVersions.
+	perOwner      bool
+	ownerVersions map[string]string // owner → last version applied (perOwner only)
+
 	// tenants maps every tenant with a key in the registry to its daily
 	// budget (tenantBudgets; 0 = none). Rebuilt under mu on every change.
 	tenants map[string]int
@@ -89,15 +107,71 @@ type DynamicKeyProvider struct {
 // NewDynamicKeyProvider creates an empty key registry.
 func NewDynamicKeyProvider() *DynamicKeyProvider {
 	return &DynamicKeyProvider{
-		byHash:  make(map[string]*DynamicKeyEntry),
-		byID:    make(map[string]*DynamicKeyEntry),
-		tenants: make(map[string]int),
-		now:     time.Now,
+		byHash:        make(map[string]*DynamicKeyEntry),
+		byID:          make(map[string]*DynamicKeyEntry),
+		tenants:       make(map[string]int),
+		ownerVersions: make(map[string]string),
+		now:           time.Now,
 	}
 }
 
 // SetClock overrides the provider clock (tests).
 func (r *DynamicKeyProvider) SetClock(now func() time.Time) { r.now = now }
+
+// SetPerOwnerVersions switches the registry to one version per owner (the
+// router turns it on with --multi-tenant). Each write is then checked against
+// the version of the owner it belongs to, never another owner's:
+//   - Upsert: the entry's owner; a key registered to another owner is refused
+//     (ErrOwnerMismatch);
+//   - DeleteOwned and ReplaceOwner: the owner they name; ReplaceOwner swaps
+//     that owner's keys only;
+//   - ReplaceAll and Delete (no owner) are refused with ErrOwnerRequired, so
+//     one caller's push can never replace every tenant's keys.
+//
+// Must be called before the registry serves traffic (before LoadKeyStore).
+func (r *DynamicKeyProvider) SetPerOwnerVersions(on bool) {
+	r.mu.Lock()
+	r.perOwner = on
+	r.mu.Unlock()
+}
+
+// PerOwnerVersions reports whether the registry keeps one version per owner.
+func (r *DynamicKeyProvider) PerOwnerVersions() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.perOwner
+}
+
+// versionForLocked is the version a write for owner is checked against: the
+// owner's own with per-owner versions, else the registry's. Caller holds r.mu.
+func (r *DynamicKeyProvider) versionForLocked(owner string) string {
+	if r.perOwner {
+		return r.ownerVersions[owner]
+	}
+	return r.version
+}
+
+// setVersionLocked records version as the last one applied for owner (or for
+// the registry without per-owner versions). Caller holds r.mu for writing.
+func (r *DynamicKeyProvider) setVersionLocked(owner, version string) {
+	if r.perOwner {
+		r.ownerVersions[owner] = version
+		return
+	}
+	r.version = version
+}
+
+// OwnerVersions returns a copy of the per-owner versions (empty without
+// per-owner versions).
+func (r *DynamicKeyProvider) OwnerVersions() map[string]string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]string, len(r.ownerVersions))
+	for o, v := range r.ownerVersions {
+		out[o] = v
+	}
+	return out
+}
 
 // Snapshot returns a copy of the current entries (deterministic ID order)
 // plus the registry version. Slices and the per-model map are deep-copied so
@@ -317,9 +391,16 @@ func (r *DynamicKeyProvider) Upsert(version string, e DynamicKeyEntry) error {
 	unlock := r.lockPersist()
 	defer unlock()
 	r.mu.Lock()
-	if version < r.version {
+	if version < r.versionForLocked(e.Owner) {
 		r.mu.Unlock()
 		return ErrStaleVersion
+	}
+	// With per-owner versions a key never changes owner in place: the new
+	// owner's version says nothing about the old owner's sequence, so a stale
+	// write from one tenant could otherwise take another tenant's key.
+	if old, ok := r.byID[e.ID]; ok && r.perOwner && old.Owner != e.Owner {
+		r.mu.Unlock()
+		return fmt.Errorf("%w: key %q is registered to another owner; delete it under that owner first", ErrOwnerMismatch, e.ID)
 	}
 
 	// Reject key_hash collisions across different IDs. Allowing two IDs to
@@ -360,7 +441,8 @@ func (r *DynamicKeyProvider) Upsert(version string, e DynamicKeyEntry) error {
 	r.byHash[e.KeyHash] = entry
 	r.byID[e.ID] = entry
 	r.rebuildTenantsLocked()
-	r.version = version
+	r.setVersionLocked(e.Owner, version)
+	storeVersion := r.version // the registry-wide version; per-owner ones are staged in persistLocked
 	r.mu.Unlock()
 
 	if r.onChange != nil {
@@ -368,7 +450,7 @@ func (r *DynamicKeyProvider) Upsert(version string, e DynamicKeyEntry) error {
 	}
 	persisted := *entry // entries are replaced, never mutated in place
 	return r.persistLocked(false, func(s KeyStore, now time.Time) error {
-		return s.Upsert(version, persisted, now)
+		return s.Upsert(storeVersion, persisted, now)
 	})
 }
 
@@ -376,20 +458,48 @@ func (r *DynamicKeyProvider) Upsert(version string, e DynamicKeyEntry) error {
 // Equal version is accepted as a no-op replay (idempotent at-least-once delivery).
 // Idempotent — returns nil even if the key does not exist. With a key store
 // wired, a failed write returns an error wrapping ErrNotDurable; the
-// revocation is nevertheless in effect in memory.
+// revocation is nevertheless in effect in memory. With per-owner versions it
+// returns ErrOwnerRequired: use DeleteOwned.
 func (r *DynamicKeyProvider) Delete(version string, keyID string) error {
+	return r.deleteKey(version, "", keyID)
+}
+
+// DeleteOwned removes a key by ID on behalf of owner. The version is checked
+// against owner's (with per-owner versions), and a key registered to another
+// owner is refused with ErrOwnerMismatch. A key that does not exist is a
+// no-op success, like Delete, and still records owner's version so a stale
+// upsert cannot bring it back.
+func (r *DynamicKeyProvider) DeleteOwned(version, owner, keyID string) error {
+	if owner == "" {
+		return fmt.Errorf("auth: delete: owner must not be empty")
+	}
+	if err := validateOwner(fmt.Sprintf("delete of key %q", keyID), "owner", owner); err != nil {
+		return err
+	}
+	return r.deleteKey(version, owner, keyID)
+}
+
+func (r *DynamicKeyProvider) deleteKey(version, owner, keyID string) error {
 	if keyID == "" {
 		return fmt.Errorf("auth: delete: keyID must not be empty")
 	}
 	unlock := r.lockPersist()
 	defer unlock()
 	r.mu.Lock()
-	if version < r.version {
+	if r.perOwner && owner == "" {
+		r.mu.Unlock()
+		return ErrOwnerRequired
+	}
+	if version < r.versionForLocked(owner) {
 		r.mu.Unlock()
 		return ErrStaleVersion
 	}
 
 	if entry, ok := r.byID[keyID]; ok {
+		if owner != "" && entry.Owner != owner {
+			r.mu.Unlock()
+			return fmt.Errorf("%w: key %q is not registered to owner %q", ErrOwnerMismatch, keyID, owner)
+		}
 		// Only remove the byHash entry when it still points to THIS key by
 		// pointer identity. Defends against any future regression that lets
 		// two IDs share a hash; today Upsert prevents that.
@@ -400,14 +510,15 @@ func (r *DynamicKeyProvider) Delete(version string, keyID string) error {
 		r.rebuildTenantsLocked()
 	}
 
-	r.version = version
+	r.setVersionLocked(owner, version)
+	storeVersion := r.version
 	r.mu.Unlock()
 
 	if r.onChange != nil {
 		r.onChange()
 	}
 	return r.persistLocked(false, func(s KeyStore, now time.Time) error {
-		return s.Delete(version, keyID, now)
+		return s.Delete(storeVersion, keyID, now)
 	})
 }
 
@@ -438,7 +549,13 @@ func checkDuplicates(entries []DynamicKeyEntry) error {
 // A successful in-memory replace marks a restored registry as confirmed by
 // the upstream key-sync service. With a key store wired, a failed write
 // returns an error wrapping ErrNotDurable (the replace is still in effect).
+//
+// With per-owner versions it returns ErrOwnerRequired: one push must not be
+// able to replace every tenant's keys; use ReplaceOwner.
 func (r *DynamicKeyProvider) ReplaceAll(version string, entries []DynamicKeyEntry) error {
+	if r.PerOwnerVersions() {
+		return ErrOwnerRequired
+	}
 	for i := range entries {
 		r.KeepStoredCredential(&entries[i])
 	}
@@ -501,6 +618,113 @@ func (r *DynamicKeyProvider) ReplaceAll(version string, entries []DynamicKeyEntr
 		}
 		return r.rewriteLocked(now, now)
 	})
+}
+
+// ReplaceOwner atomically swaps the keys of one owner and leaves every other
+// owner's keys alone. It needs per-owner versions (SetPerOwnerVersions): the
+// version is checked against owner's, and recorded as owner's. Every entry
+// must belong to owner (a body entry of another owner is a malformed push);
+// an entry whose ID or key_hash is registered to another owner is refused
+// with ErrOwnerMismatch, so one tenant's push can never
+// take or drop another tenant's key. An empty set removes all of owner's keys.
+// Like ReplaceAll, a success marks the registry confirmed by the upstream
+// key-sync service; with a key store wired, a changed set rewrites the store
+// and an unchanged one only its meta record.
+func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []DynamicKeyEntry) error {
+	if !r.PerOwnerVersions() {
+		return fmt.Errorf("auth: replace for one owner needs per-owner versions (multi-tenant mode); without them use the full replace")
+	}
+	if owner == "" {
+		return fmt.Errorf("auth: replace: owner must not be empty")
+	}
+	if err := validateOwner("replace", "owner", owner); err != nil {
+		return err
+	}
+	for i := range entries {
+		r.KeepStoredCredential(&entries[i])
+	}
+	for i := range entries {
+		if err := normalizeAndValidateKeyEntry(&entries[i]); err != nil {
+			return fmt.Errorf("auth: key[%d]: %w", i, err)
+		}
+		if entries[i].Owner != owner {
+			return fmt.Errorf("auth: key[%d]: key %q has owner %q, the replace is for owner %q", i, entries[i].ID, entries[i].Owner, owner)
+		}
+	}
+	if err := checkDuplicates(entries); err != nil {
+		return err
+	}
+
+	unlock := r.lockPersist()
+	defer unlock()
+	r.mu.Lock()
+	if version < r.ownerVersions[owner] {
+		r.mu.Unlock()
+		return ErrStaleVersion
+	}
+	for i := range entries {
+		e := &entries[i]
+		if cur, ok := r.byID[e.ID]; ok && cur.Owner != owner {
+			r.mu.Unlock()
+			return fmt.Errorf("auth: key[%d]: %w: id %q is registered to another owner", i, ErrOwnerMismatch, e.ID)
+		}
+		if cur, ok := r.byHash[e.KeyHash]; ok && cur.Owner != owner {
+			r.mu.Unlock()
+			return fmt.Errorf("auth: key[%d]: %w: key_hash of id %q is registered to another owner's key", i, ErrOwnerMismatch, e.ID)
+		}
+	}
+
+	old := make(map[string]*DynamicKeyEntry)
+	for id, cur := range r.byID {
+		if cur.Owner == owner {
+			old[id] = cur
+		}
+	}
+	next := make(map[string]*DynamicKeyEntry, len(entries))
+	for i := range entries {
+		entry := entries[i] // copy: the registry is independent of the caller's slice
+		next[entry.ID] = &entry
+	}
+	unchanged := r.store != nil && sameEntries(old, next)
+	for id, cur := range old {
+		if h, ok := r.byHash[cur.KeyHash]; ok && h == cur {
+			delete(r.byHash, cur.KeyHash)
+		}
+		delete(r.byID, id)
+	}
+	for id, entry := range next {
+		r.byID[id] = entry
+		r.byHash[entry.KeyHash] = entry
+	}
+	r.rebuildTenantsLocked()
+	r.ownerVersions[owner] = version
+	storeVersion := r.version
+	r.mu.Unlock()
+	r.ks.confirmed.Store(true)
+
+	if r.onChange != nil {
+		r.onChange()
+	}
+	return r.persistLocked(true, func(s KeyStore, now time.Time) error {
+		if unchanged {
+			return s.Touch(storeVersion, now, now)
+		}
+		return r.rewriteLocked(now, now)
+	})
+}
+
+// VersionOf returns owner's last applied version and its key count (per-owner
+// versions; without them the version is the registry's).
+func (r *DynamicKeyProvider) VersionOf(owner string) (string, int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	n := 0
+	for _, e := range r.byID {
+		if e.Owner == owner {
+			n++
+		}
+	}
+	return r.versionForLocked(owner), n
 }
 
 // sameEntries reports whether two registries hold identical entries.

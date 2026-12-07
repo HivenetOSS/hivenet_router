@@ -353,14 +353,26 @@ func writeNotDurable(c *gin.Context, err error) {
 // writeRegistryError translates a registry-level error into a 503 (applied
 // but not persisted), 409 (stale version) or 400 (validation/format)
 // response with a current_version hint where available.
-func (h *Handlers) writeRegistryError(c *gin.Context, err error) {
+//
+// owner is the owner the write was for ("" = none named): with per-owner
+// versions the current_version hint is that owner's. A key registered to
+// another owner is a 409 conflict, a write without the owner a per-owner
+// registry needs a 400.
+func (h *Handlers) writeRegistryError(c *gin.Context, owner string, err error) {
 	if errors.Is(err, auth.ErrNotDurable) {
 		writeNotDurable(c, err)
 		return
 	}
 	if errors.Is(err, auth.ErrStaleVersion) {
 		ver, _ := h.keyRegistry.Version()
+		if h.keyRegistry.PerOwnerVersions() {
+			ver, _ = h.keyRegistry.VersionOf(owner)
+		}
 		c.JSON(http.StatusConflict, gin.H{"error": "stale version", "current_version": ver})
+		return
+	}
+	if errors.Is(err, auth.ErrOwnerMismatch) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -438,7 +450,7 @@ func (h *Handlers) UpsertAPIKey(c *gin.Context) {
 		return
 	}
 	if err := h.keyRegistry.Upsert(req.Version, entry); err != nil {
-		h.writeRegistryError(c, err)
+		h.writeRegistryError(c, entry.Owner, err)
 		return
 	}
 	log.Infof("API key %q upserted via PUT /admin/api-keys/%s", entry.ID, entry.ID)
@@ -446,7 +458,10 @@ func (h *Handlers) UpsertAPIKey(c *gin.Context) {
 }
 
 // DeleteAPIKey handles DELETE /admin/api-keys/:id.
-// Revokes a key by ID. Idempotent — 200 even if key doesn't exist.
+// Revokes a key by ID. Idempotent — 200 even if key doesn't exist. With
+// ?owner= the version is checked against that owner's and a key registered to
+// another owner is refused (409); a multi-tenant router (per-owner versions)
+// requires it.
 func (h *Handlers) DeleteAPIKey(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
@@ -462,8 +477,15 @@ func (h *Handlers) DeleteAPIKey(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "key id must not be empty"})
 		return
 	}
-	if err := h.keyRegistry.Delete(version, keyID); err != nil {
-		h.writeRegistryError(c, err)
+	owner := c.Query("owner")
+	var err error
+	if owner != "" {
+		err = h.keyRegistry.DeleteOwned(version, owner, keyID)
+	} else {
+		err = h.keyRegistry.Delete(version, keyID)
+	}
+	if err != nil {
+		h.writeRegistryError(c, owner, err)
 		return
 	}
 	log.Infof("API key %q deleted via DELETE /admin/api-keys/%s", keyID, keyID)
@@ -474,6 +496,9 @@ func (h *Handlers) DeleteAPIKey(c *gin.Context) {
 // Atomically replaces the entire key registry. A version below the current
 // one is rejected with 409 (stale), like the single-key endpoints.
 // Body is capped at 16 MB to allow fleet-wide snapshots (~50k keys at 300 B each).
+// With ?owner= only that owner's keys are replaced, against that owner's
+// version; every key in the body must belong to it. A multi-tenant router
+// (per-owner versions) refuses a replace without an owner.
 func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
@@ -502,15 +527,29 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		}
 		entries = append(entries, entry)
 	}
-	if err := h.keyRegistry.ReplaceAll(req.Version, entries); err != nil {
+	owner := c.Query("owner")
+	var err error
+	if owner != "" {
+		err = h.keyRegistry.ReplaceOwner(req.Version, owner, entries)
+	} else {
+		err = h.keyRegistry.ReplaceAll(req.Version, entries)
+	}
+	if err != nil {
 		// What every entry passes on its own but the set fails (one key_hash
-		// or ID twice) is refused here, like an invalid entry; a stale
-		// version (409) or a save that failed (503) is not a refused push.
-		if !errors.Is(err, auth.ErrStaleVersion) && !errors.Is(err, auth.ErrNotDurable) {
+		// or ID twice, an entry of another owner than ?owner=) is refused
+		// here, like an invalid entry; a stale version (409), a key
+		// registered to another owner (409) or a save that failed (503) is
+		// not a refused push.
+		if !errors.Is(err, auth.ErrStaleVersion) && !errors.Is(err, auth.ErrNotDurable) && !errors.Is(err, auth.ErrOwnerMismatch) {
 			h.rejectKeyPush(c, "replace", "", err)
 			return
 		}
-		h.writeRegistryError(c, err) // 503 not durable, 409 stale
+		h.writeRegistryError(c, owner, err) // 503 not durable, 409 stale or another owner's key
+		return
+	}
+	if owner != "" {
+		log.Infof("API keys of owner %q replaced via POST /admin/api-keys/replace (%d keys)", owner, len(entries))
+		c.JSON(http.StatusOK, gin.H{"ok": true, "count": len(entries)})
 		return
 	}
 	log.Infof("API key registry replaced via POST /admin/api-keys/replace (%d keys)", len(entries))
@@ -553,17 +592,27 @@ func (h *Handlers) GetAPIKey(c *gin.Context) {
 // state: restored (warm-started from the key store at startup), confirmed
 // (the upstream key-sync service has sent a full replace since startup) and
 // dirty (the key store lags memory). A drift check upstream compares version
-// against its own revision and re-pushes when they differ.
+// against its own revision and re-pushes when they differ. With ?owner= the
+// version and count are that owner's; a multi-tenant router (per_owner: true)
+// has no registry-wide version, so the drift check asks per owner.
 func (h *Handlers) GetAPIKeyVersion(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
 		return
 	}
 	ver, count := h.keyRegistry.Version()
+	perOwner := h.keyRegistry.PerOwnerVersions()
+	owner := c.Query("owner")
+	if owner != "" {
+		ver, count = h.keyRegistry.VersionOf(owner)
+	} else if perOwner {
+		ver = "" // no registry-wide version: ask per owner
+	}
 	st := h.keyRegistry.KeyStoreStatus()
 	c.JSON(http.StatusOK, gin.H{
 		"version":    ver,
 		"count":      count,
+		"per_owner":  perOwner,
 		"persistent": st.Persistent,
 		"degraded":   st.Degraded,
 		"restored":   st.Restored,
