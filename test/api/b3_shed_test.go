@@ -33,7 +33,7 @@ func newB3Handlers(q chan *domain.PendingRequest, pol *policy.Policy, pressure f
 	exec := policy.NewExecutor(nil, nil, pol, 0, 0)
 	return api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		nil, pressure, nil, nil,
 		nil, nil,

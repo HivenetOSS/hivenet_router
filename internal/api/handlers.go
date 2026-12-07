@@ -175,11 +175,6 @@ type Handlers struct {
 	// timeout defines how long a request may run before failing.
 	timeout time.Duration
 
-	// providerValidator validates that any fallback_provider declared in a policy
-	// has a configured API key. Called by PutPolicy before activating a new policy.
-	// May be nil when no providers are configured.
-	providerValidator func(*policy.Policy) error
-
 	// policyReloadObserver is called after each policy reload attempt.
 	// trigger is "api" or "sighup"; result is "success" or "error".
 	// May be nil when metrics are not configured.
@@ -307,7 +302,7 @@ type Handlers struct {
 }
 
 // NewHandlers initializes a Handlers instance with all required dependencies.
-// providerValidator, policyReloadObserver, limiter, onTokenLimited, keyRegistry,
+// policyReloadObserver, limiter, onTokenLimited, keyRegistry,
 // and healthyAgentCount may be nil (the per-model quota path falls back to the
 // legacy flat shape when healthyAgentCount is nil).
 func NewHandlers(
@@ -316,7 +311,6 @@ func NewHandlers(
 	requestQueue chan *domain.PendingRequest,
 	timeout time.Duration,
 	executor *policy.Executor,
-	providerValidator func(*policy.Policy) error,
 	policyReloadObserver func(trigger, result string),
 	limiter auth.RateLimiter,
 	onTokenLimited func(MetricContext),
@@ -340,7 +334,6 @@ func NewHandlers(
 		requestQueue:         requestQueue,
 		timeout:              timeout,
 		executor:             executor,
-		providerValidator:    providerValidator,
 		policyReloadObserver: policyReloadObserver,
 		limiter:              limiter,
 		onTokenLimited:       onTokenLimited,

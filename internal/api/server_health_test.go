@@ -102,6 +102,13 @@ func TestHealthSurvivesStalledLogWriter(t *testing.T) {
 	// Self-verification: the stalled underlying was actually reached (the
 	// bounded writer queued at least one line to it), and the queue overflow
 	// dropped lines (10 access lines against a queue of 4).
+	// The drain goroutine hands its first line to the stalled writer
+	// asynchronously: on a loaded machine the requests can all complete
+	// before it gets there, so wait for it instead of checking once.
+	hitDeadline := time.Now().Add(2 * time.Second)
+	for !w.hit.Load() && time.Now().Before(hitDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !w.hit.Load() {
 		t.Fatal("stalled writer was never hit — the access log never reached the drain; test is vacuous")
 	}
