@@ -404,7 +404,7 @@ Earlier releases also had a policy-level `fallback_provider`, with router-wide c
 
 It is removed:
 
-- A policy that still declares `fallback_provider` is rejected: the router does not start with it, and a `SIGHUP` reload or `PUT /admin/policy` keeps the previous policy and reports `policy: fallback_provider was removed`. The router never ignores the block silently, so a policy cannot lose its external fallback unnoticed.
+- A policy that still declares `fallback_provider` is rejected: the router does not start with it, and a `SIGHUP` reload or `PUT /admin/policy` keeps the previous policy: `SIGHUP` logs `policy: fallback_provider was removed`, and `PUT /admin/policy` returns it in the response. The fix belongs in the policy file: a corrected `PUT` body is accepted but lasts only until the next restart, which loads the file again and fails. The router never ignores the block silently, so a policy cannot lose its external fallback unnoticed.
 - `HIVENET_ROUTER_OPENAI_API_KEY` and `HIVENET_ROUTER_ANTHROPIC_API_KEY` are ignored; the router logs a warning at startup when one is set.
 - The `hivenet_policy_provider_fallback_total` metric is gone; use `hivenet_routing_requests_routed_total{region="byok"}`.
 
