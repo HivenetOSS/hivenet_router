@@ -26,7 +26,12 @@ RUN OUT=/licenses ./scripts/collect-licenses.sh ./cmd/agent
 # debian:bookworm-slim provides glibc required by the CGO-linked binary.
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Refresh base packages so the runtime picks up security fixes that land in the
+# Debian repo after the bookworm-slim manifest was published (for example
+# zlib1g, libzstd1 and libpam-modules), then install the CA bundle for TLS.
+RUN apt-get update \
+ && apt-get -y upgrade \
+ && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 

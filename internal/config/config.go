@@ -135,6 +135,11 @@ type Config struct {
 	// Flag: --semantic-pin-max / --semantic-pin-max-per-key
 	SemanticPinMax       int
 	SemanticPinMaxPerKey int
+	// ImageTokensDefault is the token estimate for one image of a model the
+	// router has not yet seen answer a request with images; from then on it
+	// learns the model's cost per image from the backend's usage.
+	// Env: HIVENET_ROUTER_IMAGE_TOKENS_DEFAULT · Flag: --image-tokens-default
+	ImageTokensDefault int
 	// SemanticDecisionLog is the path of the JSONL log that records every semantic
 	// alias decision. Empty = disabled.
 	// Env: HIVENET_ROUTER_SEMANTIC_DECISION_LOG  Flag: --semantic-decision-log
@@ -331,29 +336,18 @@ type Config struct {
 	// not apply and that must stop startup (see the key-store settings).
 	EnvErrors []error
 
-	// Closed-source provider configuration.
-	// Credentials for providers that may be used as fallbacks when local routing steps are exhausted.
-	// The routing policy (e.g., fallback_provider.engine) selects which provider to use; the order
-	// of this slice does not control fallback behavior. API keys are supplied via env variables
-	// (HIVENET_ROUTER_OPENAI_API_KEY, HIVENET_ROUTER_ANTHROPIC_API_KEY).
-	//
-	// Deprecated: an API key's own provider account (external_fallback, bring
-	// your own key) replaces the operator's; these keys and the policies'
-	// fallback_provider will be removed in a later release.
-	Providers []ProviderConfig
+	// IgnoredProviderKeyEnvs names the removed router-wide provider key
+	// variables (HIVENET_ROUTER_OPENAI_API_KEY, HIVENET_ROUTER_ANTHROPIC_API_KEY)
+	// found set: the router warns that it ignores them. They served the
+	// policies' fallback_provider, which bring your own key (an API key's
+	// external_fallback) replaced: the router never sends a client's request
+	// to the operator's provider account.
+	IgnoredProviderKeyEnvs []string
 
-	// ProviderBaseURLs overrides provider API endpoints by provider name, for
-	// the operator's providers and the clients' own (BYOK):
+	// ProviderBaseURLs overrides the endpoints of the clients' own provider
+	// accounts (BYOK) by provider name:
 	// HIVENET_ROUTER_OPENAI_BASE_URL, HIVENET_ROUTER_ANTHROPIC_BASE_URL.
 	ProviderBaseURLs map[string]string
-}
-
-// ProviderConfig holds credentials for one closed-source model provider.
-type ProviderConfig struct {
-	// Name is the provider identifier: "openai" or "anthropic".
-	Name string
-	// APIKey is the API key for the provider.
-	APIKey string
 }
 
 // DefaultConfig returns sensible defaults
@@ -385,6 +379,7 @@ func DefaultConfig() *Config {
 		MaxTriesPerStep:              3,
 		SemanticPinMax:               100_000,
 		SemanticPinMaxPerKey:         10_000,
+		ImageTokensDefault:           1024,
 		QueueDepth:                   30,
 		AdmissionQueueDepth:          -1,
 		MaxRequestBytes:              10 << 20, // 10 MB
@@ -453,6 +448,7 @@ func LoadFromEnv() *Config {
 	for env, dst := range map[string]*int{
 		"HIVENET_ROUTER_SEMANTIC_PIN_MAX":             &cfg.SemanticPinMax,
 		"HIVENET_ROUTER_SEMANTIC_PIN_MAX_PER_KEY":     &cfg.SemanticPinMaxPerKey,
+		"HIVENET_ROUTER_IMAGE_TOKENS_DEFAULT":         &cfg.ImageTokensDefault,
 		"HIVENET_ROUTER_SEMANTIC_DECISION_LOG_BUFFER": &cfg.SemanticDecisionLogBuffer,
 	} {
 		if v := os.Getenv(env); v != "" {
@@ -675,11 +671,10 @@ func LoadFromEnv() *Config {
 	if v := strings.TrimSpace(os.Getenv("HIVENET_ROUTER_CACHE_SALT_SECRET")); v != "" {
 		cfg.CacheSaltSecret = v
 	}
-	if v := os.Getenv("HIVENET_ROUTER_OPENAI_API_KEY"); v != "" {
-		cfg.Providers = append(cfg.Providers, ProviderConfig{Name: "openai", APIKey: v})
-	}
-	if v := os.Getenv("HIVENET_ROUTER_ANTHROPIC_API_KEY"); v != "" {
-		cfg.Providers = append(cfg.Providers, ProviderConfig{Name: "anthropic", APIKey: v})
+	for _, env := range []string{"HIVENET_ROUTER_OPENAI_API_KEY", "HIVENET_ROUTER_ANTHROPIC_API_KEY"} {
+		if os.Getenv(env) != "" {
+			cfg.IgnoredProviderKeyEnvs = append(cfg.IgnoredProviderKeyEnvs, env)
+		}
 	}
 	for name, env := range map[string]string{"openai": "HIVENET_ROUTER_OPENAI_BASE_URL", "anthropic": "HIVENET_ROUTER_ANTHROPIC_BASE_URL"} {
 		if v := strings.TrimRight(strings.TrimSpace(os.Getenv(env)), "/"); v != "" {

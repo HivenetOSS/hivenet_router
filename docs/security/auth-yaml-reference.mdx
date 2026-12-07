@@ -472,7 +472,7 @@ The daily budget:
 
 A value of `0` disables the token budget.
 
-Embedding and reranking requests currently participate in request-rate limits but do not charge input against `tokens_per_day`.
+Embedding and reranking requests charge their input tokens against `tokens_per_day`, the same budget as chat: the input tokens the backend reports, after the response. See [Embeddings quotas](/use-the-api/embeddings#quotas).
 
 ### Tenant daily budget
 
@@ -691,11 +691,11 @@ The worst-case total must fit inside the remaining daily budget.
 
 This first check does not deduct the requested maximum output. It only verifies that the request could fit.
 
-After admission, Hivenet Router charges the estimated input tokens.
+After admission, Hivenet Router holds the worst case (the estimated input tokens and the requested maximum output): requests admitted while it is held see it as spent.
 
 ### After the response
 
-Hivenet Router charges the actual completion tokens after the backend responds.
+After the backend responds, Hivenet Router frees the hold and charges the tokens it reports: prompt and completion. The budget counts what was used, never the estimate; a request that fails before it runs costs nothing.
 
 For non-streaming responses, it uses backend usage data when available and estimates missing values when needed.
 
@@ -705,9 +705,7 @@ For streaming responses, accounting happens after the stream finishes. The clien
 
 Post-response usage from a compatible backend can include image and audio token costs accurately.
 
-The pre-request estimate is primarily text based. Image and audio content may therefore be underestimated at admission.
-
-Treat token budgets as approximate admission control for multimodal requests until model-aware preflight estimation is implemented.
+Before the request is sent, images are estimated from a per-model cost the router learns from that usage (see [Images](/routing/admission-control#images)); audio is not estimated. The first requests with images to a model use a default per image, so treat the admission check for multimodal requests as approximate until the router has seen a few answered.
 
 ## `admin` section
 

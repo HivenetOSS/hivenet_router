@@ -17,6 +17,7 @@ Use these endpoints to inspect agents, models, storage, and routing state; updat
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Public process liveness |
+| `GET` | `/ready` | Public readiness: `503` while the audit sink cannot keep up |
 | `GET` | `/admin/health` | Router and agent health summary |
 | `GET` | `/admin/routing-table` | Complete live agent state |
 | `GET` | `/admin/registration-stream` | Server-sent event feed of agent registration changes |
@@ -382,6 +383,15 @@ data: {"event_type":"registered","deployment_id":"deploy-42","replica_id":"repli
 | `timestamp` | Event time in RFC 3339 JSON form |
 
 The `(deployment_id, replica_id)` pair is the external scheduler join key. The server sends an SSE comment every 25 seconds to keep idle connections alive.
+
+The router emits `registered` and `unregistered` whenever a replica enters or leaves the routing pool:
+
+| Event | When it fires |
+| --- | --- |
+| `registered` | The agent registers or re-registers (`/register`); or a heartbeat makes an agent healthy again after it was out of the pool — this also covers a backend that recovers from unhealthy and a stalled agent resuming on the same connection. |
+| `unregistered` | The agent's last libp2p connection closes; a heartbeat reports the backend unhealthy (the replica can no longer serve, so billing stops); the health monitor misses the heartbeat timeout; or the agent is removed after `RemoveAfter`. |
+
+A clean disconnect or a crash can emit `unregistered` more than once (connection drop, missed heartbeat, and removal). Duplicates for a replica already marked lost are no-ops for a watcher that debounces them.
 
 <Note>
   This endpoint is a change feed, not a complete snapshot. Each subscriber has a bounded buffer, and a slow subscriber can miss events rather than block agent registration. Read `/admin/routing-table` when connecting and whenever you need to resynchronize authoritative state.

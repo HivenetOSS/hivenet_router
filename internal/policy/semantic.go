@@ -220,7 +220,10 @@ func isZeroStep(s PolicyStep) bool {
 // or admission requires an explicit routing_policy, so a half-written routing
 // block is never silently dropped.
 func validateModelDoc(p *Policy) error {
-	if len(p.FallbackChain) > 0 || p.FallbackProvider != nil || p.Mode != "" ||
+	if p.RemovedFallbackProvider != nil {
+		return ErrFallbackProviderRemoved
+	}
+	if len(p.FallbackChain) > 0 || p.Mode != "" ||
 		p.MaxInputTokens != 0 || p.ImagesMax != 0 || p.AdmitBudgetTokens != 0 ||
 		p.MaxInflight != 0 || len(p.ShedIf) > 0 {
 		return fmt.Errorf("policy: routing_policy.strategy is required when a document sets fallback, mode or admission fields")

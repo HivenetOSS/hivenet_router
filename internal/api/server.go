@@ -4,10 +4,15 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
+	"time"
 
 	"hivenet_router/internal/auth"
+	bounded "hivenet_router/internal/logging"
 	"hivenet_router/internal/metrics"
 
 	"github.com/gin-gonic/gin"
@@ -16,6 +21,46 @@ import (
 )
 
 var log = logging.Logger("api")
+
+// lastAccessWriter is the bounded writer the most recent NewServer built
+// its access logger with, so SyncAccessLog can drain it before a test
+// reads the access log. Each Server also owns its writer and closes it.
+var lastAccessWriter atomic.Pointer[bounded.BoundedWriter]
+
+// draining is set on SIGTERM so /ready reports 503 while the process shuts
+// down, letting a load balancer stop routing to it before the listener closes.
+var draining atomic.Bool
+
+// SetDraining marks the process as shutting down for the /ready probe.
+func SetDraining() { draining.Store(true) }
+
+// accessLogSink returns the io.Writer the gin access logger writes to.
+// It is a bounded, non-blocking writer around gin.DefaultWriter:
+// when the container's stdout stops draining (a storage hang can stall the
+// drain), access-log lines are dropped (counted via DroppedLines) instead
+// of blocking the request goroutine. The v0.1.8 fix protected the /health
+// probe (registered before the middleware); this protects every other
+// endpoint that goes through the logging middleware. It wraps
+// gin.DefaultWriter rather than os.Stdout so tests that redirect it
+// (the e2e log-isolation suite writes access.log through it) keep working.
+// Tests may also swap the sink itself to install a stalled underlying.
+var accessLogSink = func() *bounded.BoundedWriter {
+	w := bounded.NewBounded(gin.DefaultWriter, bounded.DefaultQueueSize)
+	bounded.Register("access", w)
+	lastAccessWriter.Store(w)
+	return w
+}
+
+// SyncAccessLog waits (bounded) until the access log queue is fully
+// drained to the underlying writer, so the access log holds every line
+// written so far when it returns. Returns promptly for a healthy writer;
+// call it after a batch of requests and before reading the access log
+// (the e2e log-isolation tests do).
+func SyncAccessLog() {
+	if w := lastAccessWriter.Load(); w != nil {
+		_ = w.Sync()
+	}
+}
 
 // Server represents the HTTP API server
 type Server struct {
@@ -58,6 +103,20 @@ type Server struct {
 	// maxRequestBytes caps request body size on /v1/* inference endpoints.
 	// <= 0 disables the limit. See BodyLimitMiddleware.
 	maxRequestBytes int64
+
+	// accessLogWriter is this server's bounded access-log writer. It owns the
+	// drain goroutine, so Close stops it (instead of leaking one per Server).
+	accessLogWriter *bounded.BoundedWriter
+
+	// httpServer is the net/http server behind the gin engine. It is built in
+	// NewServer (before Start runs in a goroutine) so Shutdown can reach it.
+	httpServer *http.Server
+
+	// inflight counts requests inside the middleware chain. Its defer runs
+	// after AuditMiddleware's (registered later), so when it reaches zero every
+	// served request has written its audit line. Shutdown waits on it after a
+	// forced close, so those deferred writes are not cut off.
+	inflight *atomic.Int64
 }
 
 // NewServer creates a new HTTP server (Follows a "constructor" pattern).
@@ -84,6 +143,22 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	// at all, so a stalled drain can never hold the probe's response.
 	engine.GET("/health", handlers.Liveness)
 
+	// GET /ready is the readiness probe: it reports 503 while the audit sink
+	// cannot keep up and the router is rejecting audited requests, so a load
+	// balancer can stop sending traffic to this replica. It is registered
+	// before the middleware, like /health, so it is neither gated nor audited.
+	engine.GET("/ready", func(c *gin.Context) {
+		if draining.Load() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "shutting down"})
+			return
+		}
+		if !AuditReady() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "audit log unavailable"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready"})
+	})
+
 	// Attach global middleware. Order matters:
 	//   1. RequestIDMiddleware  — assigns X-Request-ID before anything else reads it
 	//   2. AuditMiddleware      — must run after RequestIDMiddleware (reads request_id)
@@ -91,13 +166,28 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	//   3. LoggerWithFormatter  — logs method/path/status; Authorization header excluded
 	//   4. RecoveryMiddleware   — converts panics to 500 responses
 	//   5. CORSMiddleware       — sets CORS headers
+	accessLog := accessLogSink()
+	inflight := &atomic.Int64{}
 	engine.Use(
+		// Count in-flight requests (outermost, so its defer runs last). See
+		// Server.Shutdown.
+		func(c *gin.Context) {
+			inflight.Add(1)
+			defer inflight.Add(-1)
+			c.Next()
+		},
 		otelgin.Middleware("hivenet-router"),
 		REDMiddleware(m),
 		TraceResponseMiddleware(),
 		RequestIDMiddleware(),
 		AuditMiddleware(),
-		gin.LoggerWithFormatter(AccessLogFormatter),
+		// The access logger writes to a bounded non-blocking writer
+		// (accessLogSink) over stdout, never directly to the pipe: a stalled
+		// drain drops lines instead of blocking the request that produced them.
+		gin.LoggerWithConfig(gin.LoggerConfig{
+			Formatter: AccessLogFormatter,
+			Output:    accessLog,
+		}),
 		RecoveryMiddleware(),
 		CORSMiddleware(),
 	)
@@ -113,6 +203,9 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 		routerMetrics:     m,
 		healthyAgentCount: healthyAgentCount,
 		maxRequestBytes:   maxRequestBytes,
+		accessLogWriter:   accessLog,
+		httpServer:        &http.Server{Addr: port, Handler: engine},
+		inflight:          inflight,
 	}
 
 	// Register all HTTP routes/endpoints (Keep routing logic separate from startup).
@@ -284,6 +377,14 @@ func (s *Server) registerRoutes() {
 	}
 }
 
+// Close stops the server's bounded access-log drain goroutine. Call it on
+// shutdown (the HTTP server itself is stopped by the process exiting).
+func (s *Server) Close() {
+	if s.accessLogWriter != nil {
+		_ = s.accessLogWriter.Close()
+	}
+}
+
 // ServeHTTP serves one request through the full middleware chain and route
 // table, exactly as Start does over TCP. Tests use it to exercise the real
 // wiring (auth groups, middleware order) without opening a port.
@@ -297,11 +398,36 @@ func (s *Server) Routes() gin.RoutesInfo {
 	return s.engine.Routes()
 }
 
-// Start starts the HTTP server
+// Start starts the HTTP server. It blocks until Shutdown is called or the
+// listener fails; a graceful shutdown returns nil.
 func (s *Server) Start() error {
 	log.Infof("HTTP API starting on %s", s.port)
+	err := s.httpServer.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
 
-	// Start the Gin HTTP server on the given port.
-	// This is a blocking call — it runs until the server stops or errors.
-	return s.engine.Run(s.port)
+// Shutdown stops accepting new requests and waits for in-flight requests to
+// finish (bounded by ctx). Call it before SyncAuditLog so every request that
+// was served has written its audit line. Long-lived SSE streams do not become
+// idle, so once ctx expires the remaining connections are force-closed; their
+// handlers return (the request context is cancelled) and still write their
+// audit line.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if s.httpServer == nil {
+		return nil
+	}
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		_ = s.httpServer.Close()
+		// Wait briefly for the cancelled handlers to run their deferred audit
+		// write before the caller closes the audit writer.
+		deadline := time.Now().Add(2 * time.Second)
+		for s.inflight.Load() > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		return err
+	}
+	return nil
 }
