@@ -239,6 +239,17 @@ type Router struct {
 	salter *cachesalt.Salter
 }
 
+// applyKeyVersioning turns on per-owner versions in the dynamic key registry
+// of a multi-tenant router: it receives every tenant's keys, each from its own
+// revision sequence, and one registry-wide version would reject one tenant's
+// writes as stale against another's. Must run before the key store is loaded,
+// so the persisted per-owner versions come back.
+func applyKeyVersioning(cfg *config.Config, keyRegistry *auth.DynamicKeyProvider) {
+	if keyRegistry != nil && cfg.MultiTenant {
+		keyRegistry.SetPerOwnerVersions(true)
+	}
+}
+
 // wireKeyStore wires the optional persistent dynamic key registry
 // (KeyStoreBackend "badger") and validates the backend configuration.
 //
@@ -388,6 +399,7 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := ValidateIsolationProviders(cfg, apiProv, adminProv); err != nil {
 		return nil, err
 	}
+	applyKeyVersioning(cfg, keyRegistry) // before the key store is loaded
 	salter, err := newCacheSalter(cfg)
 	if err != nil {
 		return nil, err

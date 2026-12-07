@@ -760,6 +760,8 @@ With the persistent key store enabled, a mutation that is applied in memory but 
 
 A version lower than the registry's current version returns HTTP `409` with `current_version` on every mutating endpoint, including `POST /admin/api-keys/replace`.
 
+On a `--multi-tenant` router the version is kept per owner: `POST /admin/api-keys/replace`, `DELETE /admin/api-keys/{id}` and `GET /admin/api-keys/version` take `?owner=<owner>`, the replace and the delete require it, and a write naming another owner than the key's answers `409`. See [One version per owner](/security/api-keys#one-version-per-owner-multi-tenant).
+
 When dynamic mode is not active, these endpoints return HTTP `501`:
 
 ```json
@@ -1027,6 +1029,7 @@ Response:
 {
   "version": "rev_00000004",
   "count": 3,
+  "per_owner": false,
   "persistent": true,
   "degraded": false,
   "restored": true,
@@ -1037,10 +1040,12 @@ Response:
 
 | Field | Meaning |
 | --- | --- |
+| `version`, `count` | The registry version and key count; with `?owner=<owner>`, that owner's version and key count |
+| `per_owner` | The router keeps one version per owner (`--multi-tenant`); `version` is then empty unless `?owner=` is given |
 | `persistent` | The persistent key store is enabled and in use |
 | `degraded` | The key store is configured but could not be opened or read; the registry runs memory-only |
 | `restored` | The registry was warm-started from the key store at startup |
-| `confirmed` | A full `POST /admin/api-keys/replace` has been applied since startup |
+| `confirmed` | A full `POST /admin/api-keys/replace` (on a `--multi-tenant` router, a replace for any owner) has been applied since startup |
 | `dirty` | The last key-store write failed; a background retry is pending |
 
 ### List registry entries

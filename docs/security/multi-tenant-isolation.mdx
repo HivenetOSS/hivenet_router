@@ -38,6 +38,7 @@ Every router of a site must use the same salt secret: every agent serves every r
 | `--require-model-allowlist` | A key with no model allowlist can call and list no model. Cannot be turned off |
 | `--cache-salt` | Each tenant gets its own prefix-cache namespace on every engine that supports it. On by default; see the opt-out below |
 | `--hide-agent-identity` | `GET /v1/models/{model}` leaves out agent peer IDs, organization, machine, version and last-seen time, and only the backend response headers that describe the body reach the client. Cannot be turned off |
+| Per-owner key versions | The dynamic key registry keeps one version per owner: each tenant's key pushes are versioned on their own, a replace or a delete names its owner (`?owner=`), and no push can replace or take another tenant's keys. See [One version per owner](/security/api-keys#one-version-per-owner-multi-tenant) |
 
 The router refuses to start in multi-tenant mode when:
 

@@ -65,12 +65,24 @@ type KeyStore interface {
 	Close() error
 }
 
+// OwnerVersionStore is implemented by a KeyStore that persists the per-owner
+// versions of a registry that keeps them (SetPerOwnerVersions). The provider
+// stages the current versions with SetOwnerVersions, under its persistence
+// lock, right before every write; the store records them with that write's
+// meta record. A store without it keeps only the registry-wide version, and a
+// restart then accepts each owner's next push whatever its version.
+type OwnerVersionStore interface {
+	SetOwnerVersions(owners map[string]string)
+}
+
 // PersistedRegistry is what KeyStore.Load returns.
 type PersistedRegistry struct {
-	Version     string
-	SavedAt     time.Time // last write
-	ConfirmedAt time.Time // last full replace from upstream key-sync (zero = never)
-	Keys        []PersistedKey
+	Version string
+	// OwnerVersions are the per-owner versions (nil when none were stored).
+	OwnerVersions map[string]string
+	SavedAt       time.Time // last write
+	ConfirmedAt   time.Time // last full replace from upstream key-sync (zero = never)
+	Keys          []PersistedKey
 	// Unusable, when non-empty, says why the snapshot as a whole cannot be
 	// used (meta integrity failure, corrupt meta, another schema version).
 	// The provider discards it and rewrites the store.
@@ -354,6 +366,12 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	if snap.Version > r.version {
 		r.version = snap.Version
 	}
+	// Per-owner versions come back the same way, for the same reason.
+	for owner, v := range snap.OwnerVersions {
+		if v > r.ownerVersions[owner] {
+			r.ownerVersions[owner] = v
+		}
+	}
 	r.mu.Unlock()
 
 	r.ks.restored.Store(true)
@@ -387,6 +405,7 @@ func (r *DynamicKeyProvider) persistLocked(confirm bool, write func(s KeyStore, 
 	if r.store == nil {
 		return nil
 	}
+	r.stageOwnerVersionsLocked()
 	now := r.now()
 	var err error
 	switch {
@@ -408,6 +427,16 @@ func (r *DynamicKeyProvider) persistLocked(confirm bool, write func(s KeyStore, 
 	r.ks.dirty.Store(false)
 	r.ks.lastPersistOK.Store(now.UnixNano())
 	return nil
+}
+
+// stageOwnerVersionsLocked hands the current per-owner versions to a store
+// that persists them, so the next write records them. Caller holds persistMu.
+func (r *DynamicKeyProvider) stageOwnerVersionsLocked() {
+	ovs, ok := r.store.(OwnerVersionStore)
+	if !ok || !r.PerOwnerVersions() {
+		return
+	}
+	ovs.SetOwnerVersions(r.OwnerVersions())
 }
 
 func (r *DynamicKeyProvider) rewriteLocked(now, confirmedAt time.Time) error {
@@ -448,6 +477,7 @@ func (r *DynamicKeyProvider) retryLoop() {
 			return
 		}
 		now := r.now()
+		r.stageOwnerVersionsLocked()
 		if err := r.rewriteLocked(now, time.Time{}); err != nil {
 			r.ks.persistErrors.Add(1)
 			if r.onPersistError != nil {

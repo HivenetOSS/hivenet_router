@@ -79,6 +79,10 @@ type keyStoreMeta struct {
 	// key-sync service (zero = never). Incremental writes keep it, so the
 	// max age can be applied to the older of SavedAt and ConfirmedAt.
 	ConfirmedAt time.Time `json:"confirmed_at"`
+	// OwnerVersions holds the per-owner versions of a registry that keeps
+	// them (multi-tenant). Omitted when empty, so a single-tenant store reads
+	// and writes the same bytes as before; an older router ignores the field.
+	OwnerVersions map[string]string `json:"owner_versions,omitempty"`
 }
 
 // keyStoreEntry is the explicit on-disk shape of a registry entry. The wire
@@ -151,9 +155,24 @@ type BadgerKeyStore struct {
 	// sealKey encrypts the credentials inside a record (AES-256-GCM).
 	sealKey []byte
 
-	mu          sync.Mutex // guards gen/confirmedAt; callers are already serialized, this is belt-and-braces
+	mu          sync.Mutex // guards gen/confirmedAt/ownerVersions; callers are already serialized, this is belt-and-braces
 	gen         uint64     // live generation (0 = nothing written yet)
 	confirmedAt time.Time  // meta.ConfirmedAt of the live generation
+	// ownerVersions is what the next meta record carries (see
+	// OwnerVersionStore); nil without per-owner versions.
+	ownerVersions map[string]string
+}
+
+// SetOwnerVersions implements OwnerVersionStore: every following write
+// records owners in its meta record.
+func (b *BadgerKeyStore) SetOwnerVersions(owners map[string]string) {
+	cp := make(map[string]string, len(owners))
+	for o, v := range owners {
+		cp[o] = v
+	}
+	b.mu.Lock()
+	b.ownerVersions = cp
+	b.mu.Unlock()
 }
 
 // DeriveKeyStoreMACKey derives the record-MAC key from the router-only
@@ -229,7 +248,11 @@ func (b *BadgerKeyStore) open(key, val []byte) ([]byte, error) {
 }
 
 func (b *BadgerKeyStore) metaFor(gen uint64, version string, savedAt, confirmedAt time.Time) keyStoreMeta {
-	return keyStoreMeta{Schema: keyStoreSchema, Gen: gen, Version: version, SavedAt: savedAt.UTC(), ConfirmedAt: confirmedAt.UTC()}
+	var owners map[string]string
+	if len(b.ownerVersions) > 0 {
+		owners = b.ownerVersions
+	}
+	return keyStoreMeta{Schema: keyStoreSchema, Gen: gen, Version: version, SavedAt: savedAt.UTC(), ConfirmedAt: confirmedAt.UTC(), OwnerVersions: owners}
 }
 
 func (b *BadgerKeyStore) sealMeta(meta keyStoreMeta) ([]byte, error) {
@@ -307,8 +330,8 @@ func (b *BadgerKeyStore) Load() (*PersistedRegistry, error) {
 			}
 			return unusable(fmt.Sprintf("snapshot schema %d is older than this router's %d", meta.Schema, keyStoreSchema))
 		}
-		b.gen, b.confirmedAt = meta.Gen, meta.ConfirmedAt
-		out = &PersistedRegistry{Version: meta.Version, SavedAt: meta.SavedAt, ConfirmedAt: meta.ConfirmedAt}
+		b.gen, b.confirmedAt, b.ownerVersions = meta.Gen, meta.ConfirmedAt, meta.OwnerVersions
+		out = &PersistedRegistry{Version: meta.Version, OwnerVersions: meta.OwnerVersions, SavedAt: meta.SavedAt, ConfirmedAt: meta.ConfirmedAt}
 
 		live := []byte(genPrefix(meta.Gen))
 		it := txn.NewIterator(badger.IteratorOptions{PrefetchValues: true, PrefetchSize: 256, Prefix: []byte(keyStoreGenPrefix)})
@@ -436,10 +459,10 @@ func (b *BadgerKeyStore) ReplaceAll(version string, entries []DynamicKeyEntry, s
 func (b *BadgerKeyStore) Reset(savedAt time.Time) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	prev := b.confirmedAt
-	b.confirmedAt = time.Time{}
+	prev, prevOwners := b.confirmedAt, b.ownerVersions
+	b.confirmedAt, b.ownerVersions = time.Time{}, nil
 	if err := b.writeGenerationLocked("", nil, savedAt, time.Time{}); err != nil {
-		b.confirmedAt = prev
+		b.confirmedAt, b.ownerVersions = prev, prevOwners
 		return err
 	}
 	return nil
