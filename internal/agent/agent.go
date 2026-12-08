@@ -1064,11 +1064,13 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 
 	var chatReq domain.ChatRequest
 	if err := json.Unmarshal(rawBytes, &chatReq); err != nil {
-		span.RecordError(err)
+		// Described, never err itself: a decode error quotes the input.
+		reason := "invalid request: " + domain.DescribeDecodeError(err)
+		span.RecordError(errors.New(reason))
 		span.SetStatus(codes.Error, "invalid request")
 		writeErrorJSON(w, domain.NewRouterError(
 			domain.ErrCodeRequestInvalid,
-			fmt.Sprintf("invalid request: %v", err),
+			reason,
 			domain.SourceRouter,
 		))
 		return
@@ -1112,7 +1114,7 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 			var be *BackendError
 			if errors.As(err, &be) {
 				span.SetAttributes(attribute.Int("backend.status_code", be.HTTPStatus))
-				writeErrorJSON(w, classifyBackendHTTPStatus(be.HTTPStatus, be.Body.Bytes()))
+				writeErrorJSON(w, classifyBackendHTTPStatus(be.HTTPStatus, be.Body))
 			} else {
 				writeErrorJSON(w, domain.NewRouterError(
 					domain.ErrCodeBackendUnavailable,
@@ -1137,7 +1139,7 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 			// Propagate as-is so the router receives the correct error code and message.
 		} else if errors.As(err, &be) {
 			span.SetAttributes(attribute.Int("backend.status_code", be.HTTPStatus))
-			routerErr = classifyBackendHTTPStatus(be.HTTPStatus, be.Body.Bytes())
+			routerErr = classifyBackendHTTPStatus(be.HTTPStatus, be.Body)
 		} else {
 			// Transport-level failure (connection refused, context cancelled, etc.)
 			routerErr = domain.NewRouterError(
@@ -1234,13 +1236,13 @@ func (a *Agent) proxyHandler(w http.ResponseWriter, r *http.Request) {
 // proxyToBackend proxies an incoming libp2p HTTP request to the backend at
 // the given path and writes the raw response back to w.
 func (a *Agent) proxyToBackend(w http.ResponseWriter, r *http.Request, path string) {
-	body, err := io.ReadAll(r.Body)
+	body, err := domain.ReadContent(r.Body)
 	if err != nil {
 		writeErrorJSON(w, domain.NewRouterError(domain.ErrCodeRequestInvalid, "failed to read request body", domain.SourceRouter))
 		return
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, a.cfg.BackendURL+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, a.cfg.BackendURL+path, bytes.NewReader(body.Bytes()))
 	if err != nil {
 		writeErrorJSON(w, domain.NewRouterError(domain.ErrCodeBackendError, "failed to build backend request", domain.SourceRouter))
 		return
@@ -1264,7 +1266,7 @@ func (a *Agent) proxyToBackend(w http.ResponseWriter, r *http.Request, path stri
 	// the message the client gets, from the backend, never something the
 	// router could log or trace as its own (see domain.DecodeAgentError).
 	if resp.StatusCode >= http.StatusBadRequest {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		errBody, _ := domain.ReadContent(io.LimitReader(resp.Body, 64<<10))
 		writeErrorJSON(w, domain.ClassifyBackendError(resp.StatusCode, errBody))
 		return
 	}

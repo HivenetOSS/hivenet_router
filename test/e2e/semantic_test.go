@@ -85,6 +85,9 @@ func (b *recordingBackend) start(t *testing.T) *httptest.Server {
 
 // TestSemanticAliasEndToEnd: a real router with an "auto" alias and a real
 // agent, against a recording backend.
+// decisionCanary is in the prompts of the alias requests.
+const decisionCanary = "canary-decision-0e5d2b"
+
 func TestSemanticAliasEndToEnd(t *testing.T) {
 	be := &recordingBackend{}
 	backend := be.start(t)
@@ -153,7 +156,7 @@ func TestSemanticAliasEndToEnd(t *testing.T) {
 	}
 
 	t.Run("alias resolved and model rewritten", func(t *testing.T) {
-		body := `{"model":"auto","messages":[{"role":"user","content":"Traceback (most recent call last):"}],"max_tokens":5}`
+		body := `{"model":"auto","messages":[{"role":"user","content":"Traceback (most recent call last): ` + decisionCanary + `"}],"max_tokens":5}`
 		resp := send("/v1/chat/completions", body)
 		if resp.StatusCode != http.StatusOK {
 			b, _ := io.ReadAll(resp.Body)
@@ -186,7 +189,7 @@ func TestSemanticAliasEndToEnd(t *testing.T) {
 	})
 
 	t.Run("anthropic messages via proxy path", func(t *testing.T) {
-		resp := send("/v1/messages", `{"model":"auto","max_tokens":5,"messages":[{"role":"user","content":"hello"}]}`)
+		resp := send("/v1/messages", `{"model":"auto","max_tokens":5,"messages":[{"role":"user","content":"hello `+decisionCanary+`"}]}`)
 		if resp.StatusCode != http.StatusOK {
 			b, _ := io.ReadAll(resp.Body)
 			t.Fatalf("status %d: %s", resp.StatusCode, b)
@@ -222,6 +225,13 @@ func TestSemanticAliasEndToEnd(t *testing.T) {
 		}
 		if recs[0].Route != "software" || recs[0].ResolvedModel != stubModel || recs[0].Features["stack_trace"] != 1 {
 			t.Errorf("first record = %+v", recs[0])
+		}
+		// The decision log names the route and the features, never the
+		// prompt they were computed from; neither does the router's log.
+		for _, path := range []string{decisions, appLogPath()} {
+			if b, _ := os.ReadFile(path); strings.Contains(string(b), decisionCanary) {
+				t.Errorf("%s contains the prompt", filepath.Base(path))
+			}
 		}
 	})
 }

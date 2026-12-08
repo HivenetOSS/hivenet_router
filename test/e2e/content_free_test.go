@@ -14,12 +14,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"hivenet_router/internal/agent"
 	"hivenet_router/internal/config"
 	"hivenet_router/internal/domain"
+	"hivenet_router/internal/router"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -38,7 +40,11 @@ const errCanary = "canary-echoed-prompt-3b7e1d"
 // ({"type":"error","error":{...}}), and "shape-code" in an OpenAI-shaped
 // error with a string code the router knows (context_length_exceeded): both
 // nest the message where the router's own error envelope has it.
-func startEchoErrorBackend(t *testing.T, models ...string) *httptest.Server {
+// "midstream" answers 200 with a stream that carries the prompt in a delta,
+// then fails with an error event that echoes it (OpenAI: a data line with
+// an error object; Anthropic: event: error). Every request body it gets is
+// kept in seen.
+func startEchoErrorBackend(t *testing.T, seen *echoLog, models ...string) *httptest.Server {
 	t.Helper()
 	status := regexp.MustCompile(`status-(\d{3})`)
 	mux := http.NewServeMux()
@@ -52,6 +58,7 @@ func startEchoErrorBackend(t *testing.T, models ...string) *httptest.Server {
 	})
 	fail := func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		seen.add(string(body))
 		m := status.FindSubmatch(body)
 		if m == nil {
 			w.WriteHeader(http.StatusTeapot)
@@ -60,6 +67,18 @@ func startEchoErrorBackend(t *testing.T, models ...string) *httptest.Server {
 		code := 0
 		fmt.Sscan(string(m[1]), &code) //nolint:errcheck
 		prompt := string(body)
+		quoted, _ := json.Marshal("bad input: " + prompt)
+		if strings.Contains(prompt, "midstream") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			if r.URL.Path == "/v1/messages" {
+				fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":%s}}\n\n", quoted)
+				fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":%s}}\n\n", quoted)
+				return
+			}
+			fmt.Fprintf(w, "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":%s},\"finish_reason\":null}]}\n\n", quoted)
+			fmt.Fprintf(w, "data: {\"error\":{\"message\":%s,\"type\":\"BadRequestError\"}}\n\n", quoted)
+			return
+		}
 		if code == http.StatusBadGateway {
 			w.WriteHeader(code)
 			fmt.Fprintf(w, "upstream failed on input: %s", prompt)
@@ -67,7 +86,6 @@ func startEchoErrorBackend(t *testing.T, models ...string) *httptest.Server {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
-		quoted, _ := json.Marshal("bad input: " + prompt)
 		switch {
 		case strings.Contains(prompt, "shape-anthropic"):
 			fmt.Fprintf(w, `{"type":"error","error":{"type":"api_error","message":%s}}`, quoted)
@@ -85,12 +103,37 @@ func startEchoErrorBackend(t *testing.T, models ...string) *httptest.Server {
 	return srv
 }
 
+// echoLog is what the echo backend received.
+type echoLog struct {
+	mu     sync.Mutex
+	bodies []string
+}
+
+func (l *echoLog) add(b string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.bodies = append(l.bodies, b)
+}
+
+func (l *echoLog) received(s string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, b := range l.bodies {
+		if strings.Contains(b, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // sendEchoedErrors sends, as tenant-a, requests the echo backend answers with
 // the prompt in an error body: retried 5xx (500 and 502) on chat, streaming
-// chat and /v1/messages, a 500 on embeddings and rerank, and a 400 on chat,
-// rerank and count_tokens. It returns
-// the bodies the client got.
-func sendEchoedErrors(t *testing.T, base string) []string {
+// chat and /v1/messages, a 500 on embeddings and rerank, a 400 on chat,
+// rerank and count_tokens, and a stream on chat and /v1/messages that fails
+// midway with an error event. Each request reached the backend (its prompt is
+// tagged, and seen must have the tag), and each 4xx brought the client the
+// backend's message. It returns the bodies the client got.
+func sendEchoedErrors(t *testing.T, base string, seen *echoLog) []string {
 	t.Helper()
 	chat := func(code int, stream bool) string {
 		return fmt.Sprintf(`{"model":"chat-echo","stream":%v,"messages":[{"role":"user","content":"%s status-%d"}],"max_tokens":5}`, stream, errCanary, code)
@@ -113,9 +156,15 @@ func sendEchoedErrors(t *testing.T, base string) []string {
 		{"/v1/messages", fmt.Sprintf(`{"model":"chat-echo","max_tokens":5,"messages":[{"role":"user","content":"%s status-400 shape-code"}]}`, errCanary)},
 		{"/v1/embeddings", fmt.Sprintf(`{"model":"embed-echo","input":"%s status-500 shape-code"}`, errCanary)},
 		{"/v1/chat/completions", fmt.Sprintf(`{"model":"chat-echo","messages":[{"role":"user","content":"%s status-400 shape-code"}],"max_tokens":5}`, errCanary)},
+		// A stream that fails after it started: the prompt in a delta and
+		// in the error event, on chat and on /v1/messages.
+		{"/v1/chat/completions", fmt.Sprintf(`{"model":"chat-echo","stream":true,"messages":[{"role":"user","content":"%s status-200 midstream"}],"max_tokens":5}`, errCanary)},
+		{"/v1/messages", fmt.Sprintf(`{"model":"chat-echo","stream":true,"max_tokens":5,"messages":[{"role":"user","content":"%s status-200 midstream"}]}`, errCanary)},
 	}
 	var got []string
-	for _, c := range calls {
+	for i, c := range calls {
+		tag := fmt.Sprintf("case-%02d", i)
+		c.body = strings.Replace(c.body, errCanary, errCanary+" "+tag, 1)
 		req, _ := http.NewRequest(http.MethodPost, base+c.path, strings.NewReader(c.body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+isoKeyA)
@@ -127,6 +176,12 @@ func sendEchoedErrors(t *testing.T, base string) []string {
 		resp.Body.Close()
 		if resp.StatusCode < 400 && !strings.Contains(string(body), "error") {
 			t.Fatalf("%s %s: status %d, want an error", c.path, c.body, resp.StatusCode)
+		}
+		if !seen.received(tag) {
+			t.Errorf("%s %s: the backend never got the request; the case proves nothing", c.path, c.body)
+		}
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && !strings.Contains(string(body), errCanary+" "+tag) {
+			t.Errorf("%s %s: status %d without the backend's message: %s", c.path, c.body, resp.StatusCode, body)
 		}
 		// Every error reaches the client with a code and a source the
 		// router knows: the backend's, or the router's own once retries
@@ -144,17 +199,18 @@ func sendEchoedErrors(t *testing.T, base string) []string {
 
 // startEchoErrorStack starts a router with one chat, one embedding and one
 // rerank agent on the echo backend.
-func startEchoErrorStack(t *testing.T) string {
+func startEchoErrorStack(t *testing.T) (string, *echoLog) {
 	t.Helper()
 	base, rcfg := startRouterWith(t, routerOpts{AuthYAML: isoAuthYAML, AdminKey: isoAdminKey})
-	backend := startEchoErrorBackend(t, "chat-echo", "embed-echo", "rerank-echo")
+	seen := &echoLog{}
+	backend := startEchoErrorBackend(t, seen, "chat-echo", "embed-echo", "rerank-echo")
 	startEngineAgent(t, rcfg, backend.URL, &agent.VLLMEngine{}, "chat-echo", domain.CapabilityLLM)
 	startEngineAgent(t, rcfg, backend.URL, &agent.VLLMEngine{}, "embed-echo", domain.CapabilityEmbedding)
 	startEngineAgent(t, rcfg, backend.URL, &agent.VLLMEngine{}, "rerank-echo", domain.CapabilityReranker)
 	for _, m := range []string{"chat-echo", "embed-echo", "rerank-echo"} {
 		waitFor(t, 30*time.Second, m+" registered and healthy", func() bool { return modelHealthyAs(base, isoKeyA, m) })
 	}
-	return base
+	return base, seen
 }
 
 // TestIsolation_BackendErrorsContentFree: a backend error whose body echoes
@@ -166,11 +222,8 @@ func TestIsolation_BackendErrorsContentFree(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping e2e stack in -short mode")
 	}
-	base := startEchoErrorStack(t)
-	bodies := sendEchoedErrors(t, base)
-	if !strings.Contains(strings.Join(bodies, "\n"), errCanary) {
-		t.Error("no client got the backend's error message; the router must still return it")
-	}
+	base, seen := startEchoErrorStack(t)
+	sendEchoedErrors(t, base, seen)
 	flushLogQueues() // drain the async access/audit queues before scanning
 	for _, path := range []string{auditLogPath(), appLogPath(), accessLogPath()} {
 		b, err := os.ReadFile(path)
@@ -204,8 +257,8 @@ func TestIsolation_SpansContentFree(t *testing.T) {
 		tp.Shutdown(context.Background()) //nolint:errcheck
 	})
 
-	base := startEchoErrorStack(t)
-	sendEchoedErrors(t, base)
+	base, seen := startEchoErrorStack(t)
+	sendEchoedErrors(t, base, seen)
 
 	spans := rec.Ended()
 	if len(spans) == 0 {
@@ -262,5 +315,164 @@ func TestAudit_RouterIDOnEveryLine(t *testing.T) {
 	}
 	if line["router_id"] != "router-e2e-audit" {
 		t.Errorf("audit line router_id %v, want router-e2e-audit", line["router_id"])
+	}
+}
+
+// TestIsolation_DecodeErrorsContentFree: a request the router cannot decode
+// (a value of the wrong JSON type) gets a router-sourced 400 that names the
+// field and the types, useful to the client, without the value it sent:
+// router messages are shown in logs and spans, and encoding/json's own
+// message quotes it. No log holds the value either.
+func TestIsolation_DecodeErrorsContentFree(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	const value = "1618.033988749"
+	base, _ := startRouterWith(t, routerOpts{AuthYAML: isoAuthYAML, AdminKey: isoAdminKey})
+	cases := map[string]string{
+		"/v1/chat/completions": `{"model":"m","max_tokens":` + value + `,"messages":[{"role":"user","content":"hi"}]}`,
+		"/v1/messages":         `{"model":"m","max_tokens":5,"temperature":"` + value + `","messages":[{"role":"user","content":"hi"}]}`,
+	}
+	wants := map[string]string{
+		"/v1/chat/completions": "field max_tokens: expected an integer, got a number",
+		"/v1/messages":         "field temperature: expected a number, got a string",
+	}
+	for path, body := range cases {
+		req, _ := http.NewRequest(http.MethodPost, base+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+isoKeyA)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var env domain.RouterErrorResponse
+		if resp.StatusCode != http.StatusBadRequest || json.Unmarshal(got, &env) != nil || env.Error == nil ||
+			env.Error.Source != domain.SourceRouter || !strings.Contains(env.Error.Message.Reveal(), wants[path]) {
+			t.Errorf("%s: HTTP %d %s, want 400 from the router with %q", path, resp.StatusCode, got, wants[path])
+		}
+		if strings.Contains(string(got), value) {
+			t.Errorf("%s: the client's value is quoted back: %s", path, got)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	flushLogQueues()
+	for _, path := range []string{auditLogPath(), appLogPath(), accessLogPath()} {
+		if b, _ := os.ReadFile(path); strings.Contains(string(b), value) {
+			t.Errorf("%s contains the client's value", filepath.Base(path))
+		}
+	}
+}
+
+// TestIsolation_HeldErrorFramesContentFree: a streaming request held while
+// its model is at zero (the client already has a 200 and keepalives) whose
+// backend then fails with a 400 echoing the prompt gets the backend's
+// message in an error frame (OpenAI: a data line; Anthropic: event: error),
+// and no log holds the prompt.
+func TestIsolation_HeldErrorFramesContentFree(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	seen := &echoLog{}
+	backend := startEchoErrorBackend(t, seen, stubModel)
+
+	t.Setenv("HIVENET_ROUTER_ALLOW_INSECURE_ADMIN", "true")
+	cfg := config.DefaultConfig()
+	cfg.HTTPPort = fmt.Sprintf(":%d", freePort(t))
+	cfg.GRPCPort = fmt.Sprintf(":%d", freePort(t))
+	cfg.MetricsPort = fmt.Sprintf(":%d", freePort(t))
+	cfg.P2PPort = fmt.Sprintf("%d", freePort(t))
+	cfg.P2PListenAddr = "127.0.0.1"
+	cfg.JWTSecret = jwtSecret
+	cfg.DiskDBPath = filepath.Join(t.TempDir(), "badger")
+	cfg.SiteID = "site-a"
+	cfg.RedirectSecrets = "k1:0123456789abcdef0123456789abcdef"
+	cfg.RedirectAllowedDomains = ".example.com"
+	cfg.WakeKeepAlive = 200 * time.Millisecond
+	r, err := router.New(cfg)
+	if err != nil {
+		t.Fatalf("router.New: %v", err)
+	}
+	go r.Start()                    //nolint:errcheck
+	t.Cleanup(func() { r.Close() }) //nolint:errcheck
+	base := "http://127.0.0.1" + cfg.HTTPPort
+	metricsURL := "http://127.0.0.1" + cfg.MetricsPort + "/metrics"
+	waitFor(t, 15*time.Second, "router HTTP API ready", func() bool {
+		resp, err := http.Get(base + "/v1/models")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	})
+	siblingMap := fmt.Sprintf(`{"schema":3,"version":1,"region":"eu",
+		"sites":[{"id":"site-a","url":"https://site-a.example.com","country":"FR","eu":true}],
+		"placements":[{"model":%q,"kind":"chat","site":"site-a","scale_from_zero":true,"hold_budget":"60s"}]}`, stubModel)
+	resp, err := http.Post(base+"/admin/sibling-map", "application/json", strings.NewReader(siblingMap))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sibling map push: status %d", resp.StatusCode)
+	}
+
+	const prompt = errCanary + " held status-400"
+	calls := map[string]string{
+		"/v1/chat/completions": fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"user","content":%q}],"max_tokens":5}`, stubModel, prompt+" chat"),
+		"/v1/messages":         fmt.Sprintf(`{"model":%q,"stream":true,"max_tokens":5,"messages":[{"role":"user","content":%q}]}`, stubModel, prompt+" messages"),
+	}
+	type result struct {
+		path, body string
+		status     int
+		err        error
+	}
+	done := make(chan result, len(calls))
+	for path, body := range calls {
+		go func() {
+			resp, err := http.Post(base+path, "application/json", strings.NewReader(body))
+			if err != nil {
+				done <- result{path: path, err: err}
+				return
+			}
+			defer resp.Body.Close()
+			b, err := io.ReadAll(resp.Body)
+			done <- result{path, string(b), resp.StatusCode, err}
+		}()
+	}
+	demand := fmt.Sprintf(`hivenet_pending_demand{model=%q} `, stubModel)
+	waitFor(t, 5*time.Second, "both requests held", func() bool { return metricLine(metricsURL, demand) == demand+"2" })
+	time.Sleep(300 * time.Millisecond) // a keepalive: the client has its 200
+
+	startAgent(t, cfg, backend.URL, filepath.Join(t.TempDir(), "agent.key"))
+	for range calls {
+		var res result
+		select {
+		case res = <-done:
+		case <-time.After(30 * time.Second):
+			t.Fatal("a held request was not answered after the agent registered")
+		}
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		frame := "data: {"
+		if res.path == "/v1/messages" {
+			frame = "event: error\ndata: "
+		}
+		if res.status != http.StatusOK || !strings.HasPrefix(res.body, ": keep-alive") || !strings.Contains(res.body, frame) || !strings.Contains(res.body, errCanary) {
+			t.Errorf("%s: status %d body %q, want keepalives then an error frame with the backend's message", res.path, res.status, res.body)
+		}
+	}
+	if !seen.received("held status-400 chat") || !seen.received("held status-400 messages") {
+		t.Fatal("the backend did not get both requests; the check would prove nothing")
+	}
+	time.Sleep(200 * time.Millisecond)
+	flushLogQueues()
+	for _, path := range []string{auditLogPath(), appLogPath(), accessLogPath()} {
+		b, _ := os.ReadFile(path)
+		if i := strings.Index(string(b), "held status-400"); i >= 0 {
+			t.Errorf("%s contains the held request's prompt: %s", filepath.Base(path), b[max(0, i-200):min(len(b), i+100)])
+		}
 	}
 }

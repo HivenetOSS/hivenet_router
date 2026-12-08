@@ -156,7 +156,7 @@ func probePromptTokenIDs(ctx context.Context, baseURL string, httpClient *http.C
 		PromptTokenIDs []int `json:"prompt_token_ids"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
-		return err
+		return errors.New(domain.DescribeDecodeError(err)) // a decode error quotes the response
 	}
 	if len(out.PromptTokenIDs) == 0 {
 		return fmt.Errorf("no prompt_token_ids in the response")
@@ -633,3 +633,9 @@ func (w *tokenFieldWriter) filter(line []byte) []byte {
 func snapshotJitter() time.Duration {
 	return time.Duration(mrand.Int64N(int64(2 * time.Second)))
 }
+
+// tokenFieldWriter holds a partial line of the stream (buf): printed with
+// fmt, it shows its type name only (domain.FormatRedacted), as a value or a
+// pointer.
+func (tokenFieldWriter) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "tokenFieldWriter") }
+func (tokenFieldWriter) String() string             { return domain.RedactedStruct("tokenFieldWriter") }

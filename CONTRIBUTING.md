@@ -53,18 +53,37 @@ Prompts, completions, request and response bodies and backend error messages
 must never reach a log line, an error message or a span. The type system
 enforces it:
 
-- Hold them in `domain.Content` (bytes) or `domain.Text` (string). Every `fmt`
-  verb prints them as `[redacted N bytes]`; call `.Bytes()` / `.Reveal()` only
-  where the content is forwarded or returned to the client. Their JSON is the
-  wire format and keeps the content.
-- A struct that carries content in plain fields (decoded messages, parts)
-  gets a redacting `Format` method (`domain.FormatRedacted`).
+- Hold them in `domain.Content` (bytes) or `domain.Text` (string), fields and
+  locals alike (`domain.ReadContent` reads a body as one). Every `fmt` verb,
+  `slog` and `zap` print them as `[redacted N bytes]`, even through an
+  unexported field; call `.Bytes()` / `.Reveal()` only where the content is
+  forwarded or returned to the client. `Content`'s JSON is redacted too (no
+  wire format encodes one); `Text`'s JSON is the text (it is the message of
+  the client's error envelope). Tag them `omitzero`, not `omitempty`.
+- A struct that carries content in plain fields (decoded messages, parts,
+  stream buffers) gets a redacting `Format` method on a value receiver
+  (`domain.FormatRedacted`), so a value and a pointer both redact. It must
+  not sit in an unexported field of a struct without one: `fmt` calls no
+  method there.
+- Never log, wrap in an error, or put in a span a carrier's plain field
+  (`req.System`), a plain content variable (`body`), `.Bytes()` /
+  `.Reveal()`, or the result of `json.Marshal`; log sizes and descriptions.
+  A JSON decode error quotes its input: pass it through
+  `domain.DescribeDecodeError`. Do not use `%p` in a log call.
 - Log printf-style (`Debugf`, `Infof`, ...), never with structured fields
-  (`zap.Any`, `Infow`, `log/slog`): those encode values as JSON.
+  (`zap.Any`, `Infow`, `With`, `log/slog`): those encode values as JSON.
 
-`TestContentGuard` and `TestContentGuard_PrintfLogsOnly`
-(`internal/domain/content_guard_test.go`) fail on a new plain content field or
-a structured log call.
+The guards in `internal/domain/content_guard_test.go` type-check every package
+of the module (not tests nor generated code) and fail on a new plain content
+field (`TestContentGuard`), a structured log call
+(`TestContentGuard_PrintfLogsOnly`) or content handed to a log call, an
+error, a span or a panic (`TestContentGuard_LogArgs`). A name marks content
+when one of its words does (`body`, `prompt`, `message`, `text`, `buf`,
+`delta`, `url`, ...). A field or an argument that matches but holds no
+content goes in `notContent` / `notContentArgs`, with the reason.
+`TestContentGuard_Fixture` runs the checkers on
+`internal/domain/testdata/guardfixture`, which holds every known way around
+them: add a case there when you change a checker.
 
 ### Regenerating protobuf
 

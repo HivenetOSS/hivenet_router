@@ -866,7 +866,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 
 		if resp.StatusCode != http.StatusOK {
 			// An error envelope is small: no more of the body is read.
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, min(maxAgentErrorBody, p.responseLimit())))
+			body, _ := domain.ReadContent(io.LimitReader(resp.Body, min(maxAgentErrorBody, p.responseLimit())))
 			if clientGoneOf(pending) {
 				return nil, rttMs, context.Canceled
 			}
@@ -965,7 +965,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 
 	if resp.StatusCode != http.StatusOK {
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, min(maxAgentErrorBody, p.responseLimit())))
+		body, _ := domain.ReadContent(io.LimitReader(resp.Body, min(maxAgentErrorBody, p.responseLimit())))
 		// The agent's envelope when it is one the router can trust, else the
 		// body classified as the backend's (DecodeAgentError).
 		return nil, rttMs, domain.DecodeAgentError(resp.StatusCode, body)
@@ -1025,7 +1025,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	chatResp.RawBytes = domain.NewContent(rawBytes)
 	if err := json.Unmarshal(chatResp.RawBytes.Bytes(), &chatResp); err != nil {
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
-		return nil, rttMs, fmt.Errorf("invalid response format: %w", err)
+		return nil, rttMs, fmt.Errorf("invalid response format: %s", domain.DescribeDecodeError(err)) // a decode error quotes the response
 	}
 	// Cached input is billed from the engine's count only, bounded to the
 	// prompt it is part of. The prefix check compares the prediction with
@@ -1704,6 +1704,7 @@ func shortID(id peer.ID) string {
 }
 
 // Customer content: printed with fmt, these show their type name only
-// (domain.FormatRedacted); their JSON is unchanged.
-func (*lineWriter) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "lineWriter") }
-func (*lineWriter) String() string             { return domain.RedactedStruct("lineWriter") }
+// (domain.FormatRedacted). Value receivers, so a value and a pointer both
+// redact.
+func (lineWriter) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "lineWriter") }
+func (lineWriter) String() string             { return domain.RedactedStruct("lineWriter") }

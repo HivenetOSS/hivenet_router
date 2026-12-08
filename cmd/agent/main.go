@@ -183,9 +183,9 @@ func main() {
 	if cfg.BackendAPIKey != "" {
 		// The key is only sent to these hosts, so a URL without one would
 		// silently leave every backend request unauthenticated.
-		for _, f := range []struct{ flag, raw string }{{"--backend-url", cfg.BackendURL}, {"--health-url", cfg.HealthURL}} {
-			if u, err := url.Parse(f.raw); f.raw != "" && (err != nil || u.Scheme == "" || u.Host == "") {
-				log.Fatalf("%s %q must be an absolute URL (scheme://host[:port]) when a backend API key is set", f.flag, f.raw)
+		for _, f := range []struct{ flag, value string }{{"--backend-url", cfg.BackendURL}, {"--health-url", cfg.HealthURL}} {
+			if u, err := url.Parse(f.value); f.value != "" && (err != nil || u.Scheme == "" || u.Host == "") {
+				log.Fatalf("%s %q must be an absolute URL (scheme://host[:port]) when a backend API key is set", f.flag, f.value)
 			}
 		}
 		log.Info("Backend API key configured — every backend request (health, discovery, inference) carries it, replacing client credentials; it is sent only to the --backend-url and --health-url hosts")

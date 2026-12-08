@@ -230,7 +230,7 @@ func newHeldResponse(c *gin.Context) *heldResponse {
 		var peek struct {
 			Stream bool `json:"stream"`
 		}
-		_ = json.Unmarshal(body, &peek)
+		_ = json.Unmarshal(body.Bytes(), &peek)
 		r.stream = peek.Stream
 	}
 	return r

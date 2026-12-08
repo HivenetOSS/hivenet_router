@@ -336,7 +336,7 @@ func clientBody(c *gin.Context) []byte {
 		}
 	}
 	body, _ := cachedBody(c)
-	return body
+	return body.Bytes()
 }
 
 const errRedirectNotActive = "cross-site redirect is not enabled on this router (set HIVENET_ROUTER_SITE_ID)"

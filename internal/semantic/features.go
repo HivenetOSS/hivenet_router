@@ -4,10 +4,13 @@
 package semantic
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"hivenet_router/internal/domain"
 )
 
 // Features holds the per-request values signals produce. Numeric features are
@@ -276,3 +279,9 @@ func boundaryAfter(s string, i int) bool {
 }
 
 func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' }
+
+// Features hold the request's recent text (window): printed with fmt, they
+// show their type name only (domain.FormatRedacted), as a value or a
+// pointer. The decision log reads the numeric features with Values.
+func (Features) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "Features") }
+func (Features) String() string             { return domain.RedactedStruct("Features") }
