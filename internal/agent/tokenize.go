@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"hivenet_router/internal/domain"
 )
 
 // messageStartProber is implemented by engines that can render a chat through
@@ -121,3 +123,8 @@ func tokenizeChatBody(ctx context.Context, httpClient *http.Client, url, model s
 	}
 	return postTokens(ctx, httpClient, url, req)
 }
+
+// Customer content: printed with fmt, these show their type name only
+// (domain.FormatRedacted); their JSON is unchanged.
+func (chatParts) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "chatParts") }
+func (chatParts) String() string             { return domain.RedactedStruct("chatParts") }

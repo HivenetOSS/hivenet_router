@@ -232,7 +232,7 @@ func serveOne(t *testing.T, s *testSite) *domain.PendingRequest {
 	t.Helper()
 	select {
 	case p := <-s.queue:
-		p.Response <- &domain.ChatResponse{RawBytes: []byte(`{"served":true}`)}
+		p.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"served":true}`))}
 		return p
 	case <-time.After(2 * time.Second):
 		t.Fatal("request was not queued")
@@ -417,7 +417,7 @@ func TestRedirect_OverloadSpill(t *testing.T) {
 			t.Fatalf("Location %s claims %+v: want b (the FR sibling), hop 1, from a", loc, c)
 		}
 		var resp domain.RouterErrorResponse
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Error.Code != domain.ErrCodeModelRedirected || !strings.Contains(resp.Error.Message, "at capacity") {
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Error.Code != domain.ErrCodeModelRedirected || !strings.Contains(resp.Error.Message.Reveal(), "at capacity") {
 			t.Errorf("body %s", w.Body)
 		}
 		if *a.charges != 0 || len(a.queue) != 0 {
@@ -630,7 +630,7 @@ func TestRedirect_OverloadSpill(t *testing.T) {
 		if !reflect.DeepEqual(a.redirs, []string{"m→b@1/overload", "m→b@1/overload"}) {
 			t.Errorf("redirects %v", a.redirs)
 		}
-		p.Response <- &domain.ChatResponse{RawBytes: []byte(`{"served":true}`)}
+		p.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"served":true}`))}
 		<-first
 	})
 
@@ -647,7 +647,7 @@ func TestRedirect_OverloadSpill(t *testing.T) {
 		if !reflect.DeepEqual(a.skipped, []string{"m/all_full"}) {
 			t.Errorf("skipped %v, want one all_full (counted once per request)", a.skipped)
 		}
-		p.Response <- &domain.ChatResponse{RawBytes: []byte(`{"served":true}`)}
+		p.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"served":true}`))}
 		<-first
 	})
 }

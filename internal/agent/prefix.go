@@ -327,21 +327,21 @@ type requestFlags struct {
 // It returns the body to forward and the request's prefix work (nil: none).
 func (a *Agent) preparePrefix(header string, req *domain.ChatRequest) ([]byte, *prefixRequest) {
 	if a.prefix == nil || header == "" {
-		return req.RawBytes, nil
+		return req.RawBytes.Bytes(), nil
 	}
 	anchors, err := prefixhash.DecodeAnchors(header)
 	if err != nil || len(anchors) == 0 {
-		return req.RawBytes, nil
+		return req.RawBytes.Bytes(), nil
 	}
 	n := len(req.Messages)
 	if domain.SystemText(req) != "" {
 		n++
 	}
 	if n != len(anchors) {
-		return req.RawBytes, nil // truncated anchors: nothing reliable to report
+		return req.RawBytes.Bytes(), nil // truncated anchors: nothing reliable to report
 	}
 	var f requestFlags
-	_ = json.Unmarshal(req.RawBytes, &f)
+	_ = json.Unmarshal(req.RawBytes.Bytes(), &f)
 	pr := &prefixRequest{
 		anchors:   anchors,
 		messages:  n,
@@ -349,17 +349,17 @@ func (a *Agent) preparePrefix(header string, req *domain.ChatRequest) ([]byte, *
 		scope:     f.CacheSalt,
 	}
 	if a.prefix.source != sourceResponse {
-		return req.RawBytes, pr
+		return req.RawBytes.Bytes(), pr
 	}
 	if f.ReturnTokenIDs != nil {
 		if !*f.ReturnTokenIDs {
-			return req.RawBytes, nil // the client asked not to get them: respect it
+			return req.RawBytes.Bytes(), nil // the client asked not to get them: respect it
 		}
-		return req.RawBytes, pr // the client wants them: read, do not strip
+		return req.RawBytes.Bytes(), pr // the client wants them: read, do not strip
 	}
-	body := bytes.TrimLeft(req.RawBytes, " \t\r\n")
+	body := bytes.TrimLeft(req.RawBytes.Bytes(), " \t\r\n")
 	if len(body) == 0 || body[0] != '{' {
-		return req.RawBytes, nil
+		return req.RawBytes.Bytes(), nil
 	}
 	out := make([]byte, 0, len(body)+24)
 	out = append(out, `{"return_token_ids":true`...)

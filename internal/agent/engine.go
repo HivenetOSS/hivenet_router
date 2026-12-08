@@ -22,7 +22,7 @@ import (
 // classifyBackendHTTPStatus.
 type BackendError struct {
 	HTTPStatus int
-	Body       []byte
+	Body       domain.Content // customer content: the engine may echo the prompt
 }
 
 func (e *BackendError) Error() string {

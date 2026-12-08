@@ -491,7 +491,7 @@ func (p *RequestProcessor) dispatchWithPolicy(pending *domain.PendingRequest) {
 			p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
 			selErr := mapSelectorError(err)
 			if streamRefused {
-				selErr.Message += " (the external fallback answers only non-streaming requests)"
+				selErr.Message = domain.NewText(selErr.Message.Reveal() + " (the external fallback answers only non-streaming requests)")
 			}
 			pending.Error <- selErr
 			return
@@ -762,7 +762,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	// Salt per attempt, for the engine this attempt lands on: a retry or a
 	// fallback step may reach a different engine. RawBytes is shared by every
 	// attempt and is never modified.
-	body := pending.Request.RawBytes
+	body := pending.Request.RawBytes.Bytes()
 	if p.salter != nil {
 		salted, err := p.salter.Apply(body, engine, forwardPath, pending.TenantID)
 		if err != nil {
@@ -898,7 +898,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		headers := resp.Header.Clone()
 		headers.Del("Content-Length")
 		return &domain.ChatResponse{
-			RawBytes:       rawBytes,
+			RawBytes:       domain.NewContent(rawBytes),
 			HttpHeaders:    headers,
 			ProcessedBy:    agent.ID.String(),
 			Usage:          domain.Usage{PromptTokens: tokens, TotalTokens: tokens},
@@ -1022,8 +1022,8 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		}
 		return nil, rttMs, fmt.Errorf("failed to read agent response body: %w", err)
 	}
-	chatResp.RawBytes = rawBytes
-	if err := json.Unmarshal(chatResp.RawBytes, &chatResp); err != nil {
+	chatResp.RawBytes = domain.NewContent(rawBytes)
+	if err := json.Unmarshal(chatResp.RawBytes.Bytes(), &chatResp); err != nil {
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
 		return nil, rttMs, fmt.Errorf("invalid response format: %w", err)
 	}
@@ -1654,7 +1654,7 @@ func (p *RequestProcessor) tryBYOK(pending *domain.PendingRequest, fb *domain.Ex
 // handlers write (they write RawBytes; a provider decodes the answer into
 // fields). Who served it stays out of the body: it is in the audit log.
 func withRawBody(resp *domain.ChatResponse) error {
-	if resp.Body != nil || len(resp.RawBytes) > 0 {
+	if resp.Body != nil || resp.RawBytes.Len() > 0 {
 		return nil
 	}
 	out := *resp
@@ -1663,7 +1663,7 @@ func withRawBody(resp *domain.ChatResponse) error {
 	if err != nil {
 		return fmt.Errorf("provider response: encode: %w", err)
 	}
-	resp.RawBytes = raw
+	resp.RawBytes = domain.NewContent(raw)
 	return nil
 }
 
@@ -1702,3 +1702,8 @@ func shortID(id peer.ID) string {
 	}
 	return s
 }
+
+// Customer content: printed with fmt, these show their type name only
+// (domain.FormatRedacted); their JSON is unchanged.
+func (*lineWriter) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "lineWriter") }
+func (*lineWriter) String() string             { return domain.RedactedStruct("lineWriter") }

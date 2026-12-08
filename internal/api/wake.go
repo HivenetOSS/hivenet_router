@@ -304,7 +304,7 @@ func (r *heldResponse) errorBody(body []byte) []byte {
 	if r.anthropic {
 		frame, _ := json.Marshal(map[string]any{
 			"type":  "error",
-			"error": map[string]string{"type": "api_error", "message": string(env.Error.Code) + ": " + env.Error.Message},
+			"error": map[string]string{"type": "api_error", "message": string(env.Error.Code) + ": " + env.Error.Message.Reveal()},
 		})
 		return []byte("event: error\ndata: " + string(frame) + "\n\n")
 	}

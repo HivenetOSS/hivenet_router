@@ -293,7 +293,7 @@ func TestVLLM_ForwardChat(t *testing.T) {
 			io.WriteString(w, `{"id":"c1","object":"chat.completion"}`)
 		}
 	})
-	req := domain.ChatRequest{Model: "m", RawBytes: []byte(`{"model":"m","messages":[]}`)}
+	req := domain.ChatRequest{Model: "m", RawBytes: domain.NewContent([]byte(`{"model":"m","messages":[]}`))}
 	body, hdr, err := e.ForwardChat(context.Background(), url, cl, "m", req)
 	if err != nil {
 		t.Fatalf("ForwardChat: %v", err)

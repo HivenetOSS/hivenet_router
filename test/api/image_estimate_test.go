@@ -58,7 +58,7 @@ func TestPassthrough_ImageEstimateLearned(t *testing.T) {
 		text := pending.EstimatedInputTokens - pending.EstimatedImageTokens
 		prompt := text + 393 // what the backend counts for the image
 		pending.Response <- &domain.ChatResponse{
-			RawBytes: []byte(`{}`),
+			RawBytes: domain.NewContent([]byte(`{}`)),
 			Usage:    domain.Usage{PromptTokens: prompt, CompletionTokens: 1, TotalTokens: prompt + 1},
 		}
 		<-done
@@ -109,7 +109,7 @@ func TestPassthrough_ImageURLNeverFetched(t *testing.T) {
 		if pending.EstimatedImageTokens != 700 {
 			t.Errorf("image estimate %d, want the default 700", pending.EstimatedImageTokens)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{}`))}
 	case <-time.After(2 * time.Second):
 		t.Fatal("request not queued")
 	}
