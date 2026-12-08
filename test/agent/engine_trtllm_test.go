@@ -238,6 +238,50 @@ func TestTRTLLM_ScrapeMetrics_MissingKVStaysNil(t *testing.T) {
 	}
 }
 
+// TestTRTLLM_ScrapeMetrics_RejectsUnknownFieldDowngrade ensures the engine
+// forwards a minimal chat request unchanged to strict-schema backends.
+func TestTRTLLM_ScrapeMetrics_RejectsUnknownFieldDowngrade(t *testing.T) {
+	e := &agent.TRTLLMEngine{}
+	req := domain.ChatRequest{
+		Model:    "meta/llama-3.1-8b",
+		RawBytes: []byte(`{"model":"meta/llama-3.1-8b","messages":[{"role":"user","content":"hello"}],"max_tokens":1}`),
+	}
+	response := `{"id":"chatcmpl-1","object":"chat.completion"}`
+	allowed := map[string]bool{"model": true, "messages": true, "max_tokens": true}
+	url, client := trtllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("request = %s %s, want POST /v1/chat/completions", r.Method, r.URL.Path)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+			http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
+			return
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(body, &fields); err != nil {
+			http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
+			return
+		}
+		for field := range fields {
+			if !allowed[field] {
+				http.Error(w, `{"error":"unknown field"}`, http.StatusBadRequest)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, response)
+	})
+
+	body, _, err := e.ForwardChat(context.Background(), url, client, req.Model, req)
+	if err != nil {
+		t.Fatalf("ForwardChat against strict-schema backend: %v", err)
+	}
+	if string(body) != response {
+		t.Errorf("response body = %q, want %q", body, response)
+	}
+}
+
 func TestTRTLLM_ScrapeMetrics_Non200(t *testing.T) {
 	e := &agent.TRTLLMEngine{}
 	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
