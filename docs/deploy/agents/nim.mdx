@@ -1,0 +1,98 @@
+---
+title: "NVIDIA NIM agent"
+description: "Connect a self-hosted NVIDIA NIM deployment to Hivenet Router using the vLLM backend profile."
+sidebarTitle: "NIM"
+---
+
+Connect a self-hosted NVIDIA NIM deployment to Hivenet Router by running an agent beside the NIM backend.
+
+The agent uses NIM's OpenAI-compatible API to discover the model and forward chat-completion requests. Hosted `build.nvidia.com` is not an agent backend.
+
+<Warning>
+  Use a self-hosted NIM container with the vLLM backend profile for routing metrics. Other NIM profiles can run without routing metrics; the agent remains Tier 1 on those profiles.
+</Warning>
+
+## Before you start
+
+You need:
+
+- a running Hivenet Router instance
+- a self-hosted NIM container started from an NGC image for your model
+- the NIM vLLM backend profile; when a model offers multiple profiles, set `NIM_MODEL_PROFILE` to the vLLM profile
+- network access between the agent, NIM, and router
+- the Hivenet Router agent binary or Docker image
+- the same JWT secret used by the router
+
+The example below assumes the agent can reach NIM at `http://localhost:8000`. Use the backend address reachable from the agent if NIM runs elsewhere.
+
+## Start the agent
+
+```bash
+./bin/hivenet-agent \
+  --engine nim \
+  --backend-url http://localhost:8000 \
+  --router-grpc 192.168.1.100:50051 \
+  --jwt-secret-file /opt/hivenet-router/jwt.secret
+```
+
+The agent waits for NIM's readiness endpoint, then discovers the model from `/v1/models`. Use `--model` to set the model explicitly instead of relying on discovery:
+
+```bash
+--model meta-llama/Llama-3.1-8B-Instruct
+```
+
+The model registered by the agent must match the model name clients send to Hivenet Router.
+
+## Backend endpoints
+
+The NIM agent uses these endpoints:
+
+| Request | Purpose |
+| --- | --- |
+| `GET /v1/health/ready` | Check that NIM is ready |
+| `GET /v1/models` | Discover available models |
+| `GET /v1/version` | Read the `release` field as the engine version |
+| `GET /v1/metrics` | Scrape Prometheus metrics for routing |
+
+## Routing metrics
+
+For the vLLM-backed profile, NIM exposes `vllm:` series through `/v1/metrics`, which the agent parses as vLLM routing metrics. Another profile may expose metrics at the endpoint but, without `vllm:` series, the agent reports no routing metrics and remains Tier 1. Missing metrics do not prevent request forwarding.
+
+## Backend authentication
+
+If NIM is behind an authentication proxy, provide the backend key with `--backend-api-key-file`:
+
+```bash
+--backend-api-key-file /opt/hivenet-router/nim-proxy.key
+```
+
+This key is for requests from the agent to the backend. NGC pull keys are used to deploy or pull the NIM image; they are not an agent setting. See [Backend API key](/reference/configuration-reference#backend-api-key) for the agent's backend-key configuration.
+
+## Prefix-cache isolation
+
+NIM does not provide per-tenant prefix-cache isolation through this integration. On a router started with `--cache-salt`, NIM is registered as an isolation gap. The router warns at registration and counts the gap in `hivenet_cache_isolation_gaps`.
+
+## Verify the connection
+
+On the router, check agent health. Replace `<admin-api-key>` in the admin examples with the router's admin API key.
+
+```bash
+curl http://192.168.1.100:8080/admin/health \
+  -H "Authorization: Bearer <admin-api-key>" \
+  | jq .
+```
+
+List the models available to clients:
+
+```bash
+curl http://192.168.1.100:8080/v1/models \
+  | jq '.data[].id'
+```
+
+Inspect the NIM agent:
+
+```bash
+curl http://192.168.1.100:8080/admin/routing-table \
+  -H "Authorization: Bearer <admin-api-key>" \
+  | jq '.agents[] | select(.metadata.engine == "nim")'
+```
