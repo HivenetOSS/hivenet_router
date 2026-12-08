@@ -153,7 +153,7 @@ func (b *keyedBackend) start(t *testing.T) string {
 			return
 		}
 		switch r.URL.Path {
-		case "/health":
+		case "/health", "/v1/health/ready":
 			w.WriteHeader(http.StatusOK)
 		case "/v1/models":
 			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"org/model-a","object":"model"}]}`)
@@ -161,7 +161,7 @@ func (b *keyedBackend) start(t *testing.T) string {
 			_, _ = io.WriteString(w, `{"models":[{"name":"org/model-a:latest"}]}`)
 		case "/v1/chat/completions":
 			_, _ = io.WriteString(w, `{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"PONG"}}]}`)
-		case "/metrics":
+		case "/metrics", "/v1/metrics":
 			_, _ = io.WriteString(w, "vllm:num_requests_running 1\nsglang:num_running_reqs 1\nllamacpp:requests_processing 1\n")
 		default:
 			http.NotFound(w, r)
@@ -183,14 +183,16 @@ func (b *keyedBackend) start(t *testing.T) string {
 func TestBackendKey_Engines(t *testing.T) {
 	const key = "sk-backend"
 	engines := []struct {
-		engine    agent.Engine
-		readyPath string
-		modelPath string
+		engine      agent.Engine
+		readyPath   string
+		modelPath   string
+		metricsPath string
 	}{
-		{&agent.VLLMEngine{}, "/health", "/v1/models"},
-		{&agent.SGLangEngine{}, "/health", "/v1/models"},
-		{&agent.LlamaCPPEngine{}, "/health", "/v1/models"},
-		{&agent.OllamaEngine{}, "/api/tags", "/api/tags"},
+		{&agent.VLLMEngine{}, "/health", "/v1/models", "/metrics"},
+		{&agent.SGLangEngine{}, "/health", "/v1/models", "/metrics"},
+		{&agent.LlamaCPPEngine{}, "/health", "/v1/models", "/metrics"},
+		{&agent.OllamaEngine{}, "/api/tags", "/api/tags", ""},
+		{&agent.NIMEngine{}, "/v1/health/ready", "/v1/models", "/v1/metrics"},
 	}
 	chat := domain.ChatRequest{RawBytes: []byte(`{"model":"org/model-a","messages":[{"role":"user","content":"hi"}]}`)}
 	for _, tc := range engines {
@@ -223,7 +225,7 @@ func TestBackendKey_Engines(t *testing.T) {
 				if _, err := mp.ScrapeMetrics(ctx, url, client); err != nil {
 					t.Fatalf("ScrapeMetrics: %v", err)
 				}
-				paths = append(paths, "/metrics")
+				paths = append(paths, tc.metricsPath)
 			}
 
 			be.mu.Lock()
