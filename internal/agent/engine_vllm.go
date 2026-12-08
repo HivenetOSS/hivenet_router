@@ -558,7 +558,7 @@ func histogramAvg(vals map[string]float64, sumName, countName string) *float64 {
 }
 
 func (e *VLLMEngine) ForwardChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, req domain.ChatRequest, options ...EngineOption) ([]byte, http.Header, error) {
-	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes, e.Name(), options...)
+	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes.Bytes(), e.Name(), options...)
 }
 
 // MessageStartToken implements messageStartProber with vLLM's /tokenize.

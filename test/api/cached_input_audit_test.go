@@ -32,7 +32,7 @@ func TestChatAudit_CachedInput(t *testing.T) {
 	}
 	nonStream := func(u domain.Usage) func(*domain.PendingRequest) *domain.ChatResponse {
 		return func(*domain.PendingRequest) *domain.ChatResponse {
-			return &domain.ChatResponse{RawBytes: []byte(`{}`), Usage: u}
+			return &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{}`)), Usage: u}
 		}
 	}
 	for _, tc := range []struct {

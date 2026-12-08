@@ -992,9 +992,11 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 		))
 		return
 	}
-	chatReq.RawBytes = rawBytes
+	chatReq.RawBytes = domain.NewContent(rawBytes)
 	var pr *prefixRequest
-	chatReq.RawBytes, pr = a.preparePrefix(prefixHeader, &chatReq)
+	var prepared []byte
+	prepared, pr = a.preparePrefix(prefixHeader, &chatReq)
+	chatReq.RawBytes = domain.NewContent(prepared)
 
 	// Record request attributes on the span.
 	span.SetAttributes(
@@ -1018,9 +1020,9 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 			}))
 		}
 		err := forwardStreamingResponse(ctx, w, a.cfg.BackendURL, a.httpClient,
-			chatReq.RawBytes, a.engine.Name(), opts...)
+			chatReq.RawBytes.Bytes(), a.engine.Name(), opts...)
 		if err == nil {
-			a.served(pr, chatReq.RawBytes)
+			a.served(pr, chatReq.RawBytes.Bytes())
 		}
 		span.SetAttributes(attribute.Float64("duration_ms", float64(time.Since(start).Milliseconds())))
 		if err != nil {
@@ -1029,7 +1031,7 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 			var be *BackendError
 			if errors.As(err, &be) {
 				span.SetAttributes(attribute.Int("backend.status_code", be.HTTPStatus))
-				writeErrorJSON(w, classifyBackendHTTPStatus(be.HTTPStatus, be.Body))
+				writeErrorJSON(w, classifyBackendHTTPStatus(be.HTTPStatus, be.Body.Bytes()))
 			} else {
 				writeErrorJSON(w, domain.NewRouterError(
 					domain.ErrCodeBackendUnavailable,
@@ -1054,7 +1056,7 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 			// Propagate as-is so the router receives the correct error code and message.
 		} else if errors.As(err, &be) {
 			span.SetAttributes(attribute.Int("backend.status_code", be.HTTPStatus))
-			routerErr = classifyBackendHTTPStatus(be.HTTPStatus, be.Body)
+			routerErr = classifyBackendHTTPStatus(be.HTTPStatus, be.Body.Bytes())
 		} else {
 			// Transport-level failure (connection refused, context cancelled, etc.)
 			routerErr = domain.NewRouterError(
@@ -1074,7 +1076,7 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, domain.NewRouterError(domain.ErrCodeBackendUnavailable, "malformed backend response", domain.SourceBackend))
 			return
 		}
-		a.served(pr, chatReq.RawBytes)
+		a.served(pr, chatReq.RawBytes.Bytes())
 	}
 
 	inferenceMs := float64(time.Since(start).Milliseconds())

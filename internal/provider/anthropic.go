@@ -114,7 +114,7 @@ func (p *anthropicProvider) Complete(ctx context.Context, req *domain.ChatReques
 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, &HTTPError{Provider: "anthropic", Status: resp.StatusCode, Body: string(errBody)}
+		return nil, &HTTPError{Provider: "anthropic", Status: resp.StatusCode, Body: domain.NewText(string(errBody))}
 	}
 
 	var anthropicResp anthropicResponse
@@ -211,3 +211,12 @@ func (p *anthropicProvider) translateResponse(resp *anthropicResponse) (*domain.
 		ProcessedBy: "provider:anthropic",
 	}, nil
 }
+
+// Customer content: printed with fmt, these show their type name only
+// (domain.FormatRedacted); their JSON is unchanged.
+func (anthropicRequest) Format(f fmt.State, _ rune)  { domain.FormatRedacted(f, "anthropicRequest") }
+func (anthropicRequest) String() string              { return domain.RedactedStruct("anthropicRequest") }
+func (anthropicMessage) Format(f fmt.State, _ rune)  { domain.FormatRedacted(f, "anthropicMessage") }
+func (anthropicMessage) String() string              { return domain.RedactedStruct("anthropicMessage") }
+func (anthropicResponse) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "anthropicResponse") }
+func (anthropicResponse) String() string             { return domain.RedactedStruct("anthropicResponse") }

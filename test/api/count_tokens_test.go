@@ -81,7 +81,7 @@ func TestCountTokens_SkipsAdmissionGates(t *testing.T) {
 		if sumW, count := ctrl.Occupancy("m"); sumW != 0 || count != 0 {
 			t.Errorf("count_tokens must hold no occupancy reservation; got sumW=%d count=%d", sumW, count)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"input_tokens":123}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"input_tokens":123}`))}
 	case <-time.After(time.Second):
 		t.Fatal("count_tokens request was not enqueued — an admission gate rejected it")
 	}
@@ -119,7 +119,7 @@ func TestCountTokens_SkipsDailyBudget(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"input_tokens":123}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"input_tokens":123}`))}
 	case <-time.After(time.Second):
 		t.Fatal("count_tokens request was not enqueued — the daily budget rejected it")
 	}

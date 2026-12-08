@@ -122,7 +122,7 @@ func (e *LlamaCPPEngine) ScrapeMetrics(ctx context.Context, baseURL string, http
 }
 
 func (e *LlamaCPPEngine) ForwardChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, req domain.ChatRequest, options ...EngineOption) ([]byte, http.Header, error) {
-	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes, e.Name(), options...)
+	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes.Bytes(), e.Name(), options...)
 }
 
 // llamaRender renders messages through llama.cpp's /apply-template, then

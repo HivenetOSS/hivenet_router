@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"hivenet_router/internal/domain"
 	"hivenet_router/internal/provider"
 )
 
@@ -37,7 +38,7 @@ func TestProviderFallback_NeverSendsCacheSalt(t *testing.T) {
 				t.Fatal(err)
 			}
 			req := chatReq("m", userMsg("hello"))
-			req.RawBytes = []byte(`{"model":"m","cache_salt":"tenant-salt","messages":[{"role":"user","content":"hello"}]}`)
+			req.RawBytes = domain.NewContent([]byte(`{"model":"m","cache_salt":"tenant-salt","messages":[{"role":"user","content":"hello"}]}`))
 			if _, err := p.Complete(context.Background(), req, "x"); err != nil {
 				t.Fatalf("Complete: %v", err)
 			}

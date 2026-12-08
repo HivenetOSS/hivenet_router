@@ -77,7 +77,7 @@ func startEchoErrorBackend(t *testing.T, models ...string) *httptest.Server {
 			fmt.Fprintf(w, `{"object":"error","message":%s,"type":"BadRequestError"}`, quoted)
 		}
 	}
-	for _, p := range []string{"/v1/chat/completions", "/v1/messages", "/v1/embeddings"} {
+	for _, p := range []string{"/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/embeddings", "/v1/rerank"} {
 		mux.HandleFunc(p, fail)
 	}
 	srv := httptest.NewServer(mux)
@@ -87,7 +87,8 @@ func startEchoErrorBackend(t *testing.T, models ...string) *httptest.Server {
 
 // sendEchoedErrors sends, as tenant-a, requests the echo backend answers with
 // the prompt in an error body: retried 5xx (500 and 502) on chat, streaming
-// chat and /v1/messages, a 500 on embeddings and a 400 on chat. It returns
+// chat and /v1/messages, a 500 on embeddings and rerank, and a 400 on chat,
+// rerank and count_tokens. It returns
 // the bodies the client got.
 func sendEchoedErrors(t *testing.T, base string) []string {
 	t.Helper()
@@ -103,6 +104,9 @@ func sendEchoedErrors(t *testing.T, base string) []string {
 		{"/v1/messages", fmt.Sprintf(`{"model":"chat-echo","max_tokens":5,"messages":[{"role":"user","content":"%s status-500"}]}`, errCanary)},
 		{"/v1/messages", fmt.Sprintf(`{"model":"chat-echo","max_tokens":5,"messages":[{"role":"user","content":"%s status-502"}]}`, errCanary)},
 		{"/v1/embeddings", fmt.Sprintf(`{"model":"embed-echo","input":"%s status-500"}`, errCanary)},
+		{"/v1/rerank", fmt.Sprintf(`{"model":"rerank-echo","query":"%s status-500","documents":["d"]}`, errCanary)},
+		{"/v1/rerank", fmt.Sprintf(`{"model":"rerank-echo","query":"%s status-400","documents":["d"]}`, errCanary)},
+		{"/v1/messages/count_tokens", fmt.Sprintf(`{"model":"chat-echo","messages":[{"role":"user","content":"%s status-400"}]}`, errCanary)},
 		// Error bodies nesting the message as the router's envelope does:
 		// retried (500) and not (a known code), on messages and embeddings.
 		{"/v1/messages", fmt.Sprintf(`{"model":"chat-echo","max_tokens":5,"messages":[{"role":"user","content":"%s status-500 shape-anthropic"}]}`, errCanary)},
@@ -138,15 +142,16 @@ func sendEchoedErrors(t *testing.T, base string) []string {
 	return got
 }
 
-// startEchoErrorStack starts a router with one chat and one embedding agent
-// on the echo backend.
+// startEchoErrorStack starts a router with one chat, one embedding and one
+// rerank agent on the echo backend.
 func startEchoErrorStack(t *testing.T) string {
 	t.Helper()
 	base, rcfg := startRouterWith(t, routerOpts{AuthYAML: isoAuthYAML, AdminKey: isoAdminKey})
-	backend := startEchoErrorBackend(t, "chat-echo", "embed-echo")
+	backend := startEchoErrorBackend(t, "chat-echo", "embed-echo", "rerank-echo")
 	startEngineAgent(t, rcfg, backend.URL, &agent.VLLMEngine{}, "chat-echo", domain.CapabilityLLM)
 	startEngineAgent(t, rcfg, backend.URL, &agent.VLLMEngine{}, "embed-echo", domain.CapabilityEmbedding)
-	for _, m := range []string{"chat-echo", "embed-echo"} {
+	startEngineAgent(t, rcfg, backend.URL, &agent.VLLMEngine{}, "rerank-echo", domain.CapabilityReranker)
+	for _, m := range []string{"chat-echo", "embed-echo", "rerank-echo"} {
 		waitFor(t, 30*time.Second, m+" registered and healthy", func() bool { return modelHealthyAs(base, isoKeyA, m) })
 	}
 	return base

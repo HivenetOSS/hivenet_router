@@ -52,7 +52,7 @@ func TestPassthrough_BudgetRefusalSaysWhy(t *testing.T) {
 		if w.Code != http.StatusTooManyRequests || env.Error == nil || env.Error.Code != domain.ErrCodeTokenLimitExceeded {
 			t.Fatalf("%v: status %d body %s, want 429 token_limit_exceeded", tc.why, w.Code, w.Body)
 		}
-		if env.Error.Message != tc.message {
+		if env.Error.Message.Reveal() != tc.message {
 			t.Errorf("%v: message %q, want %q", tc.why, env.Error.Message, tc.message)
 		}
 		header := w.Header().Get("Retry-After")

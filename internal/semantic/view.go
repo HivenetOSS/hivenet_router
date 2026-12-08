@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"strings"
 
+	"hivenet_router/internal/domain"
 	"hivenet_router/internal/jsonbody"
 )
 
@@ -315,3 +316,18 @@ func wantsReasoning(r rawRequest) bool {
 	}
 	return false
 }
+
+// Customer content: printed with fmt, these show their type name only
+// (domain.FormatRedacted); their JSON is unchanged.
+func (Message) Format(f fmt.State, _ rune)       { domain.FormatRedacted(f, "Message") }
+func (Message) String() string                   { return domain.RedactedStruct("Message") }
+func (RequestView) Format(f fmt.State, _ rune)   { domain.FormatRedacted(f, "RequestView") }
+func (RequestView) String() string               { return domain.RedactedStruct("RequestView") }
+func (rawRequest) Format(f fmt.State, _ rune)    { domain.FormatRedacted(f, "rawRequest") }
+func (rawRequest) String() string                { return domain.RedactedStruct("rawRequest") }
+func (rawMessage) Format(f fmt.State, _ rune)    { domain.FormatRedacted(f, "rawMessage") }
+func (rawMessage) String() string                { return domain.RedactedStruct("rawMessage") }
+func (rawPart) Format(f fmt.State, _ rune)       { domain.FormatRedacted(f, "rawPart") }
+func (rawPart) String() string                   { return domain.RedactedStruct("rawPart") }
+func (parsedContent) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "parsedContent") }
+func (parsedContent) String() string             { return domain.RedactedStruct("parsedContent") }

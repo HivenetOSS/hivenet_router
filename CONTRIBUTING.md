@@ -47,6 +47,25 @@ prefer table-driven cases with a short doc comment explaining the scenario.
 - Match the surrounding code: naming, comment density, and idioms.
 - Keep changes focused; unrelated refactors belong in a separate PR.
 
+### Customer content stays out of logs
+
+Prompts, completions, request and response bodies and backend error messages
+must never reach a log line, an error message or a span. The type system
+enforces it:
+
+- Hold them in `domain.Content` (bytes) or `domain.Text` (string). Every `fmt`
+  verb prints them as `[redacted N bytes]`; call `.Bytes()` / `.Reveal()` only
+  where the content is forwarded or returned to the client. Their JSON is the
+  wire format and keeps the content.
+- A struct that carries content in plain fields (decoded messages, parts)
+  gets a redacting `Format` method (`domain.FormatRedacted`).
+- Log printf-style (`Debugf`, `Infof`, ...), never with structured fields
+  (`zap.Any`, `Infow`, `log/slog`): those encode values as JSON.
+
+`TestContentGuard` and `TestContentGuard_PrintfLogsOnly`
+(`internal/domain/content_guard_test.go`) fail on a new plain content field or
+a structured log call.
+
 ### Regenerating protobuf
 
 The gRPC/protobuf Go files in `proto/` are generated — **edit `proto/auth.proto`, not

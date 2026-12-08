@@ -126,7 +126,7 @@ func TestB4_ITPMChargesBackendPromptTokens(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{}`),
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{}`)),
 			Usage: domain.Usage{PromptTokens: 95, CompletionTokens: 1, TotalTokens: 96}}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
@@ -213,7 +213,7 @@ func runAndRespond(t *testing.T, h *api.Handlers, c *gin.Context, q chan *domain
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
