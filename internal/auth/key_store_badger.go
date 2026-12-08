@@ -31,8 +31,11 @@ import (
 //	keyStore:v1:g<gen>:key:<id>          → MAC ‖ JSON keyStoreEntry
 //
 // One record per key keeps Upsert/Delete O(1) in registry size: a single
-// small transaction writes that key's record plus the meta record. ReplaceAll
-// writes a whole new generation with a WriteBatch (not bounded by badger's
+// small transaction writes that key's record plus the meta record. An
+// owner-scoped change (multi-tenant replace of one owner, owner reconcile)
+// is one transaction too (Apply), sized by that owner's changed keys; when it
+// does not fit one transaction the provider falls back to ReplaceAll.
+// ReplaceAll writes a whole new generation with a WriteBatch (not bounded by badger's
 // per-transaction size limit), flips meta.gen to it in one transaction, then
 // deletes the previous generation. A crash before the flip leaves meta on the
 // previous generation; orphaned generations are removed on the next Load.
@@ -79,10 +82,15 @@ type keyStoreMeta struct {
 	// key-sync service (zero = never). Incremental writes keep it, so the
 	// max age can be applied to the older of SavedAt and ConfirmedAt.
 	ConfirmedAt time.Time `json:"confirmed_at"`
-	// OwnerVersions holds the per-owner versions of a registry that keeps
-	// them (multi-tenant). Omitted when empty, so a single-tenant store reads
-	// and writes the same bytes as before; an older router ignores the field.
-	OwnerVersions map[string]string `json:"owner_versions,omitempty"`
+	// The per-owner state of a registry that keeps one version per owner
+	// (multi-tenant; see OwnerState): PerOwner marks it, OwnerVersions and
+	// OwnerConfirmedAt hold each owner's last version and last replace from
+	// key-sync. All omitted on a single-tenant router, so its store reads and
+	// writes the same bytes as before they existed; an older router ignores
+	// them (additive fields, no schema bump).
+	PerOwner         bool                 `json:"per_owner,omitempty"`
+	OwnerVersions    map[string]string    `json:"owner_versions,omitempty"`
+	OwnerConfirmedAt map[string]time.Time `json:"owner_confirmed_at,omitempty"`
 }
 
 // keyStoreEntry is the explicit on-disk shape of a registry entry. The wire
@@ -155,23 +163,19 @@ type BadgerKeyStore struct {
 	// sealKey encrypts the credentials inside a record (AES-256-GCM).
 	sealKey []byte
 
-	mu          sync.Mutex // guards gen/confirmedAt/ownerVersions; callers are already serialized, this is belt-and-braces
+	mu          sync.Mutex // guards gen/confirmedAt/owners; callers are already serialized, this is belt-and-braces
 	gen         uint64     // live generation (0 = nothing written yet)
 	confirmedAt time.Time  // meta.ConfirmedAt of the live generation
-	// ownerVersions is what the next meta record carries (see
-	// OwnerVersionStore); nil without per-owner versions.
-	ownerVersions map[string]string
+	// owners is the per-owner state the next meta record carries (see
+	// OwnerVersionStore); zero without per-owner versions.
+	owners OwnerState
 }
 
-// SetOwnerVersions implements OwnerVersionStore: every following write
-// records owners in its meta record.
-func (b *BadgerKeyStore) SetOwnerVersions(owners map[string]string) {
-	cp := make(map[string]string, len(owners))
-	for o, v := range owners {
-		cp[o] = v
-	}
+// SetOwnerState implements OwnerVersionStore: every following write records
+// st in its meta record. The store takes ownership of st's maps.
+func (b *BadgerKeyStore) SetOwnerState(st OwnerState) {
 	b.mu.Lock()
-	b.ownerVersions = cp
+	b.owners = st
 	b.mu.Unlock()
 }
 
@@ -248,11 +252,13 @@ func (b *BadgerKeyStore) open(key, val []byte) ([]byte, error) {
 }
 
 func (b *BadgerKeyStore) metaFor(gen uint64, version string, savedAt, confirmedAt time.Time) keyStoreMeta {
-	var owners map[string]string
-	if len(b.ownerVersions) > 0 {
-		owners = b.ownerVersions
+	m := keyStoreMeta{Schema: keyStoreSchema, Gen: gen, Version: version, SavedAt: savedAt.UTC(), ConfirmedAt: confirmedAt.UTC()}
+	if b.owners.PerOwner {
+		m.PerOwner = true
+		m.OwnerVersions = b.owners.Versions
+		m.OwnerConfirmedAt = b.owners.ConfirmedAt
 	}
-	return keyStoreMeta{Schema: keyStoreSchema, Gen: gen, Version: version, SavedAt: savedAt.UTC(), ConfirmedAt: confirmedAt.UTC(), OwnerVersions: owners}
+	return m
 }
 
 func (b *BadgerKeyStore) sealMeta(meta keyStoreMeta) ([]byte, error) {
@@ -330,8 +336,9 @@ func (b *BadgerKeyStore) Load() (*PersistedRegistry, error) {
 			}
 			return unusable(fmt.Sprintf("snapshot schema %d is older than this router's %d", meta.Schema, keyStoreSchema))
 		}
-		b.gen, b.confirmedAt, b.ownerVersions = meta.Gen, meta.ConfirmedAt, meta.OwnerVersions
-		out = &PersistedRegistry{Version: meta.Version, OwnerVersions: meta.OwnerVersions, SavedAt: meta.SavedAt, ConfirmedAt: meta.ConfirmedAt}
+		owners := OwnerState{PerOwner: meta.PerOwner, Versions: meta.OwnerVersions, ConfirmedAt: meta.OwnerConfirmedAt}
+		b.gen, b.confirmedAt, b.owners = meta.Gen, meta.ConfirmedAt, owners
+		out = &PersistedRegistry{Version: meta.Version, Owners: owners, SavedAt: meta.SavedAt, ConfirmedAt: meta.ConfirmedAt}
 
 		live := []byte(genPrefix(meta.Gen))
 		it := txn.NewIterator(badger.IteratorOptions{PrefetchValues: true, PrefetchSize: 256, Prefix: []byte(keyStoreGenPrefix)})
@@ -459,12 +466,64 @@ func (b *BadgerKeyStore) ReplaceAll(version string, entries []DynamicKeyEntry, s
 func (b *BadgerKeyStore) Reset(savedAt time.Time) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	prev, prevOwners := b.confirmedAt, b.ownerVersions
-	b.confirmedAt, b.ownerVersions = time.Time{}, nil
+	prev, prevOwners := b.confirmedAt, b.owners
+	b.confirmedAt, b.owners = time.Time{}, OwnerState{}
 	if err := b.writeGenerationLocked("", nil, savedAt, time.Time{}); err != nil {
-		b.confirmedAt, b.ownerVersions = prev, prevOwners
+		b.confirmedAt, b.owners = prev, prevOwners
 		return err
 	}
+	return nil
+}
+
+// Apply implements KeyStoreBatch: one transaction deleting del's records,
+// writing put's and the meta record (version, saved_at and, when non-zero,
+// confirmed_at), so an owner-scoped change is all-or-nothing on disk without
+// rewriting a whole generation. A change too large for one badger
+// transaction returns ErrKeyStoreBatchTooLarge with nothing written.
+func (b *BadgerKeyStore) Apply(version string, put []DynamicKeyEntry, del []string, savedAt, confirmedAt time.Time) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.gen == 0 {
+		// Nothing written yet: start generation 1 with put, as Upsert does.
+		return b.writeGenerationLocked(version, put, savedAt, confirmedAt)
+	}
+	conf := b.confirmedAt
+	if !confirmedAt.IsZero() {
+		conf = confirmedAt
+	}
+	mv, err := b.sealMeta(b.metaFor(b.gen, version, savedAt, conf))
+	if err != nil {
+		return err
+	}
+	txn := b.db.NewTransaction(true)
+	defer txn.Discard()
+	tooBig := func(err error) error {
+		if errors.Is(err, badger.ErrTxnTooBig) {
+			return ErrKeyStoreBatchTooLarge
+		}
+		return fmt.Errorf("key store: apply: %w", err)
+	}
+	for _, id := range del {
+		if err := txn.Delete(recordKey(b.gen, id)); err != nil {
+			return tooBig(err)
+		}
+	}
+	for _, e := range put {
+		k, v, err := b.sealEntry(b.gen, e)
+		if err != nil {
+			return err
+		}
+		if err := txn.Set(k, v); err != nil {
+			return tooBig(err)
+		}
+	}
+	if err := txn.Set([]byte(keyStoreMetaKey), mv); err != nil {
+		return tooBig(err)
+	}
+	if err := txn.Commit(); err != nil {
+		return tooBig(err)
+	}
+	b.confirmedAt = conf
 	return nil
 }
 

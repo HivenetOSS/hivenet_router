@@ -362,12 +362,14 @@ func (s *Server) registerRoutes() {
 		// DELETE /admin/api-keys/:id          — revoke an API key (dynamic mode)
 		// POST /admin/api-keys/replace        — atomically replace the entire key registry (dynamic mode)
 		// GET  /admin/api-keys/version        — current registry version and key count (dynamic mode)
+		// POST /admin/api-keys/owners         — remove the keys of owners not in the live list (dynamic, multi-tenant)
 		admin.GET("/api-keys", s.handlers.ListAPIKeys)
 		admin.GET("/api-keys/:id", s.handlers.GetAPIKey)
 		admin.PUT("/api-keys/:id", s.handlers.UpsertAPIKey)
 		admin.DELETE("/api-keys/:id", s.handlers.DeleteAPIKey)
 		admin.POST("/api-keys/replace", s.handlers.ReplaceAPIKeys)
 		admin.GET("/api-keys/version", s.handlers.GetAPIKeyVersion)
+		admin.POST("/api-keys/owners", s.handlers.ReconcileAPIKeyOwners)
 
 		// GET  /admin/sibling-map — this site's ID and the current sibling map
 		// POST /admin/sibling-map — replace the sibling map (versioned; 409 if older)

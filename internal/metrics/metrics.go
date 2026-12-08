@@ -2073,7 +2073,7 @@ func (m *RouterMetrics) RegisterKeyStore(sample func() KeyStoreSample) {
 		}, func() float64 { return sample().RestoredSnapshotAge.Seconds() }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "hivenet_keystore_confirmed",
-			Help: "1 once the upstream key-sync service has sent a full replace since startup.",
+			Help: "1 once the upstream key-sync service has sent a full replace since startup (multi-tenant: a replace, and every owner restored with keys replaced since).",
 		}, func() float64 { return b(sample().Confirmed) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "hivenet_keystore_skipped_entries_total",

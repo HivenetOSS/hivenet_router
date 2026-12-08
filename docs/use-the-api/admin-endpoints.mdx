@@ -37,6 +37,7 @@ Use these endpoints to inspect agents, models, storage, and routing state; updat
 | `DELETE` | `/admin/api-keys/{id}` | Revoke a dynamic key |
 | `POST` | `/admin/api-keys/replace` | Replace the dynamic key registry |
 | `GET` | `/admin/api-keys/version` | Read the registry version and key count |
+| `POST` | `/admin/api-keys/owners` | Remove the keys of every owner not in the live owner list (`--multi-tenant` only) |
 | `GET` | `/admin/sibling-map` | Read this router’s site ID and the sibling map (cross-site redirect only; see [Cross-site redirect](/routing/cross-site-redirect)) |
 | `POST` | `/admin/sibling-map` | Replace the sibling map: `409` for a lower version, `400` for an invalid map or a site URL outside `--redirect-allowed-domains` (cross-site redirect only) |
 
@@ -760,7 +761,7 @@ With the persistent key store enabled, a mutation that is applied in memory but 
 
 A version lower than the registry's current version returns HTTP `409` with `current_version` on every mutating endpoint, including `POST /admin/api-keys/replace`.
 
-On a `--multi-tenant` router the version is kept per owner: `POST /admin/api-keys/replace`, `DELETE /admin/api-keys/{id}` and `GET /admin/api-keys/version` take `?owner=<owner>`, the replace and the delete require it, and a write naming another owner than the key's answers `409`. See [One version per owner](/security/api-keys#one-version-per-owner-multi-tenant).
+On a `--multi-tenant` router the version is kept per owner: `POST /admin/api-keys/replace` and `DELETE /admin/api-keys/{id}` require `?owner=<owner>`, `GET /admin/api-keys/version` accepts it, and a write that would take a key (its `id` or its `key_hash`) registered to another owner answers `409`. `POST /admin/api-keys/owners` removes the owners that no longer exist upstream. See [One version per owner](/security/api-keys#one-version-per-owner-multi-tenant) for the full `?owner=` rule in both modes.
 
 When dynamic mode is not active, these endpoints return HTTP `501`:
 
@@ -948,9 +949,11 @@ Response:
 }
 ```
 
-The `version` query parameter is required.
+The `version` query parameter is required. On a `--multi-tenant` router `owner` is required too (`&owner=acme-corp`); a single-tenant router ignores it.
 
 Deletion is idempotent. It returns HTTP `200` when the ID does not exist, provided the version is accepted.
+
+A delete leaves no per-key tombstone, only the version. An upsert of the same key at the **same** version is accepted as a replay and brings the key back: never reuse one revision for a delete and an upsert of the same key.
 
 ### Replace the registry
 
@@ -1010,6 +1013,47 @@ The operation:
 
 Use a current or newer registry version. A lexically lower version is rejected.
 
+On a `--multi-tenant` router the replace is for one owner: `POST /admin/api-keys/replace?owner=acme-corp` swaps that owner's keys only, and every entry must belong to it. A replace without `?owner=` is refused there with `400`, and a single-tenant router refuses `?owner=` with `400`. Neither refusal is counted in `hivenet_api_key_push_rejected_total`, which counts invalid entries only.
+
+### Remove owners that no longer exist
+
+```text
+POST /admin/api-keys/owners
+```
+
+`--multi-tenant` only. The body lists **every** live owner upstream. The router removes every key of every other owner, with that owner's version and confirmation state. Call it after each full sync cycle so that an owner deleted upstream, or one whose delete was lost, does not keep its keys forever.
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $HIVENET_ROUTER_ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"owners": ["acme-corp", "globex"]}' \
+  http://localhost:8080/admin/api-keys/owners
+```
+
+Response:
+
+```json
+{
+  "ok": true,
+  "removed_owners": [
+    { "owner": "initech", "keys": 2 }
+  ],
+  "removed_keys": 2
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `owners` (request) | The complete list of live owners. Each must pass the owner [identifier rules](/security/api-keys) |
+| `allow_empty` (request) | Must be `true` for an empty `owners` list, which removes every owner's keys. Guards against a push that lost its list |
+| `removed_owners` | Each removed owner and how many keys it had (`0` for an owner that only had a version left) |
+| `removed_keys` | Total keys removed |
+
+The endpoint answers `400` on a single-tenant router, for an invalid owner, and for an empty list without `"allow_empty": true`. Each removed owner is logged as a warning. With the persistent key store the removal is saved like any other write, and a failed save answers `503` with `"applied": true`. An owner removed here and later pushed again starts with no version, like a new owner: any version is accepted.
+
+Build the list from the same source as the replaces, after the cycle. An owner created after the list was taken and pushed before this call loses its keys until its next replace.
+
 ### Read the registry version
 
 ```text
@@ -1038,14 +1082,17 @@ Response:
 }
 ```
 
+On a `--multi-tenant` router the response without `?owner=` also has `unconfirmed_owners`.
+
 | Field | Meaning |
 | --- | --- |
 | `version`, `count` | The registry version and key count; with `?owner=<owner>`, that owner's version and key count |
-| `per_owner` | The router keeps one version per owner (`--multi-tenant`); `version` is then empty unless `?owner=` is given |
+| `per_owner` | The router keeps one version per owner (`--multi-tenant`); `version` is then empty unless `?owner=` is given. An owner with no version of its own reports an empty `version` |
 | `persistent` | The persistent key store is enabled and in use |
 | `degraded` | The key store is configured but could not be opened or read; the registry runs memory-only |
 | `restored` | The registry was warm-started from the key store at startup |
-| `confirmed` | A full `POST /admin/api-keys/replace` (on a `--multi-tenant` router, a replace for any owner) has been applied since startup |
+| `confirmed` | A full `POST /admin/api-keys/replace` has been applied since startup. On a `--multi-tenant` router: with `?owner=`, a replace for that owner has been applied since startup; without it, a replace has been applied since startup and every owner restored with keys from the key store has been replaced since (or has no keys left) |
+| `unconfirmed_owners` | `--multi-tenant` only, without `?owner=`: owners restored with keys from the key store that still have them and have not been replaced since startup |
 | `dirty` | The last key-store write failed; a background retry is pending |
 
 ### List registry entries
@@ -1148,6 +1195,7 @@ Administration write endpoints use fixed route-specific limits. They are separat
 | `PUT /admin/policy/models/{name}` | 1 MiB (`1048576` bytes) |
 | `PUT /admin/api-keys/{id}` | 1 MiB (`1048576` bytes) |
 | `POST /admin/api-keys/replace` | 16 MiB (`16777216` bytes) |
+| `POST /admin/api-keys/owners` | 16 MiB (`16777216` bytes) |
 
 When a body exceeds its route limit, the current handler returns HTTP `400` with a simple `{"error":"..."}` response rather than the structured `/v1/*` error envelope.
 
