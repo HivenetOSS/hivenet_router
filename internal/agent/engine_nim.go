@@ -109,7 +109,7 @@ func (e *NIMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClien
 		return nil, fmt.Errorf("nim ScrapeMetrics: read /v1/metrics: %w", err)
 	}
 
-	if !bytes.Contains(body, []byte("vllm:")) {
+	if !hasVLLMMetricsSample(body) {
 		e.unsupportedOnce.Do(func() {
 			log.Debugf("nim metrics: /v1/metrics carries no vllm: series (container is not the vLLM profile); routing metrics unavailable")
 		})
@@ -117,4 +117,22 @@ func (e *NIMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClien
 	}
 
 	return parseVLLMMetricsBody(bytes.NewReader(body))
+}
+
+func hasVLLMMetricsSample(body []byte) bool {
+	for _, line := range bytes.Split(body, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] == '#' {
+			continue
+		}
+
+		metricName := line
+		if i := bytes.IndexAny(line, "{ \t"); i >= 0 {
+			metricName = line[:i]
+		}
+		if bytes.HasPrefix(metricName, []byte("vllm:")) {
+			return true
+		}
+	}
+	return false
 }

@@ -449,23 +449,42 @@ func TestNIMRouterAgentEndToEnd(t *testing.T) {
 		}
 		var dataLines int
 		var sawDone bool
+		var content strings.Builder
 		scanner := bufio.NewScanner(resp.Body)
 		for scanner.Scan() {
 			line := scanner.Text()
 			if !strings.HasPrefix(line, "data: ") {
 				continue
 			}
-			if strings.TrimPrefix(line, "data: ") == "[DONE]" {
+			payload := strings.TrimPrefix(line, "data: ")
+			if payload == "[DONE]" {
 				sawDone = true
 				break
 			}
 			dataLines++
+
+			var chunk struct {
+				Choices []struct {
+					Delta struct {
+						Content string `json:"content"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+				t.Fatalf("decode SSE data chunk: %v; data: %s", err, payload)
+			}
+			for _, choice := range chunk.Choices {
+				content.WriteString(choice.Delta.Content)
+			}
 		}
 		if dataLines == 0 {
 			t.Fatal("no SSE data chunks received")
 		}
 		if !sawDone {
 			t.Fatal("stream ended without [DONE]")
+		}
+		if got := content.String(); got != "PONG" {
+			t.Errorf("stream content = %q, want PONG", got)
 		}
 	})
 }
