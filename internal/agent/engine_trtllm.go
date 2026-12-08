@@ -64,6 +64,57 @@ func (e *TRTLLMEngine) DiscoverModels(_ context.Context, baseURL string, httpCli
 	return models, nil
 }
 
+// ScrapeMetrics implements MetricsProvider by reading TensorRT-LLM's
+// /prometheus/metrics endpoint. Scrape failures are non-fatal to the agent's
+// heartbeat; the caller logs the error and proceeds without backend metrics.
+func (e *TRTLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClient *http.Client) (*domain.BackendMetrics, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/prometheus/metrics", nil)
+	if err != nil {
+		return nil, fmt.Errorf("trtllm ScrapeMetrics: build request: %w", err)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("trtllm ScrapeMetrics: GET /prometheus/metrics: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("trtllm ScrapeMetrics: /prometheus/metrics returned HTTP %d", resp.StatusCode)
+	}
+
+	scalars, buckets, _, sums := parsePrometheusTextFull(resp.Body)
+	m := &domain.BackendMetrics{}
+	m.KVCacheUtilization = metricVal(scalars, "trtllm_kv_cache_utilization")
+	// Multi-rank deployments report one series per rank; capacity uses the first
+	// series for now (single-rank is in scope; add per-rank summing if needed).
+	maxBlocks := metricVal(scalars, "trtllm_kv_cache_max_blocks")
+	tokensPerBlock := metricVal(scalars, "trtllm_kv_cache_tokens_per_block")
+	if maxBlocks != nil && tokensPerBlock != nil {
+		capacity := *maxBlocks * *tokensPerBlock
+		m.KVCapacityTokens = &capacity
+	}
+	m.RunningRequests = metricVal(scalars, "trtllm_num_requests_running")
+	m.WaitingRequests = metricVal(scalars, "trtllm_num_requests_waiting")
+
+	const ttftName = "trtllm_time_to_first_token_seconds"
+	m.AvgTTFTSeconds = histogramAvg(sums, ttftName+"_sum", ttftName+"_count")
+	m.P90TTFTSeconds = histogramQuantile(buckets[ttftName], 0.9)
+	m.TTFTHistogram = bucketsToSnapshot(
+		buckets[ttftName],
+		metricSum(sums, ttftName+"_sum"),
+		metricSum(sums, ttftName+"_count"),
+	)
+
+	m.DecodeTokensTotal = metricVal(scalars, "trtllm_generation_tokens_total")
+	m.DecodeSecondsTotal = metricVal(scalars, "trtllm_request_decode_time_seconds_sum")
+
+	// TRT-LLM has no inter-token histogram, preemption counter, or prefill
+	// counters. Leave those fields nil; engineWindow.apply derives decode step
+	// timing from the cumulative decode seconds per token.
+	return m, nil
+}
+
 func (e *TRTLLMEngine) ForwardChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, req domain.ChatRequest, options ...EngineOption) ([]byte, http.Header, error) {
 	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes, e.Name(), options...)
 }
