@@ -6,6 +6,7 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"sync/atomic"
 	"time"
 )
@@ -65,24 +66,52 @@ type KeyStore interface {
 	Close() error
 }
 
-// OwnerVersionStore is implemented by a KeyStore that persists the per-owner
-// versions of a registry that keeps them (SetPerOwnerVersions). The provider
-// stages the current versions with SetOwnerVersions, under its persistence
-// lock, right before every write; the store records them with that write's
-// meta record. A store without it keeps only the registry-wide version, and a
-// restart then accepts each owner's next push whatever its version.
-type OwnerVersionStore interface {
-	SetOwnerVersions(owners map[string]string)
+// OwnerState is the per-owner state of a registry that keeps one version per
+// owner (SetPerOwnerVersions), as persisted with the meta record.
+type OwnerState struct {
+	// PerOwner marks a snapshot written by a per-owner registry. A
+	// single-tenant registry stages the zero OwnerState, so its meta record
+	// carries none of these fields (the same bytes as before they existed).
+	PerOwner bool
+	// Versions is each owner's last applied version.
+	Versions map[string]string
+	// ConfirmedAt is each owner's last replace from the upstream key-sync
+	// service (an owner missing from it was never confirmed).
+	ConfirmedAt map[string]time.Time
 }
+
+// OwnerVersionStore is implemented by a KeyStore that persists the per-owner
+// state of a registry. The provider stages the current state with
+// SetOwnerState, under its persistence lock, right before every write
+// (the zero OwnerState without per-owner versions, which clears what an
+// earlier per-owner run left); the store records it with that write's meta
+// record and takes ownership of the maps. A store without it keeps only the
+// registry-wide version, and a restart then checks each owner against it.
+type OwnerVersionStore interface {
+	SetOwnerState(OwnerState)
+}
+
+// KeyStoreBatch is implemented by a KeyStore that can apply an owner-scoped
+// change (ReplaceOwner, ReconcileOwners) in one transaction: put and del
+// records plus the meta record. Without it, or when Apply returns
+// ErrKeyStoreBatchTooLarge, the provider rewrites the whole store. A
+// non-zero confirmedAt records a replace from key-sync, as in ReplaceAll.
+type KeyStoreBatch interface {
+	Apply(version string, put []DynamicKeyEntry, del []string, savedAt, confirmedAt time.Time) error
+}
+
+// ErrKeyStoreBatchTooLarge is returned by KeyStoreBatch.Apply when the change
+// does not fit one transaction; nothing was written.
+var ErrKeyStoreBatchTooLarge = errors.New("key store: change too large for one transaction")
 
 // PersistedRegistry is what KeyStore.Load returns.
 type PersistedRegistry struct {
 	Version string
-	// OwnerVersions are the per-owner versions (nil when none were stored).
-	OwnerVersions map[string]string
-	SavedAt       time.Time // last write
-	ConfirmedAt   time.Time // last full replace from upstream key-sync (zero = never)
-	Keys          []PersistedKey
+	// Owners is the per-owner state (zero when none was stored).
+	Owners      OwnerState
+	SavedAt     time.Time // last write
+	ConfirmedAt time.Time // last full replace from upstream key-sync (zero = never); with per-owner versions, the last replace of any owner
+	Keys        []PersistedKey
 	// Unusable, when non-empty, says why the snapshot as a whole cannot be
 	// used (meta integrity failure, corrupt meta, another schema version).
 	// The provider discards it and rewrites the store.
@@ -108,6 +137,14 @@ type KeyStoreLoadOptions struct {
 	// never-confirmed restored set "young" across restarts. 0 disables the
 	// check — only for deployments with no upstream key-sync, where the
 	// snapshot IS the data.
+	//
+	// With per-owner versions the same bound then applies to each owner: the
+	// keys of an owner whose own last replace is older than MaxAge, or that
+	// was never replaced, are dropped (KeyStoreLoadReport.StaleOwners), so an
+	// owner key-sync stopped replacing does not stay young because other
+	// owners are. A snapshot written without per-owner confirmation times
+	// (single-tenant, or an older router) applies the snapshot's to every
+	// owner.
 	MaxAge time.Duration
 	// Admit runs the same cross-config admission check the admin handlers run
 	// on writes (validateKeyAdmission), against the policies in force now. A
@@ -121,9 +158,16 @@ type KeyStoreLoadReport struct {
 	Skipped     int           // records dropped (see SkippedReasons)
 	Discarded   string        // non-empty when the whole snapshot was ignored, with the reason
 	SnapshotAge time.Duration // age of the restored snapshot (from the older of last write / last confirmation)
-	Version     string        // restored registry version
+	Version     string        // restored registry version ("" with per-owner versions)
 	// SkippedReasons maps record ID → why it was skipped.
 	SkippedReasons map[string]string
+	// PerOwner: the registry keeps per-owner versions. Owners is then the
+	// number of owners restored (with keys or a version).
+	PerOwner bool
+	Owners   int
+	// StaleOwners maps each owner whose keys were dropped because its own
+	// last replace is older than MaxAge (or absent) to its number of keys.
+	StaleOwners map[string]int
 }
 
 // KeyStoreStatus is a point-in-time view of persistence and restore state,
@@ -138,8 +182,13 @@ type KeyStoreStatus struct {
 	Restored            bool      // the registry was restored from the store at startup
 	RestoredKeys        int64     // keys installed by that restore
 	RestoredSnapshotAge time.Duration
-	Confirmed           bool   // a ReplaceAll from key-sync has been applied since startup
-	SkippedEntries      uint64 // records dropped at load
+	// Confirmed: a ReplaceAll from key-sync has been applied since startup.
+	// With per-owner versions: a replace has been applied since startup and
+	// every owner restored with keys has been replaced since (or has no keys
+	// left); UnconfirmedOwners counts the restored owners still waiting.
+	Confirmed         bool
+	UnconfirmedOwners int
+	SkippedEntries    uint64 // records dropped at load
 }
 
 // keyStoreState holds the provider's persistence bookkeeping. The atomics are
@@ -215,6 +264,7 @@ func (r *DynamicKeyProvider) DegradeKeyStore(reason string) {
 	r.byID = make(map[string]*DynamicKeyEntry)
 	r.rebuildTenantsLocked()
 	r.version = ""
+	r.unconfirmedOwners = make(map[string]struct{})
 	r.mu.Unlock()
 	r.ks.restored.Store(false)
 	r.ks.restoredKeys.Store(0)
@@ -236,6 +286,7 @@ func (r *DynamicKeyProvider) KeyStoreStatus() KeyStoreStatus {
 		RestoredKeys:        r.ks.restoredKeys.Load(),
 		RestoredSnapshotAge: time.Duration(r.ks.restoredAgeNs.Load()),
 		Confirmed:           r.ks.confirmed.Load(),
+		UnconfirmedOwners:   r.UnconfirmedOwners(),
 		SkippedEntries:      r.ks.skipped.Load(),
 	}
 	if ns := r.ks.lastPersistOK.Load(); ns != 0 {
@@ -289,6 +340,14 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	}
 	if snap.Unusable != "" {
 		return discard(snap.Unusable)
+	}
+	// The snapshot must have been written in this router's versioning mode.
+	// Converting one would need a version for owners the snapshot never
+	// versioned (or one version from many owners' sequences); the store is a
+	// warm-start cache, so it is discarded instead and key-sync's next pushes
+	// bring the keys back.
+	if reason := modeMismatch(snap, r.PerOwnerVersions()); reason != "" {
+		return discard(reason)
 	}
 	ref := snap.SavedAt
 	if !snap.ConfirmedAt.IsZero() && snap.ConfirmedAt.Before(ref) {
@@ -346,15 +405,30 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 		byHash[entry.KeyHash] = &entry
 		byID[entry.ID] = &entry
 	}
+	perOwner := r.PerOwnerVersions()
+	// Owners present in the snapshot, before any owner is dropped.
+	snapOwners := make(map[string]struct{})
+	for _, e := range byID {
+		snapOwners[e.Owner] = struct{}{}
+	}
+	var staleIDs []string
+	if perOwner && opts.MaxAge > 0 && snap.Owners.PerOwner {
+		staleIDs = dropStaleOwners(byID, byHash, snap, now, opts.MaxAge, &rep)
+	}
 	rep.Skipped = len(skipIDs)
 	rep.Restored = len(byID)
-	rep.Version = snap.Version
+	rep.PerOwner = perOwner
+	if !perOwner {
+		rep.Version = snap.Version
+	}
 	if len(skipIDs) > 0 {
 		r.ks.skipped.Add(uint64(len(skipIDs)))
+	}
+	if drop := append(append([]string(nil), skipIDs...), staleIDs...); len(drop) > 0 {
 		// Best-effort cleanup: a record left behind is skipped again next
 		// time, so a failure here is logged by the caller, not fatal.
-		if err := r.store.DeleteRecords(skipIDs); err != nil && r.onPersistError != nil {
-			r.onPersistError(fmt.Errorf("key store: removing %d skipped record(s): %w", len(skipIDs), err))
+		if err := r.store.DeleteRecords(drop); err != nil && r.onPersistError != nil {
+			r.onPersistError(fmt.Errorf("key store: removing %d skipped or stale record(s): %w", len(drop), err))
 		}
 	}
 
@@ -363,14 +437,11 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	r.rebuildTenantsLocked()
 	// The version is restored even when no key survived: otherwise a stale
 	// push below the persisted version would be accepted after a restart.
-	if snap.Version > r.version {
+	// With per-owner versions each owner's comes back the same way.
+	if perOwner {
+		r.restoreOwnersLocked(snap, snapOwners, &rep)
+	} else if snap.Version > r.version {
 		r.version = snap.Version
-	}
-	// Per-owner versions come back the same way, for the same reason.
-	for owner, v := range snap.OwnerVersions {
-		if v > r.ownerVersions[owner] {
-			r.ownerVersions[owner] = v
-		}
 	}
 	r.mu.Unlock()
 
@@ -380,6 +451,96 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	r.ks.confirmed.Store(false)
 	r.ks.lastPersistOK.Store(snap.SavedAt.UnixNano())
 	return rep, nil
+}
+
+// modeMismatch says why snap cannot be restored into a registry with
+// (perOwner) or without per-owner versions, "" when it can. A snapshot is
+// per-owner when its meta record says so, or when it carries per-owner
+// versions without the flag (written by an earlier build). An empty
+// snapshot (no key, no version) fits either mode.
+func modeMismatch(snap *PersistedRegistry, perOwner bool) string {
+	snapPerOwner := snap.Owners.PerOwner || len(snap.Owners.Versions) > 0
+	if snapPerOwner == perOwner {
+		return ""
+	}
+	if !snapPerOwner && len(snap.Keys) == 0 && snap.Version == "" {
+		return ""
+	}
+	if perOwner {
+		return "snapshot was written by a single-tenant router (one registry version), this router keeps one version per owner (--multi-tenant)"
+	}
+	return "snapshot was written by a multi-tenant router (one version per owner), this router is single-tenant"
+}
+
+// dropStaleOwners removes from byID/byHash the keys of every owner whose own
+// last replace (snap.Owners.ConfirmedAt) is absent or, measured like the
+// snapshot (older of it and the last write), older than maxAge. Returns the
+// dropped record IDs and fills rep.StaleOwners.
+func dropStaleOwners(byID, byHash map[string]*DynamicKeyEntry, snap *PersistedRegistry, now time.Time, maxAge time.Duration, rep *KeyStoreLoadReport) []string {
+	stale := make(map[string]bool)
+	var ids []string
+	for id, e := range byID {
+		isStale, seen := stale[e.Owner]
+		if !seen {
+			conf, ok := snap.Owners.ConfirmedAt[e.Owner]
+			ref := snap.SavedAt
+			if ok && conf.Before(ref) {
+				ref = conf
+			}
+			isStale = !ok || now.Sub(ref) > maxAge
+			stale[e.Owner] = isStale
+		}
+		if !isStale {
+			continue
+		}
+		if rep.StaleOwners == nil {
+			rep.StaleOwners = make(map[string]int)
+		}
+		rep.StaleOwners[e.Owner]++
+		ids = append(ids, id)
+		delete(byID, id)
+		if cur, ok := byHash[e.KeyHash]; ok && cur == e {
+			delete(byHash, e.KeyHash)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// restoreOwnersLocked restores the per-owner state of a per-owner registry
+// from a per-owner snapshot (see modeMismatch). Every owner restored with
+// keys starts unconfirmed. Caller holds r.mu for writing.
+func (r *DynamicKeyProvider) restoreOwnersLocked(snap *PersistedRegistry, snapOwners map[string]struct{}, rep *KeyStoreLoadReport) {
+	for o, v := range snap.Owners.Versions {
+		if cur, ok := r.ownerVersions[o]; !ok || v > cur {
+			r.ownerVersions[o] = v
+		}
+	}
+	for o, t := range snap.Owners.ConfirmedAt {
+		if t.After(r.ownerConfirmedAt[o]) {
+			r.ownerConfirmedAt[o] = t
+		}
+	}
+	// A per-owner snapshot without confirmation times (written by an
+	// earlier build, before the per_owner flag) was confirmed as a whole: its
+	// owners carry that time over, so the next restart measures them from it
+	// instead of dropping them as never replaced.
+	if !snap.Owners.PerOwner && !snap.ConfirmedAt.IsZero() {
+		for o := range snapOwners {
+			if snap.ConfirmedAt.After(r.ownerConfirmedAt[o]) {
+				r.ownerConfirmedAt[o] = snap.ConfirmedAt
+			}
+		}
+	}
+	owners := make(map[string]struct{}, len(r.ownerVersions)+len(r.byOwner))
+	for o := range r.ownerVersions {
+		owners[o] = struct{}{}
+	}
+	for o := range r.byOwner {
+		owners[o] = struct{}{}
+		r.unconfirmedOwners[o] = struct{}{}
+	}
+	rep.Owners = len(owners)
 }
 
 // lockPersist serializes a whole mutation (memory change + store write) when
@@ -405,7 +566,7 @@ func (r *DynamicKeyProvider) persistLocked(confirm bool, write func(s KeyStore, 
 	if r.store == nil {
 		return nil
 	}
-	r.stageOwnerVersionsLocked()
+	r.stageOwnerStateLocked()
 	now := r.now()
 	var err error
 	switch {
@@ -429,14 +590,35 @@ func (r *DynamicKeyProvider) persistLocked(confirm bool, write func(s KeyStore, 
 	return nil
 }
 
-// stageOwnerVersionsLocked hands the current per-owner versions to a store
-// that persists them, so the next write records them. Caller holds persistMu.
-func (r *DynamicKeyProvider) stageOwnerVersionsLocked() {
+// stageOwnerStateLocked hands the current per-owner state to a store that
+// persists it, so the next write records it; without per-owner versions it
+// stages the zero state, which clears per-owner state an earlier
+// --multi-tenant run left in the meta record. Caller holds persistMu.
+//
+// The state is copied and written with every meta record: O(owners) per
+// write, small next to a key record for the owner counts a router serves.
+func (r *DynamicKeyProvider) stageOwnerStateLocked() {
 	ovs, ok := r.store.(OwnerVersionStore)
-	if !ok || !r.PerOwnerVersions() {
+	if !ok {
 		return
 	}
-	ovs.SetOwnerVersions(r.OwnerVersions())
+	r.mu.RLock()
+	var st OwnerState
+	if r.perOwner {
+		st = OwnerState{
+			PerOwner:    true,
+			Versions:    make(map[string]string, len(r.ownerVersions)),
+			ConfirmedAt: make(map[string]time.Time, len(r.ownerConfirmedAt)),
+		}
+		for o, v := range r.ownerVersions {
+			st.Versions[o] = v
+		}
+		for o, t := range r.ownerConfirmedAt {
+			st.ConfirmedAt[o] = t
+		}
+	}
+	r.mu.RUnlock()
+	ovs.SetOwnerState(st)
 }
 
 func (r *DynamicKeyProvider) rewriteLocked(now, confirmedAt time.Time) error {
@@ -477,7 +659,7 @@ func (r *DynamicKeyProvider) retryLoop() {
 			return
 		}
 		now := r.now()
-		r.stageOwnerVersionsLocked()
+		r.stageOwnerStateLocked()
 		if err := r.rewriteLocked(now, time.Time{}); err != nil {
 			r.ks.persistErrors.Add(1)
 			if r.onPersistError != nil {
