@@ -13,6 +13,7 @@
 //   - vllm (default): vLLM inference server
 //   - ollama: Ollama inference server
 //   - sglang: SGLang inference server
+//   - trtllm: TensorRT-LLM inference server
 //   - llamacpp: llama.cpp inference server (launch with --metrics)
 //   - infinity: Infinity server (embedding + reranking models)
 //   - custom: any OpenAI-compatible server (requires --model and --health-url)
@@ -53,7 +54,7 @@ func main() {
 	cfg := config.DefaultAgentConfig()
 
 	// Engine selection
-	engineName := flag.String("engine", cfg.Engine, "Inference engine: vllm, ollama, sglang, or custom")
+	engineName := flag.String("engine", cfg.Engine, "Inference engine: vllm, ollama, sglang, llamacpp, infinity, trtllm, or custom")
 
 	// Backend URL
 	backendURL := flag.String("backend-url", cfg.BackendURL, "Backend inference server URL")
@@ -204,6 +205,8 @@ func main() {
 		engine = &agent.OllamaEngine{}
 	case "sglang":
 		engine = &agent.SGLangEngine{}
+	case "trtllm":
+		engine = &agent.TRTLLMEngine{}
 	case "llamacpp":
 		engine = &agent.LlamaCPPEngine{}
 	case "infinity":
@@ -219,7 +222,7 @@ func main() {
 		}
 		engine = &agent.CustomEngine{HealthURL: cfg.HealthURL}
 	default:
-		log.Errorf("Error: unknown engine %q (supported: vllm, ollama, sglang, llamacpp, infinity, custom)", cfg.Engine)
+		log.Errorf("Error: unknown engine %q (supported: vllm, ollama, sglang, llamacpp, infinity, trtllm, custom)", cfg.Engine)
 		os.Exit(1)
 	}
 
