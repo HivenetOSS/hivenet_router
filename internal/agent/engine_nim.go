@@ -4,9 +4,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 
 	"hivenet_router/internal/domain"
@@ -70,4 +72,42 @@ func (e *NIMEngine) EngineVersion(ctx context.Context, baseURL string, httpClien
 
 func (e *NIMEngine) ForwardChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, req domain.ChatRequest, options ...EngineOption) ([]byte, http.Header, error) {
 	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes, e.Name(), options...)
+}
+
+// ScrapeMetrics implements MetricsProvider for NIM. NIM exposes its Prometheus
+// text on /v1/metrics (not vLLM's /metrics). Only the vLLM-backed profile is
+// supported: when the body carries vllm:-prefixed series it is handed to the
+// shared vLLM parser, yielding the same BackendMetrics a vLLM engine would
+// report. Any other profile (SGLang, TensorRT-LLM, ...) exposes no vllm:
+// series, and the scrape returns (nil, nil) — no borrowed or zero figures —
+// so the agent stays Tier 1 and the heartbeat ships without routing metrics.
+// The body is capped at 8 MiB; a non-200 status is an error and scrape
+// failures are non-fatal (the poller logs them and the heartbeat proceeds).
+func (e *NIMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClient *http.Client) (*domain.BackendMetrics, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/metrics", nil)
+	if err != nil {
+		return nil, fmt.Errorf("nim ScrapeMetrics: build request: %w", err)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("nim ScrapeMetrics: GET /v1/metrics: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("nim ScrapeMetrics: /v1/metrics returned HTTP %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, fmt.Errorf("nim ScrapeMetrics: read /v1/metrics: %w", err)
+	}
+
+	if !bytes.Contains(body, []byte("vllm:")) {
+		log.Debugf("nim metrics: /v1/metrics carries no vllm: series (container is not the vLLM profile); routing metrics unavailable")
+		return nil, nil
+	}
+
+	return parseVLLMMetricsBody(bytes.NewReader(body))
 }

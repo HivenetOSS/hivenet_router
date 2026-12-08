@@ -67,6 +67,113 @@ func TestNIM_EngineVersion(t *testing.T) {
 	}
 }
 
+// nimVLLMMetricsFixture mirrors the canned vLLM /metrics payload from
+// engine_vllm_test.go so the NIM scrape can assert the same parsed values.
+const nimVLLMMetricsFixture = `# HELP vllm:kv_cache_usage_perc KV cache
+vllm:kv_cache_usage_perc 0.42
+vllm:num_requests_running 3
+vllm:num_requests_waiting 1
+vllm:num_preemptions_total 7
+vllm:time_to_first_token_seconds_bucket{le="0.1"} 0
+vllm:time_to_first_token_seconds_bucket{le="0.5"} 5
+vllm:time_to_first_token_seconds_bucket{le="1.0"} 10
+vllm:time_to_first_token_seconds_bucket{le="+Inf"} 10
+vllm:time_to_first_token_seconds_sum 3.0
+vllm:time_to_first_token_seconds_count 10
+`
+
+// TestNIM_ScrapeMetrics_VLLMProfile pins that a NIM container backed by the
+// vLLM profile yields the same BackendMetrics as the vLLM engine itself:
+// the scrape hits /v1/metrics and delegates to the vLLM parser.
+func TestNIM_ScrapeMetrics_VLLMProfile(t *testing.T) {
+	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/metrics" {
+			io.WriteString(w, nimVLLMMetricsFixture)
+		}
+	})
+
+	m, err := (&agent.NIMEngine{}).ScrapeMetrics(context.Background(), url, cl)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if m == nil {
+		t.Fatal("ScrapeMetrics = nil metrics, want parsed vLLM profile values")
+	}
+
+	assertF := func(name string, got *float64, want float64) {
+		if got == nil {
+			t.Errorf("%s is nil", name)
+		} else if *got != want {
+			t.Errorf("%s = %v, want %v", name, *got, want)
+		}
+	}
+	assertF("KVCacheUtilization", m.KVCacheUtilization, 0.42)
+	assertF("RunningRequests", m.RunningRequests, 3)
+	assertF("WaitingRequests", m.WaitingRequests, 1)
+	assertF("PreemptionsTotal", m.PreemptionsTotal, 7)
+	// Average = sum/count = 3.0/10 = 0.3.
+	assertF("AvgTTFTSeconds", m.AvgTTFTSeconds, 0.3)
+
+	if m.P90TTFTSeconds == nil {
+		t.Fatal("P90TTFTSeconds is nil")
+	}
+	if p := *m.P90TTFTSeconds; !(p > 0.5 && p <= 1.0) {
+		t.Errorf("P90TTFTSeconds = %v, want within (0.5, 1.0]", p)
+	}
+}
+
+// TestNIM_ScrapeMetrics_UnsupportedProfile pins the Tier 1 fallback: when the
+// container serves metrics without a single vllm: series (here SGLang profile
+// metrics), the scrape returns (nil, nil) — no borrowed or zero figures.
+func TestNIM_ScrapeMetrics_UnsupportedProfile(t *testing.T) {
+	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/metrics" {
+			io.WriteString(w, "sglang:token_usage 0.5\n")
+		}
+	})
+
+	m, err := (&agent.NIMEngine{}).ScrapeMetrics(context.Background(), url, cl)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if m != nil {
+		t.Errorf("ScrapeMetrics = %+v, want nil metrics for unsupported profile", m)
+	}
+}
+
+// TestNIM_ScrapeMetrics_RequestsNIMPath pins the endpoint: NIM serves its
+// Prometheus exposition on /v1/metrics (not vLLM's /metrics), and one scrape
+// performs exactly one GET there and never /metrics.
+func TestNIM_ScrapeMetrics_RequestsNIMPath(t *testing.T) {
+	var gets []string
+	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			gets = append(gets, r.URL.Path)
+		}
+		io.WriteString(w, nimVLLMMetricsFixture)
+	})
+
+	if _, err := (&agent.NIMEngine{}).ScrapeMetrics(context.Background(), url, cl); err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+
+	metricsHits, wrongPath := 0, 0
+	for _, p := range gets {
+		switch p {
+		case "/v1/metrics":
+			metricsHits++
+		case "/metrics":
+			wrongPath++
+		}
+	}
+	if metricsHits != 1 {
+		t.Errorf("GET /v1/metrics count = %d, want exactly 1", metricsHits)
+	}
+	if wrongPath != 0 {
+		t.Errorf("GET /metrics count = %d, want 0", wrongPath)
+	}
+}
+
 func TestNIM_ForwardChat(t *testing.T) {
 	e := &agent.NIMEngine{}
 	req := domain.ChatRequest{Model: "m", RawBytes: []byte(`{"model":"m","messages":[]}`)}
