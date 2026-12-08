@@ -39,6 +39,8 @@ curl http://localhost:8000/v1/models \
   | jq '.data[].id'
 ```
 
+The server's OpenAI-compatible chat endpoint is `POST /v1/chat/completions`; requests from the router reach it through the agent.
+
 ## Start the agent
 
 Run the agent with the TensorRT-LLM engine and the server's base URL:
