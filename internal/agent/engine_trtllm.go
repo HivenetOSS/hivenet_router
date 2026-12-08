@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 
 	"hivenet_router/internal/domain"
 )
@@ -17,7 +18,9 @@ import (
 // TensorRT-LLM's /prometheus/metrics endpoint requires return_perf_metrics: true.
 // Its own /metrics endpoint exposes iteration statistics cleared on read and is
 // never polled. It exposes no ITL histogram or chat-template tokenize endpoint.
-type TRTLLMEngine struct{}
+type TRTLLMEngine struct {
+	metricsWarningOnce sync.Once
+}
 
 func (e *TRTLLMEngine) Name() string { return "trtllm" }
 
@@ -75,12 +78,16 @@ func (e *TRTLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("trtllm ScrapeMetrics: GET /prometheus/metrics: %w", err)
+		err = fmt.Errorf("trtllm ScrapeMetrics: GET /prometheus/metrics: %w", err)
+		e.warnMetricsUnavailable(err)
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("trtllm ScrapeMetrics: /prometheus/metrics returned HTTP %d", resp.StatusCode)
+		err = fmt.Errorf("trtllm ScrapeMetrics: /prometheus/metrics returned HTTP %d", resp.StatusCode)
+		e.warnMetricsUnavailable(err)
+		return nil, err
 	}
 
 	scalars, buckets, _, sums := parsePrometheusTextFull(resp.Body)
@@ -106,13 +113,27 @@ func (e *TRTLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 		metricSum(sums, ttftName+"_count"),
 	)
 
-	m.DecodeTokensTotal = metricVal(scalars, "trtllm_generation_tokens_total")
+	if generationTokens := metricVal(scalars, "trtllm_generation_tokens_total"); generationTokens != nil {
+		if decodeRequests := metricVal(scalars, "trtllm_request_decode_time_seconds_count"); decodeRequests != nil {
+			decodeTokens := *generationTokens - *decodeRequests
+			if decodeTokens < 0 {
+				decodeTokens = 0
+			}
+			m.DecodeTokensTotal = &decodeTokens
+		}
+	}
 	m.DecodeSecondsTotal = metricVal(scalars, "trtllm_request_decode_time_seconds_sum")
 
 	// TRT-LLM has no inter-token histogram, preemption counter, or prefill
 	// counters. Leave those fields nil; engineWindow.apply derives decode step
 	// timing from the cumulative decode seconds per token.
 	return m, nil
+}
+
+func (e *TRTLLMEngine) warnMetricsUnavailable(err error) {
+	e.metricsWarningOnce.Do(func() {
+		log.Warnf("TensorRT-LLM: the agent cannot read routing metrics because return_perf_metrics: true is not enabled on trtllm-serve (or the endpoint is unreachable): %v", err)
+	})
 }
 
 func (e *TRTLLMEngine) ForwardChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, req domain.ChatRequest, options ...EngineOption) ([]byte, http.Header, error) {
