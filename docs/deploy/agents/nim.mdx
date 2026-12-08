@@ -16,7 +16,7 @@ The agent uses NIM's OpenAI-compatible API to discover the model and forward cha
 
 You need:
 
-- a running Hivenet Router router
+- a running Hivenet Router instance
 - a self-hosted NIM container started from an NGC image for your model
 - the NIM vLLM backend profile; when a model offers multiple profiles, set `NIM_MODEL_PROFILE` to the vLLM profile
 - network access between the agent, NIM, and router
@@ -74,10 +74,11 @@ NIM does not provide per-tenant prefix-cache isolation through this integration.
 
 ## Verify the connection
 
-On the router, check agent health:
+On the router, check agent health. Replace `<admin-api-key>` in the admin examples with the router's admin API key.
 
 ```bash
 curl http://192.168.1.100:8080/admin/health \
+  -H "Authorization: Bearer <admin-api-key>" \
   | jq .
 ```
 
@@ -92,5 +93,6 @@ Inspect the NIM agent:
 
 ```bash
 curl http://192.168.1.100:8080/admin/routing-table \
+  -H "Authorization: Bearer <admin-api-key>" \
   | jq '.agents[] | select(.metadata.engine == "nim")'
 ```
