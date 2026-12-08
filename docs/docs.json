@@ -43,6 +43,7 @@
               "deploy/agents/vllm",
               "deploy/agents/ollama",
               "deploy/agents/sglang",
+              "deploy/agents/nim",
               "deploy/agents/llama-cpp",
               "deploy/agents/infinity",
               "deploy/agents/custom-engine"
