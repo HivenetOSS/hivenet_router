@@ -70,6 +70,7 @@ func TestNIM_EngineVersion(t *testing.T) {
 // nimVLLMMetricsFixture mirrors the canned vLLM /metrics payload from
 // engine_vllm_test.go so the NIM scrape can assert the same parsed values.
 const nimVLLMMetricsFixture = `# HELP vllm:kv_cache_usage_perc KV cache
+vllm:cache_config_info{model="m",kv_cache_size_tokens="3200"} 1
 vllm:kv_cache_usage_perc 0.42
 vllm:num_requests_running 3
 vllm:num_requests_waiting 1
@@ -108,6 +109,7 @@ func TestNIM_ScrapeMetrics_VLLMProfile(t *testing.T) {
 		}
 	}
 	assertF("KVCacheUtilization", m.KVCacheUtilization, 0.42)
+	assertF("KVCapacityTokens", m.KVCapacityTokens, 3200)
 	assertF("RunningRequests", m.RunningRequests, 3)
 	assertF("WaitingRequests", m.WaitingRequests, 1)
 	assertF("PreemptionsTotal", m.PreemptionsTotal, 7)
@@ -138,6 +140,24 @@ func TestNIM_ScrapeMetrics_UnsupportedProfile(t *testing.T) {
 	}
 	if m != nil {
 		t.Errorf("ScrapeMetrics = %+v, want nil metrics for unsupported profile", m)
+	}
+}
+
+// TestNIM_ScrapeMetrics_CommentDoesNotDetectVLLMProfile keeps comment text from
+// making an unsupported profile look like vLLM metrics.
+func TestNIM_ScrapeMetrics_CommentDoesNotDetectVLLMProfile(t *testing.T) {
+	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/metrics" {
+			io.WriteString(w, "# HELP something vllm:note example\n# TYPE something gauge\nsomething 1\n")
+		}
+	})
+
+	m, err := (&agent.NIMEngine{}).ScrapeMetrics(context.Background(), url, cl)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if m != nil {
+		t.Errorf("ScrapeMetrics = %+v, want nil metrics when vllm: appears only in a comment", m)
 	}
 }
 
