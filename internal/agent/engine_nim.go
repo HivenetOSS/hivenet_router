@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	"hivenet_router/internal/domain"
 )
@@ -19,7 +20,11 @@ import (
 // NIM is a profile layer; only the vLLM-backed profile is supported. Engine-
 // specific metrics arrive under the vllm: prefix (Task 8); isolation is
 // unverified.
-type NIMEngine struct{}
+type NIMEngine struct {
+	// unsupportedOnce guards the unsupported-profile debug log so the 500ms
+	// metrics poller emits it once per engine instance instead of every scrape.
+	unsupportedOnce sync.Once
+}
 
 func (e *NIMEngine) Name() string { return "nim" }
 
@@ -105,7 +110,9 @@ func (e *NIMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClien
 	}
 
 	if !bytes.Contains(body, []byte("vllm:")) {
-		log.Debugf("nim metrics: /v1/metrics carries no vllm: series (container is not the vLLM profile); routing metrics unavailable")
+		e.unsupportedOnce.Do(func() {
+			log.Debugf("nim metrics: /v1/metrics carries no vllm: series (container is not the vLLM profile); routing metrics unavailable")
+		})
 		return nil, nil
 	}
 
