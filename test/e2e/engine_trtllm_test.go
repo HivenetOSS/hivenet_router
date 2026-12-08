@@ -4,10 +4,13 @@
 package e2e
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,15 +52,47 @@ func TestTRTLLMRouterEndToEnd(t *testing.T) {
 			t.Fatalf("POST stream: %v", err)
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
 			t.Fatalf("status = %d, want 200; body: %s", resp.StatusCode, body)
 		}
-		if !bytes.Contains(body, []byte("data: ")) {
+		scanner := bufio.NewScanner(resp.Body)
+		var dataLines int
+		var streamedContent bytes.Buffer
+		var sawDone bool
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			data := strings.TrimPrefix(line, "data: ")
+			if data == "[DONE]" {
+				sawDone = true
+				break
+			}
+			dataLines++
+			var chunk struct {
+				Choices []struct {
+					Delta struct {
+						Content string `json:"content"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+				t.Fatalf("decode SSE chunk: %v; data: %s", err, data)
+			}
+			for _, choice := range chunk.Choices {
+				streamedContent.WriteString(choice.Delta.Content)
+			}
+		}
+		if dataLines == 0 {
 			t.Fatal("no SSE data chunks received")
 		}
-		if !bytes.Contains(body, []byte("data: [DONE]")) {
-			t.Fatalf("stream ended without [DONE]: %s", body)
+		if !sawDone {
+			t.Fatal("stream ended without [DONE]")
+		}
+		if got := streamedContent.String(); got != "PONG" {
+			t.Fatalf("streamed content = %q, want PONG", got)
 		}
 	})
 }
