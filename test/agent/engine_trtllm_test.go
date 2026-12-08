@@ -160,6 +160,7 @@ trtllm_time_to_first_token_seconds_bucket{le="+Inf"} 10
 trtllm_time_to_first_token_seconds_sum 3.0
 trtllm_time_to_first_token_seconds_count 10
 trtllm_generation_tokens_total 800
+trtllm_request_decode_time_seconds_count 7
 trtllm_request_decode_time_seconds_sum 40
 `
 	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -180,7 +181,7 @@ trtllm_request_decode_time_seconds_sum 40
 		"WaitingRequests":    {metrics.WaitingRequests, 1},
 		"AvgTTFTSeconds":     {metrics.AvgTTFTSeconds, 0.3},
 		"P90TTFTSeconds":     {metrics.P90TTFTSeconds, 1.0},
-		"DecodeTokensTotal":  {metrics.DecodeTokensTotal, 800},
+		"DecodeTokensTotal":  {metrics.DecodeTokensTotal, 793},
 		"DecodeSecondsTotal": {metrics.DecodeSecondsTotal, 40},
 	} {
 		if gotWant.got == nil {
@@ -279,6 +280,46 @@ func TestTRTLLM_ScrapeMetrics_RejectsUnknownFieldDowngrade(t *testing.T) {
 	}
 	if string(body) != response {
 		t.Errorf("response body = %q, want %q", body, response)
+	}
+}
+
+func TestTRTLLM_ScrapeMetrics_DecodeTokensTotalRequiresBothCounters(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		metrics string
+	}{
+		{name: "missing generation total", metrics: "trtllm_request_decode_time_seconds_count 7\n"},
+		{name: "missing decode request count", metrics: "trtllm_generation_tokens_total 800\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &agent.TRTLLMEngine{}
+			url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, tc.metrics)
+			})
+
+			metrics, err := e.ScrapeMetrics(context.Background(), url, client)
+			if err != nil {
+				t.Fatalf("ScrapeMetrics: %v", err)
+			}
+			if metrics.DecodeTokensTotal != nil {
+				t.Errorf("DecodeTokensTotal = %v, want nil when one counter is missing", *metrics.DecodeTokensTotal)
+			}
+		})
+	}
+}
+
+func TestTRTLLM_ScrapeMetrics_DecodeTokensTotalClampsAtZero(t *testing.T) {
+	e := &agent.TRTLLMEngine{}
+	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "trtllm_generation_tokens_total 3\ntrtllm_request_decode_time_seconds_count 5\n")
+	})
+
+	metrics, err := e.ScrapeMetrics(context.Background(), url, client)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if metrics.DecodeTokensTotal == nil || *metrics.DecodeTokensTotal != 0 {
+		t.Errorf("DecodeTokensTotal = %v, want 0", metrics.DecodeTokensTotal)
 	}
 }
 
