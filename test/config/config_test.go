@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"hivenet_router/internal/agent"
 	"hivenet_router/internal/config"
 )
 
@@ -191,6 +192,25 @@ func TestDefaultAgentConfig_JWTFromEnv(t *testing.T) {
 	// Non-secret agent defaults: vLLM engine, llm capability, capacity 10.
 	if a.Engine != "vllm" || a.Capability != "llm" || a.Capacity != 10 {
 		t.Errorf("unexpected agent defaults: %+v", a)
+	}
+}
+
+// TestEngineNames_MatchRegistration keeps the configured default and registered engine name stable.
+func TestEngineNames_MatchRegistration(t *testing.T) {
+	tests := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"default engine", config.DefaultAgentConfig().Engine, "vllm"},
+		{"trtllm registration", (&agent.TRTLLMEngine{}).Name(), "trtllm"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.got != tc.want {
+				t.Errorf("engine name = %q, want %q", tc.got, tc.want)
+			}
+		})
 	}
 }
 
