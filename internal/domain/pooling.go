@@ -33,23 +33,23 @@ func ParsePoolingInput(capability string, body []byte) PoolingInput {
 	switch capability {
 	case CapabilityEmbedding:
 		var req struct {
-			Input json.RawMessage `json:"input"`
+			Input Content `json:"input"`
 		}
 		if json.Unmarshal(body, &req) != nil {
 			return PoolingInput{}
 		}
-		return parseEmbeddingInput(req.Input)
+		return parseEmbeddingInput(req.Input.Bytes())
 	case CapabilityReranker:
 		var req struct {
-			Query     string            `json:"query"`
-			Documents []json.RawMessage `json:"documents"`
+			Query     Text      `json:"query"`
+			Documents []Content `json:"documents"`
 		}
 		if json.Unmarshal(body, &req) != nil {
 			return PoolingInput{}
 		}
 		in := PoolingInput{Segments: len(req.Documents)}
 		for _, d := range req.Documents {
-			in.TextBytes += len(req.Query) + len(documentText(d))
+			in.TextBytes += req.Query.Len() + documentText(d.Bytes()).Len()
 		}
 		return in
 	}
@@ -87,13 +87,13 @@ func parseEmbeddingInput(raw json.RawMessage) PoolingInput {
 
 // documentText is a rerank document's text: the string itself, or the "text"
 // field of a document object.
-func documentText(raw json.RawMessage) string {
-	var s string
+func documentText(raw json.RawMessage) Text {
+	var s Text
 	if json.Unmarshal(raw, &s) == nil {
 		return s
 	}
 	var obj struct {
-		Text string `json:"text"`
+		Text Text `json:"text"`
 	}
 	_ = json.Unmarshal(raw, &obj)
 	return obj.Text

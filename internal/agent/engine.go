@@ -32,7 +32,7 @@ func (e *BackendError) Error() string {
 // classifyBackendHTTPStatus maps a backend HTTP status and response body to
 // a RouterError from the backend (domain.ClassifyBackendError, which the
 // router also uses for an error body no agent classified).
-func classifyBackendHTTPStatus(status int, body []byte) *domain.RouterError {
+func classifyBackendHTTPStatus(status int, body domain.Content) *domain.RouterError {
 	return domain.ClassifyBackendError(status, body)
 }
 

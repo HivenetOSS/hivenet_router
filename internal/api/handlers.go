@@ -593,7 +593,7 @@ func (m reqMeta) budget() auth.DailyBudget {
 func (h *Handlers) parsePassthroughRequest(c *gin.Context, req *domain.ChatRequest) bool {
 	// ShouldBindBodyWith allows body re-reading if middleware already cached it.
 	if err := c.ShouldBindBodyWith(req, binding.JSON); err != nil {
-		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, "Invalid request: "+err.Error(), domain.SourceRouter)
+		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, "Invalid request: "+domain.DescribeDecodeError(err), domain.SourceRouter)
 		return false
 	}
 	// Model must be non-empty and bounded to keep Prometheus label cardinality finite.

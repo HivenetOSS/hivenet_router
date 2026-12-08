@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -146,12 +147,12 @@ func llamaRender(ctx context.Context, httpClient *http.Client, baseURL string, r
 		return nil, fmt.Errorf("apply-template: HTTP %d", resp.StatusCode)
 	}
 	var tpl struct {
-		Prompt string `json:"prompt"`
+		Prompt domain.Text `json:"prompt"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&tpl); err != nil {
-		return nil, err
+		return nil, errors.New(domain.DescribeDecodeError(err)) // a decode error quotes the prompt
 	}
-	return postTokens(ctx, httpClient, baseURL+"/tokenize", map[string]any{"content": tpl.Prompt, "add_special": true, "parse_special": true})
+	return postTokens(ctx, httpClient, baseURL+"/tokenize", map[string]any{"content": tpl.Prompt.Reveal(), "add_special": true, "parse_special": true})
 }
 
 // MessageStartToken implements messageStartProber with llama.cpp's
@@ -166,7 +167,7 @@ func (e *LlamaCPPEngine) MessageStartToken(ctx context.Context, baseURL string, 
 func (e *LlamaCPPEngine) TokenizeChat(ctx context.Context, baseURL string, httpClient *http.Client, _ string, body []byte) ([]int, error) {
 	var p chatParts
 	if err := json.Unmarshal(body, &p); err != nil {
-		return nil, err
+		return nil, errors.New(domain.DescribeDecodeError(err))
 	}
 	req := map[string]any{"messages": p.Messages}
 	if len(p.Tools) > 0 && string(p.Tools) != "null" {

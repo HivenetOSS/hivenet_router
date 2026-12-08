@@ -78,29 +78,29 @@ type ChatCompletionMessage struct {
 // never match the []ContentPart case.
 func (m *ChatCompletionMessage) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role    string  `json:"role"`
+		Content Content `json:"content"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	m.Role = raw.Role
-	if len(raw.Content) == 0 {
-		return nil
+	if raw.Content.Len() == 0 {
+		return nil // absent or null
 	}
 	// Try string first (most common case).
 	var s string
-	if err := json.Unmarshal(raw.Content, &s); err == nil {
+	if err := json.Unmarshal(raw.Content.Bytes(), &s); err == nil {
 		m.Content = s
 		return nil
 	}
 	// Try array of content parts (VLM / audio).
 	var parts []ContentPart
-	if err := json.Unmarshal(raw.Content, &parts); err == nil {
+	if err := json.Unmarshal(raw.Content.Bytes(), &parts); err == nil {
 		m.Content = parts
 		return nil
 	}
-	return fmt.Errorf("unsupported content type in message (%d bytes)", len(raw.Content)) // never the content itself
+	return fmt.Errorf("unsupported content type in message (%d bytes)", raw.Content.Len()) // never the content itself
 }
 
 type ContentPart struct {

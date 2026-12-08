@@ -37,7 +37,7 @@ func TestDecodeAgentError(t *testing.T) {
 		{"flat vLLM shape", 400, `{"object":"error","message":"` + echoed + `","type":"BadRequestError"}`, domain.ErrCodeInvalidParameter},
 		{"plain text", 502, echoed, domain.ErrCodeBackendError},
 	} {
-		re := domain.DecodeAgentError(tc.status, []byte(tc.body))
+		re := domain.DecodeAgentError(tc.status, domain.NewContent([]byte(tc.body)))
 		if re.Source != domain.SourceBackend || re.Code != tc.wantCode {
 			t.Errorf("%s: code %q source %q, want %q from the backend", tc.name, re.Code, re.Source, tc.wantCode)
 		}
@@ -51,11 +51,11 @@ func TestDecodeAgentError(t *testing.T) {
 	// The agent's own envelopes are kept as they are.
 	for _, src := range []domain.ErrorSource{domain.SourceRouter, domain.SourceBackend} {
 		body := `{"error":{"code":"backend_unavailable","message":"engine down","source":"` + string(src) + `"}}`
-		if re := domain.DecodeAgentError(503, []byte(body)); re.Code != domain.ErrCodeBackendUnavailable || re.Source != src || re.Message.Reveal() != "engine down" {
+		if re := domain.DecodeAgentError(503, domain.NewContent([]byte(body))); re.Code != domain.ErrCodeBackendUnavailable || re.Source != src || re.Message.Reveal() != "engine down" {
 			t.Errorf("agent envelope from %s: got %+v", src, re)
 		}
 	}
-	if re := domain.DecodeAgentError(http.StatusBadGateway, nil); re.Code != domain.ErrCodeBackendError || re.Source != domain.SourceBackend {
+	if re := domain.DecodeAgentError(http.StatusBadGateway, domain.Content{}); re.Code != domain.ErrCodeBackendError || re.Source != domain.SourceBackend {
 		t.Errorf("empty body: got %+v", re)
 	}
 }

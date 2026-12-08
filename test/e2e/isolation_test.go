@@ -562,6 +562,11 @@ func (b *bodyRecorder) start(t *testing.T, models ...string) *httptest.Server {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"id":"m","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"PONG"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
 	})
+	mux.HandleFunc("/v1/messages/count_tokens", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"input_tokens":1}`)
+	})
 	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
 		record(r)
 		w.Header().Set("Content-Type", "application/json")
@@ -575,6 +580,18 @@ func (b *bodyRecorder) start(t *testing.T, models ...string) *httptest.Server {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// lastOn is the last call on path.
+func (b *bodyRecorder) lastOn(path string) backendCall {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := len(b.calls) - 1; i >= 0; i-- {
+		if b.calls[i].path == path {
+			return b.calls[i]
+		}
+	}
+	return backendCall{}
 }
 
 func (b *bodyRecorder) last() backendCall {
@@ -916,13 +933,14 @@ func TestIsolation_LogsContentFree(t *testing.T) {
 			t.Fatalf("%s status %d", path, code)
 		}
 	}
-	// count_tokens: whatever the backend answers, the prompt stays out of the logs.
-	postFull(t, base, isoKeyA, "/v1/messages/count_tokens", fmt.Sprintf(`{"model":"chat-vllm","messages":[{"role":"user","content":%q}]}`, promptCanary))
+	if code, _ := postFull(t, base, isoKeyA, "/v1/messages/count_tokens", fmt.Sprintf(`{"model":"chat-vllm","messages":[{"role":"user","content":%q}]}`, promptCanary)); code != http.StatusOK {
+		t.Fatalf("count_tokens status %d", code)
+	}
 	if code, _ := postFull(t, base, badKey, "/v1/chat/completions", `{"model":"chat-vllm"}`); code != http.StatusUnauthorized {
 		t.Fatalf("bad key status %d", code)
 	}
 	var derived map[string]any
-	_ = json.Unmarshal(be.last().body, &derived)
+	_ = json.Unmarshal(be.lastOn("/v1/chat/completions").body, &derived)
 	salt, _ := derived["cache_salt"].(string)
 	if salt == "" {
 		t.Fatal("backend saw no salt; the test would not check the derived salt")

@@ -6,89 +6,132 @@ package domain
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 )
 
 // Content is customer content in bytes: a request or response body, or a
 // backend's error body (engines often echo the prompt there). It cannot be
-// logged by mistake: every fmt verb, String, GoString and slog print
+// logged by mistake: every fmt verb, String, GoString, slog and JSON print
 // "[redacted N bytes]". Bytes gives the real bytes, only where the content is
 // forwarded (to an agent, a backend, a provider) or returned to the client.
 //
-// JSON is the wire format, never a log format: MarshalJSON writes the raw
-// bytes (which must be valid JSON, as with json.RawMessage) and UnmarshalJSON
-// keeps them, so a struct carrying Content still forwards as it did.
-type Content struct{ b []byte }
+// The bytes are held by a function: fmt calls no method on a value it
+// reaches through an unexported field (a struct holding a Content in a
+// lowercase field), nor under a verb that does not fit the value (%p, or %s
+// of a struct printed by reflection), and then prints the fields
+// themselves; a function prints as an address under every verb (a pointer
+// would not: an ill-fitting verb prints what it points to).
+//
+// No wire format encodes a Content (the request and response bodies are
+// forwarded with Bytes, their fields are json:"-"), so MarshalJSON redacts
+// too. UnmarshalJSON keeps a copy of the raw JSON value, for the structs
+// that decode part of a body (null is empty). A struct field of Content is
+// never empty for omitempty: tag it omitzero (IsZero).
+type Content struct{ get func() []byte }
 
 // NewContent wraps b (not copied).
-func NewContent(b []byte) Content { return Content{b: b} }
+func NewContent(b []byte) Content { return Content{get: func() []byte { return b }} }
+
+// ReadContent reads r to the end, as content: a body read from the network
+// is a Content from the start, not a plain []byte local.
+func ReadContent(r io.Reader) (Content, error) {
+	b, err := io.ReadAll(r)
+	return NewContent(b), err
+}
 
 // Bytes is the content itself: for forwarding or answering the client only,
 // never for a log line, an error message or a span.
-func (c Content) Bytes() []byte { return c.b }
-
-// Len is the content's size in bytes.
-func (c Content) Len() int { return len(c.b) }
-
-// String is the redacted form.
-func (c Content) String() string { return redacted(len(c.b)) }
-
-// GoString is the redacted form (%#v).
-func (c Content) GoString() string { return redacted(len(c.b)) }
-
-// Format prints the redacted form for every verb.
-func (c Content) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(redacted(len(c.b)))) }
-
-// LogValue is the redacted form for slog.
-func (c Content) LogValue() slog.Value { return slog.StringValue(redacted(len(c.b))) }
-
-// MarshalJSON writes the raw bytes (wire format); null when empty.
-func (c Content) MarshalJSON() ([]byte, error) {
-	if len(c.b) == 0 {
-		return []byte("null"), nil
+func (c Content) Bytes() []byte {
+	if c.get == nil {
+		return nil
 	}
-	return c.b, nil
+	return c.get()
 }
 
-// UnmarshalJSON keeps a copy of the raw JSON value.
+// Len is the content's size in bytes.
+func (c Content) Len() int { return len(c.Bytes()) }
+
+// IsZero reports an empty content (for the omitzero JSON tag).
+func (c Content) IsZero() bool { return c.Len() == 0 }
+
+// String is the redacted form.
+func (c Content) String() string { return redacted(c.Len()) }
+
+// GoString is the redacted form (%#v).
+func (c Content) GoString() string { return redacted(c.Len()) }
+
+// Format prints the redacted form for every verb.
+func (c Content) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(redacted(c.Len()))) }
+
+// LogValue is the redacted form for slog.
+func (c Content) LogValue() slog.Value { return slog.StringValue(redacted(c.Len())) }
+
+// MarshalJSON is the redacted form, as a JSON string.
+func (c Content) MarshalJSON() ([]byte, error) { return json.Marshal(redacted(c.Len())) }
+
+// UnmarshalJSON keeps a copy of the raw JSON value; null is empty.
 func (c *Content) UnmarshalJSON(data []byte) error {
-	c.b = append([]byte(nil), data...)
+	if string(data) == "null" {
+		*c = Content{}
+		return nil
+	}
+	*c = NewContent(append([]byte(nil), data...))
 	return nil
 }
 
 // Text is customer content as a string: a backend's or a provider's error
 // message, which the client gets and logs must not. Like Content, every fmt
-// verb, String, GoString and slog print "[redacted N bytes]"; Reveal gives the
-// text, for the client only. JSON is the wire format: MarshalJSON and
-// UnmarshalJSON read and write it as a JSON string.
-type Text struct{ s string }
+// verb, String, GoString and slog print "[redacted N bytes]", and the text
+// is held by a function; Reveal gives the text, for the client only.
+//
+// JSON is Text's wire format: it is the message of the client's (and the
+// agent's) error envelope, so MarshalJSON and UnmarshalJSON read and write
+// the text itself, as a JSON string (null is empty). Tag a field omitzero,
+// not omitempty, to leave an empty Text out.
+type Text struct{ get func() string }
 
 // NewText wraps s.
-func NewText(s string) Text { return Text{s: s} }
+func NewText(s string) Text { return Text{get: func() string { return s }} }
 
 // Reveal is the text itself: for the client's error body only.
-func (t Text) Reveal() string { return t.s }
+func (t Text) Reveal() string {
+	if t.get == nil {
+		return ""
+	}
+	return t.get()
+}
 
 // Len is the text's size in bytes.
-func (t Text) Len() int { return len(t.s) }
+func (t Text) Len() int { return len(t.Reveal()) }
+
+// IsZero reports an empty text (for the omitzero JSON tag).
+func (t Text) IsZero() bool { return t.Len() == 0 }
 
 // String is the redacted form.
-func (t Text) String() string { return redacted(len(t.s)) }
+func (t Text) String() string { return redacted(t.Len()) }
 
 // GoString is the redacted form (%#v).
-func (t Text) GoString() string { return redacted(len(t.s)) }
+func (t Text) GoString() string { return redacted(t.Len()) }
 
 // Format prints the redacted form for every verb.
-func (t Text) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(redacted(len(t.s)))) }
+func (t Text) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(redacted(t.Len()))) }
 
 // LogValue is the redacted form for slog.
-func (t Text) LogValue() slog.Value { return slog.StringValue(redacted(len(t.s))) }
+func (t Text) LogValue() slog.Value { return slog.StringValue(redacted(t.Len())) }
 
 // MarshalJSON writes the text as a JSON string (wire format).
-func (t Text) MarshalJSON() ([]byte, error) { return json.Marshal(t.s) }
+func (t Text) MarshalJSON() ([]byte, error) { return json.Marshal(t.Reveal()) }
 
-// UnmarshalJSON reads a JSON string.
-func (t *Text) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, &t.s) }
+// UnmarshalJSON reads a JSON string; null is empty.
+func (t *Text) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	*t = NewText(s)
+	return nil
+}
 
 func redacted(n int) string { return fmt.Sprintf("[redacted %d bytes]", n) }
 
