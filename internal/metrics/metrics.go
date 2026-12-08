@@ -2154,6 +2154,18 @@ func (m *RouterMetrics) SetCacheIsolation(enabled bool, gaps func() map[[2]strin
 	}
 }
 
+// RegisterAdminTLSCertExpiry registers
+// hivenet_admin_tls_cert_expiry_timestamp_seconds: the expiry of the
+// certificate the admin listener serves, read from notAfter at every scrape,
+// so a renewal that is not picked up shows before the certificate expires.
+// Call once, at startup, only when the admin listener serves HTTPS.
+func (m *RouterMetrics) RegisterAdminTLSCertExpiry(notAfter func() time.Time) {
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "hivenet_admin_tls_cert_expiry_timestamp_seconds",
+		Help: "Unix time at which the certificate the admin listener serves expires.",
+	}, func() float64 { return float64(notAfter().Unix()) }))
+}
+
 // SetCacheSaltSecretMismatch sets hivenet_cache_salt_secret_mismatch.
 func (m *RouterMetrics) SetCacheSaltSecretMismatch(n int) {
 	m.cacheSaltSecretMismatch.Set(float64(n))

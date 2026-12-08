@@ -53,7 +53,7 @@ These rules are checked before anything else at startup, so a refused start chan
 
 The router starts but logs a warning when a Valkey address is neither loopback nor `localhost` and `--sync-valkey-tls` is off: the Valkey password and every tenant's usage then cross the network in clear.
 
-It also logs a warning when the admin API is reached over the network without TLS: on the HTTP API port, or on an `--admin-addr` that is not a loopback address without `--admin-tls-cert-file` and `--admin-tls-key-file`. One admin key reaches every tenant's keys, so serve the admin API on its own listener over HTTPS (see [Admin listener](/reference/configuration-reference#admin-listener)).
+It also logs a warning when the admin API is served without TLS on an address that is not loopback: on the HTTP API port, or on an `--admin-addr` without `--admin-tls-cert-file` and `--admin-tls-key-file`. One admin key reaches every tenant's keys, so serve the admin API on its own listener over HTTPS (see [Admin listener](/reference/configuration-reference#admin-listener)).
 
 A `SIGHUP` reload of `auth.yaml` that would turn API or admin authentication off is rejected, and the previous keys stay in force.
 

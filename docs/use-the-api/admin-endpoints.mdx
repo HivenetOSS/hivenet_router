@@ -719,6 +719,8 @@ models:
 
 A model can belong to only one named policy document. Hivenet Router returns HTTP `409` when another named policy already claims one of the models.
 
+A policy name may contain `/`, but no empty, `.` or `..` segment: reading, writing or deleting a policy by such a name returns HTTP `400`.
+
 Like the global policy update, this change is ephemeral and the body is limited to 1 MiB (`1048576` bytes).
 
 ### Delete a named policy

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +71,10 @@ type Server struct {
 	// Handles incoming HTTP requests and routes them to handlers.
 	engine *gin.Engine
 
+	// refused answers 404, through the audit, access-log and metrics
+	// middleware, to a request a listener does not serve (SetAdminListener).
+	refused *gin.Engine
+
 	// Handlers holds all the HTTP handler functions.
 	handlers *Handlers
 
@@ -123,6 +126,10 @@ type Server struct {
 	adminCerts  *CertReloader
 	stopReload  chan struct{}
 	stopOnce    sync.Once
+
+	// httpLn and adminLn are the bound listeners (Listen), nil before.
+	lnMu            sync.Mutex
+	httpLn, adminLn net.Listener
 
 	// inflight counts requests inside the middleware chain. Its defer runs
 	// after AuditMiddleware's (registered later), so when it reaches zero every
@@ -180,7 +187,7 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	//   5. CORSMiddleware       — sets CORS headers
 	accessLog := accessLogSink()
 	inflight := &atomic.Int64{}
-	engine.Use(
+	recorded := []gin.HandlerFunc{
 		// Count in-flight requests (outermost, so its defer runs last). See
 		// Server.Shutdown.
 		func(c *gin.Context) {
@@ -201,8 +208,16 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 			Output:    accessLog,
 		}),
 		RecoveryMiddleware(),
-		CORSMiddleware(),
-	)
+	}
+	engine.Use(recorded...)
+	engine.Use(CORSMiddleware())
+
+	// refused answers 404 to what a listener does not serve (SetAdminListener)
+	// through the same middleware as every other request, CORS aside, so a
+	// probe for /admin on the HTTP API port is audited, logged and counted.
+	// It has no routes, so it never redirects.
+	refused := gin.New()
+	refused.Use(recorded...)
 
 	// Create the Server struct and populate its fields.
 	s := &Server{
@@ -216,8 +231,11 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 		healthyAgentCount: healthyAgentCount,
 		maxRequestBytes:   maxRequestBytes,
 		accessLogWriter:   accessLog,
-		httpServer:        &http.Server{Addr: port, Handler: engine},
-		inflight:          inflight,
+		refused:           refused,
+		// ReadHeaderTimeout only bounds reading a request's headers, so it
+		// does not cut a long request body or a streamed response.
+		httpServer: &http.Server{Addr: port, Handler: engine, ReadHeaderTimeout: readHeaderTimeout},
+		inflight:   inflight,
 	}
 
 	// Register all HTTP routes/endpoints (Keep routing logic separate from startup).
@@ -389,14 +407,32 @@ func (s *Server) registerRoutes() {
 	}
 }
 
+// Timeouts of the HTTP servers. readHeaderTimeout bounds reading a
+// request's headers (and, on the admin listener, the TLS handshake) so a
+// client that opens a connection and sends nothing cannot hold it.
+// adminIdleTimeout closes an idle keep-alive connection to the admin
+// listener. Neither server has a read or write timeout: they would cut a
+// long-lived SSE stream (/admin/registration-stream, streamed completions).
+const (
+	readHeaderTimeout = 10 * time.Second
+	adminIdleTimeout  = 120 * time.Second
+)
+
 // SetAdminListener moves the admin API to its own listener at addr: from
 // then on /admin/* is served only there, and the HTTP API port answers it 404
 // like an unknown path; the admin listener answers 404 to everything else.
-// With certs the admin listener serves HTTPS (TLS 1.2 minimum) and re-reads
-// the certificate every CertReloadInterval. Call it before Start.
+// Both listeners answer 404 to a path that is not canonical (see
+// canonicalPath). With certs the admin listener serves HTTPS (TLS 1.2
+// minimum) and re-reads the certificate every CertReloadInterval. Call it
+// before Listen or Start.
 func (s *Server) SetAdminListener(addr string, certs *CertReloader) {
-	s.httpServer.Handler = onlyPaths(s.engine, false)
-	s.adminServer = &http.Server{Addr: addr, Handler: onlyPaths(s.engine, true)}
+	s.httpServer.Handler = s.onlyPaths(false)
+	s.adminServer = &http.Server{
+		Addr:              addr,
+		Handler:           s.onlyPaths(true),
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       adminIdleTimeout,
+	}
 	s.adminCerts = certs
 	if certs != nil {
 		s.adminServer.TLSConfig = certs.TLSConfig()
@@ -404,28 +440,55 @@ func (s *Server) SetAdminListener(addr string, certs *CertReloader) {
 	}
 }
 
-// isAdminPath reports whether a request path is under /admin, after cleaning
-// it as the router would (a trailing slash or a dot segment does not escape).
+// canonicalPath reports whether p is an absolute path with no empty, "." or
+// ".." segment (a trailing slash is allowed). p is the request's decoded
+// path (URL.Path), the one gin routes on, so a percent-encoded dot segment
+// (%2e%2e) or slash (%2F) is checked too. On a canonical path the prefix
+// that decides the listener is the prefix gin routes on: "/v1/models/../../admin"
+// cannot be served by an admin route on the HTTP API port, nor
+// "/admin/models/../../x" by a non-admin route on the admin listener.
+func canonicalPath(p string) bool {
+	if !strings.HasPrefix(p, "/") {
+		return false
+	}
+	segs := strings.Split(p[1:], "/")
+	for i, seg := range segs {
+		switch seg {
+		case ".", "..":
+			return false
+		case "":
+			if i != len(segs)-1 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isAdminPath reports whether a canonical request path is under /admin.
 func isAdminPath(p string) bool {
-	p = path.Clean("/" + p)
 	return p == "/admin" || strings.HasPrefix(p, "/admin/")
 }
 
-// onlyPaths serves the admin paths (admin=true) or every other path
-// (admin=false) through h, and 404s the rest.
-func onlyPaths(h http.Handler, admin bool) http.Handler {
+// onlyPaths serves the canonical admin paths (admin=true) or the canonical
+// other paths (admin=false) through the router, and answers 404 to the rest
+// through s.refused, so the refusal is audited and counted like any request.
+// The choice is made before gin routes the request, on the path gin routes
+// on.
+func (s *Server) onlyPaths(admin bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isAdminPath(r.URL.Path) != admin {
-			http.NotFound(w, r)
+		p := r.URL.Path
+		if !canonicalPath(p) || isAdminPath(p) != admin {
+			s.refused.ServeHTTP(w, r)
 			return
 		}
-		h.ServeHTTP(w, r)
+		s.engine.ServeHTTP(w, r)
 	})
 }
 
 // Close stops the server's bounded access-log drain goroutine and the admin
 // certificate reload. Call it on shutdown (the HTTP server itself is stopped
-// by the process exiting).
+// by Shutdown, or by the process exiting).
 func (s *Server) Close() {
 	s.stopCertReload()
 	if s.accessLogWriter != nil {
@@ -461,36 +524,96 @@ func (s *Server) Routes() gin.RoutesInfo {
 	return s.engine.Routes()
 }
 
-// Start starts the HTTP server. It blocks until Shutdown is called or the
-// listener fails; a graceful shutdown returns nil.
-//
-// With an admin listener (SetAdminListener) its address is bound first: a
-// listener that cannot bind is returned as the error and nothing is served,
-// so a router never runs without its admin API.
-func (s *Server) Start() error {
-	if s.adminServer != nil {
-		ln, err := net.Listen("tcp", s.adminServer.Addr)
-		if err != nil {
-			return fmt.Errorf("admin listener: %w", err)
-		}
-		go s.serveAdmin(ln)
+// Listen binds the HTTP API port and, with SetAdminListener, the admin
+// listener, without serving yet. A port that cannot be bound is an error and
+// leaves nothing bound, so a caller can refuse to start before anything runs.
+// Calling it again does nothing.
+func (s *Server) Listen() error {
+	s.lnMu.Lock()
+	defer s.lnMu.Unlock()
+	if s.httpLn != nil {
+		return nil
 	}
-	log.Infof("HTTP API starting on %s", s.port)
-	err := s.httpServer.ListenAndServe()
+	ln, err := net.Listen("tcp", listenAddr(s.httpServer.Addr))
+	if err != nil {
+		return fmt.Errorf("HTTP API listener %s: %w", s.httpServer.Addr, err)
+	}
+	var adminLn net.Listener
+	if s.adminServer != nil {
+		if adminLn, err = net.Listen("tcp", listenAddr(s.adminServer.Addr)); err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("admin listener %s: %w", s.adminServer.Addr, err)
+		}
+	}
+	s.httpLn, s.adminLn = ln, adminLn
+	return nil
+}
+
+// listenAddr is the address net/http listens on for addr ("" = port 80).
+func listenAddr(addr string) string {
+	if addr == "" {
+		return ":http"
+	}
+	return addr
+}
+
+// Start serves the HTTP API, and the admin API with SetAdminListener, on the
+// listeners Listen bound (it calls Listen first if needed, and returns its
+// error). It blocks until Shutdown is called or the HTTP API listener fails;
+// a graceful shutdown returns nil. When the HTTP API listener fails the
+// admin listener is closed too, so a router never serves its admin API alone.
+func (s *Server) Start() error {
+	if err := s.Listen(); err != nil {
+		return err
+	}
+	s.lnMu.Lock()
+	httpLn, adminLn := s.httpLn, s.adminLn
+	s.lnMu.Unlock()
+	if adminLn != nil {
+		go s.serveAdmin(adminLn)
+	}
+	log.Infof("HTTP API starting on %s", httpLn.Addr())
+	err := s.httpServer.Serve(httpLn)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
+	if s.adminServer != nil {
+		s.stopCertReload()
+		_ = s.adminServer.Close()
+	}
 	return err
+}
+
+// HTTPAddr and AdminAddr are the bound addresses (nil before Listen, and
+// AdminAddr without an admin listener).
+func (s *Server) HTTPAddr() net.Addr {
+	s.lnMu.Lock()
+	defer s.lnMu.Unlock()
+	return addrOf(s.httpLn)
+}
+
+// AdminAddr: see HTTPAddr.
+func (s *Server) AdminAddr() net.Addr {
+	s.lnMu.Lock()
+	defer s.lnMu.Unlock()
+	return addrOf(s.adminLn)
+}
+
+func addrOf(ln net.Listener) net.Addr {
+	if ln == nil {
+		return nil
+	}
+	return ln.Addr()
 }
 
 func (s *Server) serveAdmin(ln net.Listener) {
 	var err error
 	if s.adminCerts != nil {
 		go s.adminCerts.Run(CertReloadInterval, s.stopReload)
-		log.Infof("Admin API starting on %s (HTTPS, certificate expires %s)", s.adminServer.Addr, s.adminCerts.NotAfter().UTC().Format(time.RFC3339))
+		log.Infof("Admin API starting on %s (HTTPS, certificate expires %s)", ln.Addr(), s.adminCerts.NotAfter().UTC().Format(time.RFC3339))
 		err = s.adminServer.ServeTLS(ln, "", "")
 	} else {
-		log.Infof("Admin API starting on %s (plain HTTP)", s.adminServer.Addr)
+		log.Infof("Admin API starting on %s (plain HTTP)", ln.Addr())
 		err = s.adminServer.Serve(ln)
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -522,6 +645,14 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	err := s.httpServer.Shutdown(ctx)
 	wg.Wait()
+	// Listeners bound by Listen but never served are not closed by Shutdown.
+	s.lnMu.Lock()
+	for _, ln := range []net.Listener{s.httpLn, s.adminLn} {
+		if ln != nil {
+			_ = ln.Close()
+		}
+	}
+	s.lnMu.Unlock()
 	if err == nil {
 		err = adminErr
 	}

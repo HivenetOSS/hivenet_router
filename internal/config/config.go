@@ -28,7 +28,8 @@ type Config struct {
 	// AdminTLSCertFile and AdminTLSKeyFile, both set, serve the admin
 	// listener over HTTPS (TLS 1.2 minimum) with this PEM certificate and
 	// key. The files are re-read every minute, so a renewed certificate is
-	// picked up without a restart. They require AdminAddr.
+	// picked up without a restart; an expired pair, or one that expires
+	// before the certificate in use, is refused. They require AdminAddr.
 	// Flags: --admin-tls-cert-file, --admin-tls-key-file
 	// Env: HIVENET_ROUTER_ADMIN_TLS_CERT_FILE, HIVENET_ROUTER_ADMIN_TLS_KEY_FILE
 	AdminTLSCertFile string

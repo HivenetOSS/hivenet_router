@@ -175,6 +175,7 @@ For supported engines, each agent scrapes its local backend’s `/metrics` endpo
 | Cross-site redirect | Redirects to sibling sites, refused redirect tokens, and the sibling map’s version and hint state |
 | Hold at zero | Requests held while a model wakes from zero, how holds end, and how long they last |
 | HTTP | Router endpoint latency, active requests, and provider calls |
+| Admin listener | Expiry of the certificate the admin listener serves over HTTPS |
 
 ## Metric labels and cardinality
 
@@ -613,6 +614,24 @@ Exported only with `--sync-store=valkey`. See [Run several routers](/deploy/mult
 | `hivenet_occupancy_credit_reclaims_total` | counter | Routers given up early because no agent was connected to them |
 | `hivenet_sync_unknown_routers` | gauge | Routers the agents report a connection to that the store does not list |
 | `hivenet_admission_reaped_total` | counter | Occupancy reservations released because they outlived any request (a leak caught; should stay `0`) |
+
+## Admin listener certificate
+
+Exported only when the admin listener serves HTTPS (`--admin-tls-cert-file`, `--admin-tls-key-file`). See [Admin listener](/reference/configuration-reference#admin-listener).
+
+```promql
+hivenet_admin_tls_cert_expiry_timestamp_seconds
+```
+
+Unix time at which the certificate the admin listener serves expires. It moves forward when the router picks up a renewed certificate (it re-reads the files every minute); a renewal that is refused or never written leaves it where it was.
+
+Alert well before expiry:
+
+```yaml
+- alert: HivenetAdminTLSCertExpiringSoon
+  expr: hivenet_admin_tls_cert_expiry_timestamp_seconds - time() < 7 * 24 * 3600
+  labels: {severity: warning}
+```
 
 ## Dynamic key pushes
 
