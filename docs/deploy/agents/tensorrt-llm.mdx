@@ -1,0 +1,84 @@
+---
+title: "TensorRT-LLM agent"
+description: "Connect a TensorRT-LLM server to Hivenet Router and understand the metrics and routing limitations of this engine."
+sidebarTitle: "TensorRT-LLM"
+---
+
+Connect a TensorRT-LLM inference server to Hivenet Router by running the agent alongside the server.
+
+## Before you start
+
+You need:
+
+- a running Hivenet Router deployment
+- a TensorRT-LLM model and server
+- the Hivenet Router agent binary or Docker image
+- network access from the agent to the router
+- the same JWT secret used by the router
+
+The commands below assume the agent and TensorRT-LLM server run on the same host, so the agent can reach the server at `localhost:8000`. Add the router address and authentication options required by your deployment when you start the agent.
+
+## Start TensorRT-LLM
+
+Start the server on port `8000`:
+
+```bash
+trtllm-serve <model> --host 0.0.0.0 --port 8000
+```
+
+Wait for the server to become ready, then check its health endpoint:
+
+```bash
+curl -i http://localhost:8000/health
+```
+
+The agent discovers the served model from `/v1/models`. To check the model IDs yourself, run:
+
+```bash
+curl http://localhost:8000/v1/models \
+  | jq '.data[].id'
+```
+
+The server's OpenAI-compatible chat endpoint is `POST /v1/chat/completions`; requests from the router reach it through the agent.
+
+## Start the agent
+
+Run the agent with the TensorRT-LLM engine and the server's base URL:
+
+```bash
+hivenet-agent --engine trtllm --backend-url http://localhost:8000
+```
+
+Add `--model <model-id>` if you want to select the model explicitly instead of using model discovery from `/v1/models`.
+
+## Verify the connection
+
+Check the agent in the router's routing table and confirm its model and engine are registered. The model name used by clients must match the model registered by the agent.
+
+## TensorRT-LLM metrics
+
+For routing metrics, set `return_perf_metrics: true` in the `trtllm-serve` extra options. The agent reads metrics from `/prometheus/metrics`. If performance metrics are disabled or that endpoint is unavailable, the agent can still register and forward requests, but engine routing metrics are unavailable.
+
+Do not use TensorRT-LLM's `/metrics` endpoint for these metrics. It reports iteration statistics that are cleared on read. The agent never polls `/metrics`; it polls only `/prometheus/metrics`.
+
+| Signal | TensorRT-LLM metric | Router field |
+| --- | --- | --- |
+| KV-cache utilization | `trtllm_kv_cache_utilization` | `kv_cache_utilization` |
+| KV-cache capacity in tokens | `trtllm_kv_cache_max_blocks` × `trtllm_kv_cache_tokens_per_block` | `kv_capacity_tokens` |
+| Running requests | `trtllm_num_requests_running` | `running_requests` |
+| Waiting requests | `trtllm_num_requests_waiting` | `waiting_requests` |
+| Time to first token | `trtllm_time_to_first_token_seconds` histogram | Average and P90 TTFT |
+| Decode tokens | `trtllm_generation_tokens_total` | Decode token total |
+| Decode time | `trtllm_request_decode_time_seconds_sum` | Decode seconds total |
+
+For a multi-rank server, the adapter currently derives KV capacity from the first reported series; it does not sum capacity across ranks.
+
+TensorRT-LLM does not provide an inter-token latency (ITL) metric to this integration. ITL-based policy gates therefore have less signal on this engine. See [Policy YAML reference](/routing/policy-yaml-reference) for policy gates and [Engine metrics](/observability/engine-metrics) for router metric details.
+
+## Prefix-aware routing and cache isolation
+
+TensorRT-LLM does not provide a chat-template tokenize endpoint to the agent. For [prefix-aware routing](/routing/prefix-aware-routing), the agent reports text anchors instead of tokenized prompt blocks.
+
+<Warning>
+  TensorRT-LLM does not provide per-tenant prefix-cache isolation. When the router runs with `--cache-salt`, registering a TensorRT-LLM agent logs a cache-isolation warning, and the agent is counted in `hivenet_cache_isolation_gaps`. Do not treat a salted router as isolating tenants' TensorRT-LLM prefix caches.
+</Warning>
