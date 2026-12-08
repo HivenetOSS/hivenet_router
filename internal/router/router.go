@@ -149,8 +149,10 @@ type Router struct {
 	sessionManager *auth.SessionManager
 	jwtValidator   *auth.JWTValidator
 	grpcTLSCert    tls.Certificate
-	agents         *AgentRegistry
-	executor       *policy.Executor
+	// adminCerts serves HTTPS on the admin listener (nil = no admin TLS).
+	adminCerts *api.CertReloader
+	agents     *AgentRegistry
+	executor   *policy.Executor
 	// prefixIndex is the prefix memory of prefix-aware routing (memo, board,
 	// pending notes), fed by the agents through /prefix-state.
 	prefixIndex *prefixindex.Index
@@ -362,6 +364,13 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := ValidateIsolationSettings(cfg); err != nil {
 		return nil, err
 	}
+	if err := ValidateAdminListener(cfg); err != nil {
+		return nil, err
+	}
+	adminCerts, err := loadAdminCerts(cfg)
+	if err != nil {
+		return nil, err
+	}
 	for _, w := range IsolationWarnings(cfg) {
 		log.Warn(w)
 	}
@@ -557,6 +566,7 @@ func New(cfg *config.Config) (*Router, error) {
 		sessionManager:       sessionManager,
 		jwtValidator:         jwtValidator,
 		grpcTLSCert:          tlsCert,
+		adminCerts:           adminCerts,
 		agents:               agents,
 		executor:             executor,
 		prefixIndex:          prefixIx,
@@ -989,6 +999,9 @@ func (r *Router) startHTTPServer() {
 		HideAgentIdentity:     r.cfg.HideAgentIdentity,
 	})
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
+	if r.cfg.AdminAddr != "" {
+		server.SetAdminListener(r.cfg.AdminAddr, r.adminCerts)
+	}
 	r.apiServer.Store(server)
 	if err := server.Start(); err != nil {
 		log.Errorf("HTTP server error: %v", err)

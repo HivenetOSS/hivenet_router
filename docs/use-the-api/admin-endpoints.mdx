@@ -42,6 +42,8 @@ Use these endpoints to inspect agents, models, storage, and routing state; updat
 
 The dynamic key endpoints return HTTP `501` unless the router is using dynamic API authentication.
 
+By default `/admin/*` is served on the HTTP API port (`--http-port`). With `--admin-addr` it moves to its own listener, optionally over HTTPS: see [Admin listener](/reference/configuration-reference#admin-listener).
+
 ## Configure admin authentication
 
 The admin API is for operators, not browsers: its responses carry no CORS headers, and a CORS preflight to `/admin/*` is not answered, so a web page on another origin cannot read admin responses.
@@ -1188,8 +1190,8 @@ Common statuses include:
 
 ## Operational guidance
 
-- Keep `/admin/*` on a private management network where possible.
-- Use HTTPS through a reverse proxy or load balancer.
+- Keep `/admin/*` on a private management network where possible: `--admin-addr` serves it on its own port, which network controls can restrict.
+- Use HTTPS: the admin listener's own TLS (`--admin-tls-cert-file`, `--admin-tls-key-file`), or a reverse proxy or load balancer.
 - Use different values for client and admin API keys.
 - Rotate admin keys through the router environment and restart the process.
 - Do not log raw client or admin keys.

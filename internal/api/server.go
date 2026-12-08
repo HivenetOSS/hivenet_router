@@ -7,7 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"path"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -111,6 +115,14 @@ type Server struct {
 	// httpServer is the net/http server behind the gin engine. It is built in
 	// NewServer (before Start runs in a goroutine) so Shutdown can reach it.
 	httpServer *http.Server
+
+	// adminServer, when set (SetAdminListener), serves /admin/* on its own
+	// address, optionally over TLS (adminCerts), and httpServer no longer
+	// does. Nil = /admin/* on httpServer, as before.
+	adminServer *http.Server
+	adminCerts  *CertReloader
+	stopReload  chan struct{}
+	stopOnce    sync.Once
 
 	// inflight counts requests inside the middleware chain. Its defer runs
 	// after AuditMiddleware's (registered later), so when it reaches zero every
@@ -377,19 +389,70 @@ func (s *Server) registerRoutes() {
 	}
 }
 
-// Close stops the server's bounded access-log drain goroutine. Call it on
-// shutdown (the HTTP server itself is stopped by the process exiting).
+// SetAdminListener moves the admin API to its own listener at addr: from
+// then on /admin/* is served only there, and the HTTP API port answers it 404
+// like an unknown path; the admin listener answers 404 to everything else.
+// With certs the admin listener serves HTTPS (TLS 1.2 minimum) and re-reads
+// the certificate every CertReloadInterval. Call it before Start.
+func (s *Server) SetAdminListener(addr string, certs *CertReloader) {
+	s.httpServer.Handler = onlyPaths(s.engine, false)
+	s.adminServer = &http.Server{Addr: addr, Handler: onlyPaths(s.engine, true)}
+	s.adminCerts = certs
+	if certs != nil {
+		s.adminServer.TLSConfig = certs.TLSConfig()
+		s.stopReload = make(chan struct{})
+	}
+}
+
+// isAdminPath reports whether a request path is under /admin, after cleaning
+// it as the router would (a trailing slash or a dot segment does not escape).
+func isAdminPath(p string) bool {
+	p = path.Clean("/" + p)
+	return p == "/admin" || strings.HasPrefix(p, "/admin/")
+}
+
+// onlyPaths serves the admin paths (admin=true) or every other path
+// (admin=false) through h, and 404s the rest.
+func onlyPaths(h http.Handler, admin bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isAdminPath(r.URL.Path) != admin {
+			http.NotFound(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// Close stops the server's bounded access-log drain goroutine and the admin
+// certificate reload. Call it on shutdown (the HTTP server itself is stopped
+// by the process exiting).
 func (s *Server) Close() {
+	s.stopCertReload()
 	if s.accessLogWriter != nil {
 		_ = s.accessLogWriter.Close()
 	}
 }
 
+func (s *Server) stopCertReload() {
+	if s.stopReload != nil {
+		s.stopOnce.Do(func() { close(s.stopReload) })
+	}
+}
+
 // ServeHTTP serves one request through the full middleware chain and route
-// table, exactly as Start does over TCP. Tests use it to exercise the real
-// wiring (auth groups, middleware order) without opening a port.
+// table, exactly as the HTTP API port does over TCP. Tests use it to exercise
+// the real wiring (auth groups, middleware order) without opening a port.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.engine.ServeHTTP(w, r)
+	s.httpServer.Handler.ServeHTTP(w, r)
+}
+
+// AdminHandler is what the admin listener serves (nil without
+// SetAdminListener). Tests use it like ServeHTTP.
+func (s *Server) AdminHandler() http.Handler {
+	if s.adminServer == nil {
+		return nil
+	}
+	return s.adminServer.Handler
 }
 
 // Routes returns every registered method+path. Tests walk it so that a new
@@ -400,13 +463,39 @@ func (s *Server) Routes() gin.RoutesInfo {
 
 // Start starts the HTTP server. It blocks until Shutdown is called or the
 // listener fails; a graceful shutdown returns nil.
+//
+// With an admin listener (SetAdminListener) its address is bound first: a
+// listener that cannot bind is returned as the error and nothing is served,
+// so a router never runs without its admin API.
 func (s *Server) Start() error {
+	if s.adminServer != nil {
+		ln, err := net.Listen("tcp", s.adminServer.Addr)
+		if err != nil {
+			return fmt.Errorf("admin listener: %w", err)
+		}
+		go s.serveAdmin(ln)
+	}
 	log.Infof("HTTP API starting on %s", s.port)
 	err := s.httpServer.ListenAndServe()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+func (s *Server) serveAdmin(ln net.Listener) {
+	var err error
+	if s.adminCerts != nil {
+		go s.adminCerts.Run(CertReloadInterval, s.stopReload)
+		log.Infof("Admin API starting on %s (HTTPS, certificate expires %s)", s.adminServer.Addr, s.adminCerts.NotAfter().UTC().Format(time.RFC3339))
+		err = s.adminServer.ServeTLS(ln, "", "")
+	} else {
+		log.Infof("Admin API starting on %s (plain HTTP)", s.adminServer.Addr)
+		err = s.adminServer.Serve(ln)
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Errorf("admin API server error: %v", err)
+	}
 }
 
 // Shutdown stops accepting new requests and waits for in-flight requests to
@@ -419,7 +508,24 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.httpServer == nil {
 		return nil
 	}
-	if err := s.httpServer.Shutdown(ctx); err != nil {
+	s.stopCertReload()
+	var adminErr error
+	var wg sync.WaitGroup
+	if s.adminServer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if adminErr = s.adminServer.Shutdown(ctx); adminErr != nil {
+				_ = s.adminServer.Close()
+			}
+		}()
+	}
+	err := s.httpServer.Shutdown(ctx)
+	wg.Wait()
+	if err == nil {
+		err = adminErr
+	}
+	if err != nil {
 		_ = s.httpServer.Close()
 		// Wait briefly for the cancelled handlers to run their deferred audit
 		// write before the caller closes the audit writer.

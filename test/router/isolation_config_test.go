@@ -172,6 +172,7 @@ func TestIsolation_MultiTenantWarnsOnPlaintextValkey(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.DefaultConfig()
 			cfg.MultiTenant, cfg.SyncStore = true, "valkey"
+			cfg.AdminAddr = "127.0.0.1:8443" // a local admin listener: no admin warning
 			tc.mutate(cfg)
 			if got := len(router.IsolationWarnings(cfg)) > 0; got != tc.warns {
 				t.Errorf("warnings %v, want a warning %v", router.IsolationWarnings(cfg), tc.warns)

@@ -19,6 +19,20 @@ type Config struct {
 	MetricsPort   string
 	P2PPort       string
 	P2PListenAddr string
+	// AdminAddr, when set, serves the admin API (/admin/*) on its own
+	// listener at this address, and only there: the HTTP API port
+	// (HTTPPort) no longer answers /admin/*. Empty = /admin/* on HTTPPort,
+	// as before.
+	// Flag: --admin-addr   Env: HIVENET_ROUTER_ADMIN_ADDR
+	AdminAddr string
+	// AdminTLSCertFile and AdminTLSKeyFile, both set, serve the admin
+	// listener over HTTPS (TLS 1.2 minimum) with this PEM certificate and
+	// key. The files are re-read every minute, so a renewed certificate is
+	// picked up without a restart. They require AdminAddr.
+	// Flags: --admin-tls-cert-file, --admin-tls-key-file
+	// Env: HIVENET_ROUTER_ADMIN_TLS_CERT_FILE, HIVENET_ROUTER_ADMIN_TLS_KEY_FILE
+	AdminTLSCertFile string
+	AdminTLSKeyFile  string
 	// P2PAnnounceAddr overrides the address advertised to agents via the gRPC
 	// auth response. Required when the router runs behind NAT or inside Docker,
 	// where the local listen address is not reachable from outside.
@@ -415,6 +429,9 @@ func LoadFromEnv() *Config {
 	if v := os.Getenv("HIVENET_ROUTER_METRICS_PORT"); v != "" {
 		cfg.MetricsPort = v
 	}
+	cfg.AdminAddr = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_ADMIN_ADDR"))
+	cfg.AdminTLSCertFile = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_ADMIN_TLS_CERT_FILE"))
+	cfg.AdminTLSKeyFile = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_ADMIN_TLS_KEY_FILE"))
 	if v := os.Getenv("HIVENET_ROUTER_P2P_PORT"); v != "" {
 		cfg.P2PPort = v
 	}
