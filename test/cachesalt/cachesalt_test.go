@@ -208,6 +208,8 @@ func TestCapabilities_Gaps(t *testing.T) {
 		{"llamacpp", "b12277-0a1ef30", nil},
 		{"llamacpp", "b11794-0a1ef30", []string{"/v1/messages"}},
 		{"llamacpp", "", []string{"/v1/messages"}},
+		{"nim", "", both},
+		{"nim", "2.1.7", both},
 		{"ollama", "0.12.0", both},
 		{"custom", "", both},
 	} {
