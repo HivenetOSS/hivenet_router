@@ -209,6 +209,8 @@ func TestCapabilities_Gaps(t *testing.T) {
 		{"llamacpp", "b11794-0a1ef30", []string{"/v1/messages"}},
 		{"llamacpp", "", []string{"/v1/messages"}},
 		{"ollama", "0.12.0", both},
+		{"trtllm", "", both},
+		{"trtllm", "1.4.0", both},
 		{"custom", "", both},
 	} {
 		if got := caps.Gaps(tc.engine, tc.version); strings.Join(got, ",") != strings.Join(tc.want, ",") {
