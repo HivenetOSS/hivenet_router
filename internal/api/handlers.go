@@ -176,11 +176,6 @@ type Handlers struct {
 	// timeout defines how long a request may run before failing.
 	timeout time.Duration
 
-	// providerValidator validates that any fallback_provider declared in a policy
-	// has a configured API key. Called by PutPolicy before activating a new policy.
-	// May be nil when no providers are configured.
-	providerValidator func(*policy.Policy) error
-
 	// policyReloadObserver is called after each policy reload attempt.
 	// trigger is "api" or "sighup"; result is "success" or "error".
 	// May be nil when metrics are not configured.
@@ -311,7 +306,7 @@ type Handlers struct {
 }
 
 // NewHandlers initializes a Handlers instance with all required dependencies.
-// providerValidator, policyReloadObserver, limiter, onTokenLimited, keyRegistry,
+// policyReloadObserver, limiter, onTokenLimited, keyRegistry,
 // and healthyAgentCount may be nil (the per-model quota path falls back to the
 // legacy flat shape when healthyAgentCount is nil).
 func NewHandlers(
@@ -320,7 +315,6 @@ func NewHandlers(
 	requestQueue chan *domain.PendingRequest,
 	timeout time.Duration,
 	executor *policy.Executor,
-	providerValidator func(*policy.Policy) error,
 	policyReloadObserver func(trigger, result string),
 	limiter auth.RateLimiter,
 	onTokenLimited func(MetricContext),
@@ -344,7 +338,6 @@ func NewHandlers(
 		requestQueue:         requestQueue,
 		timeout:              timeout,
 		executor:             executor,
-		providerValidator:    providerValidator,
 		policyReloadObserver: policyReloadObserver,
 		limiter:              limiter,
 		onTokenLimited:       onTokenLimited,
@@ -1402,6 +1395,9 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	c.Set(auditKeyAgentID, resp.ProcessedBy)
 	if resp.Body == nil {
 		c.Set(auditKeyUsageSource, usageSource(usageExact))
+		// After the estimate fallback above, which drops any cached count:
+		// a usage the engine did not report has no cache hit to bill.
+		setCachedAudit(c, int64(resp.Usage.CachedTokens), resp.Usage.CachedKnown, int64(resp.Usage.PromptTokens))
 	}
 	h.copyBackendHeaders(c, resp.HttpHeaders, m.requestID)
 	c.Status(http.StatusOK)
@@ -1444,6 +1440,7 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 		c.Set(auditKeyOutputTokens, ct)
 	}
 	c.Set(auditKeyUsageSource, usageSource(pending.StreamedPromptExact.Load()))
+	setCachedAudit(c, pending.StreamedCachedTokens.Load(), pending.StreamedCachedKnown.Load(), pending.StreamedPromptTokens.Load())
 	h.chargeOutputRate(c, req, m, int(pending.StreamedCompletionTokens.Load()))
 	h.chargeInputShortfall(c, req, m, pending, int(pending.StreamedPromptTokens.Load()), pending.StreamedPromptExact.Load())
 	h.learnInputTokens(req, pending, int(pending.StreamedPromptTokens.Load()), pending.StreamedPromptExact.Load())
@@ -1514,6 +1511,7 @@ func writeErrorResponse(c *gin.Context, pending *domain.PendingRequest, err erro
 	if re.Usage != nil {
 		c.Set(auditKeyInputTokens, int64(re.Usage.PromptTokens))
 		c.Set(auditKeyOutputTokens, int64(re.Usage.CompletionTokens))
+		setCachedAudit(c, int64(re.Usage.CachedTokens), re.Usage.CachedKnown, int64(re.Usage.PromptTokens))
 	}
 	if re.AgentID != "" {
 		c.Set(auditKeyAgentID, re.AgentID)
@@ -1855,6 +1853,8 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 		c.Set(auditKeyInputTokens, int64(resp.Usage.PromptTokens))
 		c.Set(auditKeyOutputTokens, int64(0))
 		c.Set(auditKeyUsageSource, usageSource(!resp.UsageEstimated))
+		// Embeddings and rerank: "unknown" unless the engine reported a cache hit.
+		setCachedAudit(c, int64(resp.Usage.CachedTokens), resp.Usage.CachedKnown, int64(resp.Usage.PromptTokens))
 		if pending.RemainingTokens >= 0 {
 			c.Header(headerRateLimitRemainingTokens, strconv.Itoa(pending.RemainingTokens))
 		}

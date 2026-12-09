@@ -147,23 +147,22 @@ type ChatResponse struct {
 	UsageEstimated bool `json:"-"`
 }
 
-// providerProcessedByPrefix marks a response served by a cloud provider
-// fallback (OpenAI/Anthropic) instead of a local agent; the providers stamp
-// ProcessedBy as "provider:<engine>".
+// providerProcessedByPrefix is the ProcessedBy stamp the provider clients
+// (OpenAI/Anthropic) put on their responses, "provider:<engine>"; the router
+// restamps a BYOK response "byok:<engine>" (BYOKProcessedByPrefix).
 const providerProcessedByPrefix = "provider:"
 
-// ServedByProvider reports whether this response came from the cloud provider
-// fallback rather than a local GPU replica. Provider tokens are billed to the
-// operator's provider account and consume no local KV cache or decode
-// throughput, so the local-resource accounting (OTPM charge, estimator
-// learning) must skip them.
+// ServedByProvider reports whether this response came from an external
+// provider (the client's own account, BYOK) rather than a local GPU replica.
+// Provider tokens consume no local KV cache or decode throughput, so the
+// local-resource accounting (OTPM charge, estimator learning) must skip them.
 func (r *ChatResponse) ServedByProvider() bool {
 	return strings.HasPrefix(r.ProcessedBy, providerProcessedByPrefix) || strings.HasPrefix(r.ProcessedBy, BYOKProcessedByPrefix)
 }
 
 // BYOKProcessedByPrefix marks a response served by the client's own provider
 // account (ProcessedBy "byok:openai"): the audit log and billing tell it
-// apart from the operator's provider ("provider:openai").
+// apart from local GPU work, since the client pays its provider directly.
 const BYOKProcessedByPrefix = "byok:"
 
 // Choice represents a response choice
@@ -186,6 +185,54 @@ type Usage struct {
 	CachedKnown  bool `json:"-"`
 }
 
+// BoundCached bounds an engine-reported cached prompt count to [0, input]:
+// the cached tokens are part of the prompt, so billing never charges more of
+// them than the prompt it metered. clamped reports that the engine's count
+// was out of range and had to be bounded.
+func BoundCached(cached, input int) (n int, clamped bool) {
+	if input < 0 {
+		input = 0
+	}
+	switch {
+	case cached < 0:
+		return 0, true
+	case cached > input:
+		return input, true
+	}
+	return cached, false
+}
+
+// ClampCached bounds CachedTokens to [0, PromptTokens] in place (BoundCached)
+// when the engine reported it, and reports whether it had to. An unreported
+// count stays 0.
+func (u *Usage) ClampCached() bool {
+	if !u.CachedKnown {
+		u.CachedTokens = 0
+		return false
+	}
+	var clamped bool
+	u.CachedTokens, clamped = BoundCached(u.CachedTokens, u.PromptTokens)
+	return clamped
+}
+
+// AnthropicPromptTokens returns the whole prompt of an Anthropic-shaped usage
+// object. In that shape input_tokens EXCLUDES the prompt tokens read from or
+// written to the prompt cache (Anthropic's convention, also vLLM's /v1/messages
+// since v0.24/v0.26): prompt = input_tokens + cache_read_input_tokens +
+// cache_creation_input_tokens. ok is false when none of the three is present.
+func AnthropicPromptTokens(input, cacheRead, cacheCreation *int) (int, bool) {
+	if input == nil && cacheRead == nil && cacheCreation == nil {
+		return 0, false
+	}
+	total := 0
+	for _, v := range []*int{input, cacheRead, cacheCreation} {
+		if v != nil && *v > 0 {
+			total += *v
+		}
+	}
+	return total, true
+}
+
 // UnmarshalJSON also accepts the Anthropic usage shape (input_tokens /
 // output_tokens, no total), normalizing it into the OpenAI-named fields.
 // Without this, every /v1/messages response parsed as zero usage, so the
@@ -195,15 +242,16 @@ type Usage struct {
 // (TotalTokens > 0) hold for both dialects.
 func (u *Usage) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-		InputTokens      int `json:"input_tokens"`
-		OutputTokens     int `json:"output_tokens"`
+		PromptTokens     int  `json:"prompt_tokens"`
+		CompletionTokens int  `json:"completion_tokens"`
+		TotalTokens      int  `json:"total_tokens"`
+		InputTokens      *int `json:"input_tokens"`
+		OutputTokens     int  `json:"output_tokens"`
 		Details          *struct {
 			CachedTokens *int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
-		CacheRead *int `json:"cache_read_input_tokens"`
+		CacheRead     *int `json:"cache_read_input_tokens"`
+		CacheCreation *int `json:"cache_creation_input_tokens"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -216,8 +264,10 @@ func (u *Usage) UnmarshalJSON(data []byte) error {
 	u.PromptTokens = raw.PromptTokens
 	u.CompletionTokens = raw.CompletionTokens
 	u.TotalTokens = raw.TotalTokens
-	if u.PromptTokens == 0 && raw.InputTokens > 0 {
-		u.PromptTokens = raw.InputTokens
+	if u.PromptTokens == 0 {
+		if p, ok := AnthropicPromptTokens(raw.InputTokens, raw.CacheRead, raw.CacheCreation); ok {
+			u.PromptTokens = p
+		}
 	}
 	if u.CompletionTokens == 0 && raw.OutputTokens > 0 {
 		u.CompletionTokens = raw.OutputTokens

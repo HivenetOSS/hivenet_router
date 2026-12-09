@@ -95,7 +95,7 @@ func startProcessor(t *testing.T, forward router.ForwardFunc, opts ...router.Pro
 	exec, counters, m := newExec(t)
 	queue := make(chan *domain.PendingRequest, 1)
 	allOpts := append([]router.ProcessorOption{router.WithForwardFunc(forward)}, opts...)
-	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil, allOpts...)
+	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, allOpts...)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go p.Start(ctx)
@@ -279,7 +279,7 @@ func TestDispatchDeadline_NoEviction(t *testing.T) {
 func TestDispatchDeadline_DoesNotPenalizeAgent(t *testing.T) {
 	exec, counters, m := newExec(t)
 	queue := make(chan *domain.PendingRequest, 1)
-	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil,
+	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil,
 		router.WithForwardFunc(func(_ context.Context, a *domain.Agent, _ *domain.PendingRequest) (*domain.ChatResponse, float64, error) {
 			a.DecrementLoad()
 			return nil, 5, deadlineTimeout()
@@ -323,7 +323,7 @@ func TestDispatchDeadline_DoesNotPenalizeAgent(t *testing.T) {
 func TestDispatchDeadline_TimeoutStreakGatesHungAgent(t *testing.T) {
 	exec, counters, m := newExec(t)
 	queue := make(chan *domain.PendingRequest, 1)
-	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil,
+	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil,
 		router.WithForwardFunc(func(_ context.Context, a *domain.Agent, _ *domain.PendingRequest) (*domain.ChatResponse, float64, error) {
 			a.DecrementLoad()
 			return nil, 5, deadlineTimeout()
@@ -380,7 +380,7 @@ func TestDispatchClientError_DoesNotPenalizeAgent(t *testing.T) {
 				a.DecrementLoad()
 				return nil, 5, domain.NewRouterError(code, "rejected by backend", domain.SourceBackend)
 			}
-			p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil,
+			p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil,
 				router.WithForwardFunc(forward), router.WithPeerCloser(&fakePeerCloser{}))
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
@@ -417,7 +417,7 @@ func TestProcessor_UnsentRequestLeavesAgentCounters(t *testing.T) {
 	exec, counters, m := newExec(t)
 	queue := make(chan *domain.PendingRequest, 1)
 	calls := 0
-	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil,
+	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil,
 		router.WithForwardFunc(func(_ context.Context, a *domain.Agent, _ *domain.PendingRequest) (*domain.ChatResponse, float64, error) {
 			calls++
 			a.DecrementLoad()

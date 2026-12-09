@@ -67,13 +67,13 @@ fallback_chain[0]
 fallback_chain[1]
   │ exhausted
   ▼
-external_fallback (API key) or fallback_provider (policy)
+external_fallback (the API key's own provider account)
   │ unavailable or failed
   ▼
 Error
 ```
 
-The external step is separate from the local chain. It uses the API key's [`external_fallback`](/routing/provider-fallback#bring-your-own-key) when the key has one, and otherwise the policy's `fallback_provider`. `fallback_provider` is a top-level policy field rather than an item inside `fallback_chain`, and it is deprecated: give each client an `external_fallback` on its API key instead.
+The external step is separate from the local chain and belongs to the API key, not the policy: it uses the key's [`external_fallback`](/routing/provider-fallback#bring-your-own-key), the client's own provider account, when the key has one. A policy cannot declare an external provider (the former `fallback_provider` was removed).
 
 ## When Hivenet Router advances
 
@@ -326,7 +326,7 @@ But each backend must expose the same registered model name.
 
 A fallback chain cannot replace the requested model with another local model.
 
-Use an external fallback (the API key's `external_fallback`, or the deprecated policy `fallback_provider`) when you deliberately want a final provider-specific model substitution for supported chat requests.
+Use the API key's `external_fallback` when you deliberately want a final provider-specific model substitution for supported chat requests.
 
 ## Graduated relaxation
 
@@ -559,44 +559,21 @@ Reversing those two steps would prefer the engine type over geographic locality.
 
 ## Add provider fallback
 
-External provider fallback comes after every local step.
+External provider fallback comes after every local step. It is set on the client's API key, not in the policy: the client's own provider account and credential (bring your own key).
 
 ```yaml
-routing_policy:
-  match:
-    region: EU-France
-    engine: vllm
-  strategy: least-loaded
-
-fallback_chain:
-  - name: any-local-agent
-    match: {}
-    strategy: least-loaded
-
-fallback_provider:
-  engine: openai
+# auth.yaml, on the client's key
+external_fallback:
+  provider: openai
   model: gpt-4o-mini
-```
-
-Set the provider credential in the router environment:
-
-```bash
-export HIVENET_ROUTER_OPENAI_API_KEY="<openai-api-key>"
-```
-
-or:
-
-```bash
-export HIVENET_ROUTER_ANTHROPIC_API_KEY="<anthropic-api-key>"
+  api_key_env: "ACME_OPENAI_KEY"
 ```
 
 <Warning>
-  `fallback_provider` and these router credentials are deprecated, and the router logs a warning when it loads them. Give each client an [`external_fallback`](/routing/provider-fallback#bring-your-own-key) on its API key instead; it takes precedence over the policy's `fallback_provider`.
-
   Provider fallback serves only non-streaming `POST /v1/chat/completions` requests. A request to any other endpoint (`/v1/messages`, `/v1/messages/count_tokens`, embeddings, reranking), or with `"stream": true`, is never sent to a provider and fails with the local error.
 </Warning>
 
-See [Provider fallback](/routing/provider-fallback) for supported fields, request translation, streaming limitations, and failure behavior.
+See [Provider fallback](/routing/provider-fallback) for the dynamic-key form, request translation, streaming limitations, and failure behavior.
 
 ## Observe fallback activity
 
@@ -618,11 +595,11 @@ rate(
 )
 ```
 
-Requests served by the operator's provider through the policy's `fallback_provider` (requests served by a key's `external_fallback` are not counted here):
+Requests served by the clients' own provider accounts (a key's `external_fallback`):
 
 ```promql
 rate(
-  hivenet_policy_provider_fallback_total[5m]
+  hivenet_routing_requests_routed_total{region="byok"}[5m]
 )
 ```
 
@@ -886,9 +863,7 @@ Fallback is a continuity mechanism. It should not quietly become the normal rout
     - the request has not already exceeded its deadline
     - the request is a non-streaming `POST /v1/chat/completions` request
     - the request's scope is `all`
-    - the API key has an `external_fallback`, or `fallback_provider` is at the top level
-    - the provider engine and model are configured
-    - for `fallback_provider`, the corresponding API key environment variable is set
+    - the API key has an `external_fallback` with a provider and model
   </Accordion>
 
   <Accordion title="The exhausted metric increases despite provider fallback">

@@ -7,6 +7,7 @@
 package config_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -163,22 +164,19 @@ func TestLoadFromEnv_QueueDepthZeroHonoured(t *testing.T) {
 	}
 }
 
-// TestLoadFromEnv_ProviderKeys: each provider API-key env var must produce one
-// entry in the Providers slice, keyed by provider name.
-func TestLoadFromEnv_ProviderKeys(t *testing.T) {
+// TestLoadFromEnv_RemovedProviderKeys: the router-wide provider keys of the
+// removed fallback_provider are no longer used: when set, config records only
+// their names, so the router can warn that it ignores them, and never fails.
+func TestLoadFromEnv_RemovedProviderKeys(t *testing.T) {
 	t.Setenv("HIVENET_ROUTER_OPENAI_API_KEY", "sk-openai")
 	t.Setenv("HIVENET_ROUTER_ANTHROPIC_API_KEY", "sk-anthropic")
 	c := config.LoadFromEnv()
-	if len(c.Providers) != 2 {
-		t.Fatalf("expected 2 providers, got %d: %+v", len(c.Providers), c.Providers)
+	want := []string{"HIVENET_ROUTER_OPENAI_API_KEY", "HIVENET_ROUTER_ANTHROPIC_API_KEY"}
+	if !slices.Equal(c.IgnoredProviderKeyEnvs, want) {
+		t.Errorf("IgnoredProviderKeyEnvs = %v, want %v", c.IgnoredProviderKeyEnvs, want)
 	}
-	// Order is unspecified, so index by name before asserting keys.
-	seen := map[string]string{}
-	for _, p := range c.Providers {
-		seen[p.Name] = p.APIKey
-	}
-	if seen["openai"] != "sk-openai" || seen["anthropic"] != "sk-anthropic" {
-		t.Errorf("provider keys wrong: %+v", seen)
+	if len(c.EnvErrors) != 0 {
+		t.Errorf("EnvErrors = %v, want none: the keys are ignored, not an error", c.EnvErrors)
 	}
 }
 

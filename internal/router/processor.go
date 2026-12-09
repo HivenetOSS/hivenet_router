@@ -42,8 +42,9 @@ import (
 // match → exclude_if → strategy pipeline is applied per request, with automatic
 // fallback chain advancement on forward failures.
 //
-// When all policy steps are exhausted and the policy declares a fallback_provider,
-// the request is forwarded to the configured closed-source provider via HTTPS.
+// When all policy steps are exhausted and the request's API key carries an
+// external_fallback (bring your own key), the request is forwarded to the
+// client's own provider account via HTTPS.
 
 // PeerCloser drops all libp2p connections to a peer so the next outbound request
 // re-dials a fresh one. Implemented by network.Network (host.Network()); a fake is
@@ -87,10 +88,6 @@ type RequestProcessor struct {
 	metrics      *metrics.RouterMetrics
 	counters     *metrics.UniversalCounterStore
 	sem          chan struct{} // semaphore that caps concurrent in-flight forwards
-	// providers maps provider engine name ("openai", "anthropic") to its implementation.
-	// Populated at startup from config; only configured providers are present (missing key means not configured).
-	providers map[string]provider.Provider
-
 	// providerBaseURLs overrides provider endpoints by name (see
 	// WithProviderBaseURLs); nil = the providers' public APIs.
 	providerBaseURLs map[string]string
@@ -122,7 +119,6 @@ type RequestProcessor struct {
 
 // NewRequestProcessor creates a new request processor.
 // maxConcurrent limits how many agent-forward goroutines may run at once.
-// providers may be nil or empty when no closed-source providers are configured.
 // limiter may be nil when auth is disabled.
 func NewRequestProcessor(
 	requestQueue chan *domain.PendingRequest,
@@ -131,7 +127,6 @@ func NewRequestProcessor(
 	m *metrics.RouterMetrics,
 	counters *metrics.UniversalCounterStore,
 	maxConcurrent int,
-	providers map[string]provider.Provider,
 	limiter auth.RateLimiter,
 	opts ...ProcessorOption,
 ) *RequestProcessor {
@@ -142,7 +137,6 @@ func NewRequestProcessor(
 		metrics:       m,
 		counters:      counters,
 		sem:           make(chan struct{}, maxConcurrent),
-		providers:     providers,
 		limiter:       limiter,
 		evictCooldown: defaultEvictCooldown,
 		lastEvict:     make(map[peer.ID]time.Time),
@@ -374,10 +368,9 @@ func (p *RequestProcessor) dispatchWithPolicy(pending *domain.PendingRequest) {
 
 		agent, err := session.Select(ctx)
 		if err != nil {
-			// All local policy steps exhausted — try the external fallback: the
-			// key's own provider account (BYOK) first, else the policy's
-			// fallback_provider (deprecated).
-			target, streamRefused := p.externalTarget(pending, session)
+			// All local policy steps exhausted — try the external fallback:
+			// the key's own provider account (BYOK).
+			target, streamRefused := p.externalTarget(pending)
 			if target != nil {
 				p.serveExternally(pending, target)
 				return
@@ -748,7 +741,9 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		p.chargePoolingTokens(pending, tokens)
 
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, tokens, 0)
+		// Embeddings and rerank: no engine reports a prefix-cache hit, so
+		// nothing is metered as cached input.
+		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, tokens, 0, 0)
 		decrement()
 		p.counters.RecordSuccess(agent, tokens, 0, rttMs)
 		headers := resp.Header.Clone()
@@ -867,6 +862,13 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
 		return nil, rttMs, fmt.Errorf("invalid response format: %w", err)
 	}
+	// Cached input is billed from the engine's count only, bounded to the
+	// prompt it is part of. The prefix check compares the prediction with
+	// the engine's raw count, as before.
+	rawCached := chatResp.Usage.CachedTokens
+	if chatResp.Usage.ClampCached() {
+		p.metrics.CachedInputClamped(model)
+	}
 
 	// Daily budget: settle the hold set at admission with the tokens the
 	// backend reports (its prompt and completion; the held estimate for a
@@ -905,8 +907,8 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	}
 
 	p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens)
-	p.checkPrefix(agent, pending, chatResp.Usage.CachedTokens, chatResp.Usage.CachedKnown)
+	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens, chatResp.Usage.CachedTokens)
+	p.checkPrefix(agent, pending, rawCached, chatResp.Usage.CachedKnown)
 	decrement()
 	p.counters.RecordSuccess(agent, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens, rttMs)
 	chatResp.ProcessedBy = agent.ID.String()
@@ -1031,6 +1033,21 @@ func (p *RequestProcessor) drainStream(
 	pending.StreamedPromptTokens.Store(int64(prompt))
 	pending.StreamedCompletionTokens.Store(int64(completion))
 	pending.StreamedPromptExact.Store(meter.HaveUsage())
+	// Cached input: the engine's count only (OpenAI final usage chunk,
+	// Anthropic message_start / message_delta), bounded to the prompt.
+	rawCached, reported := meter.Cached()
+	// Without an exact prompt count the prompt is the router's estimate: the
+	// engine's cached count cannot be bounded against it, so it is not billed.
+	cachedKnown := reported && meter.HaveUsage()
+	cached := 0
+	if cachedKnown {
+		var clamped bool
+		if cached, clamped = domain.BoundCached(rawCached, prompt); clamped {
+			p.metrics.CachedInputClamped(model)
+		}
+	}
+	pending.StreamedCachedTokens.Store(int64(cached))
+	pending.StreamedCachedKnown.Store(cachedKnown)
 	exactPrompt := 0
 	if meter.HaveUsage() {
 		exactPrompt = prompt
@@ -1044,9 +1061,11 @@ func (p *RequestProcessor) drainStream(
 			p.metrics.TenantTokenLimited(pending.TenantID, pending.KeyID, pending.DeploymentID, "output")
 		}
 	}
-	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, prompt, completion)
-	if cached, known := meter.Cached(); known {
-		p.checkPrefix(agent, pending, cached, true)
+	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, prompt, completion, cached)
+	// The prefix check does not need the bound: it sees the engine's raw
+	// count, as before.
+	if reported {
+		p.checkPrefix(agent, pending, rawCached, true)
 	}
 	// Release the in-flight slot before recording the success, mirroring the
 	// non-streaming path (decrement before RecordSuccess) so the
@@ -1279,34 +1298,27 @@ func (rc *errCaptureReader) Read(p []byte) (int, error) {
 
 // externalTarget is where a request goes when no local agent can serve it.
 type externalTarget struct {
-	kind     string // "byok" (the key's own account) or "cloud" (the operator's, deprecated)
+	kind     string // "byok": the key's own provider account
 	provider string
 	model    string
 	call     func() (*domain.ChatResponse, error)
 }
 
 // externalTarget returns the external fallback for a request no local agent
-// could serve, or nil: the key's own provider account (BYOK) first, else the
-// policy's fallback_provider. Only a non-streaming chat completion qualifies,
+// could serve, or nil: the key's own provider account (BYOK). Only a
+// non-streaming chat completion qualifies,
 // the one shape the providers' clients send and decode: an Anthropic
 // /v1/messages body, a token count or an embedding would be answered as a
 // chat completion. And never a request bound to a scope: the provider runs
 // outside the operator's sites. streamRefused reports a streaming request
 // that a fallback would otherwise have taken.
-func (p *RequestProcessor) externalTarget(pending *domain.PendingRequest, session *policy.Session) (t *externalTarget, streamRefused bool) {
-	if pending.Capability != domain.CapabilityLLM || (pending.Path != "" && pending.Path != chatCompletionsPath) || !externalAllowed(pending) {
+func (p *RequestProcessor) externalTarget(pending *domain.PendingRequest) (t *externalTarget, streamRefused bool) {
+	fb := pending.ExternalFallback
+	if fb == nil || pending.Capability != domain.CapabilityLLM || (pending.Path != "" && pending.Path != chatCompletionsPath) || !externalAllowed(pending) {
 		return nil, false
 	}
-	switch fb, fp := pending.ExternalFallback, session.FallbackProvider(); {
-	case fb != nil:
-		t = &externalTarget{kind: "byok", provider: fb.Provider, model: fb.Model,
-			call: func() (*domain.ChatResponse, error) { return p.tryBYOK(pending, fb) }}
-	case fp != nil:
-		t = &externalTarget{kind: "cloud", provider: fp.Engine, model: fp.Model,
-			call: func() (*domain.ChatResponse, error) { return p.tryProviderFallback(pending, fp.Engine, fp.Model) }}
-	default:
-		return nil, false
-	}
+	t = &externalTarget{kind: "byok", provider: fb.Provider, model: fb.Model,
+		call: func() (*domain.ChatResponse, error) { return p.tryBYOK(pending, fb) }}
 	if pending.Request != nil && pending.Request.Stream {
 		return nil, true
 	}
@@ -1336,11 +1348,10 @@ func (p *RequestProcessor) serveExternally(pending *domain.PendingRequest, t *ex
 	resp, err := t.call()
 	if err == nil {
 		p.metrics.RequestRouted(t.kind, t.provider, t.model, pending.TenantID)
-		if t.kind == "cloud" {
-			// The operator's fallback only: BYOK is counted under kind "byok".
-			p.metrics.PolicyProviderFallbackRouted(pending.Request.Model)
+		if resp.Usage.ClampCached() {
+			p.metrics.CachedInputClamped(pending.Request.Model)
 		}
-		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.CachedTokens)
 		// The daily budgets count an externally served request at its held
 		// prompt estimate, as before holds: the provider's usage is not
 		// local GPU work.
@@ -1369,8 +1380,8 @@ func externalAllowed(pending *domain.PendingRequest) bool {
 }
 
 // WithProviderBaseURLs overrides the providers' API endpoints by provider
-// name ("openai", "anthropic"), for the operator's providers and the clients'
-// own (BYOK) alike: an OpenAI-compatible gateway, a regional endpoint.
+// name ("openai", "anthropic") for the clients' own provider accounts (BYOK):
+// an OpenAI-compatible gateway, a regional endpoint.
 func WithProviderBaseURLs(urls map[string]string) ProcessorOption {
 	return func(p *RequestProcessor) { p.providerBaseURLs = urls }
 }
@@ -1398,8 +1409,8 @@ func (p *RequestProcessor) tryBYOK(pending *domain.PendingRequest, fb *domain.Ex
 	if err != nil {
 		return nil, fmt.Errorf("provider %s: %w", fb.Provider, err)
 	}
-	// Billing and the audit log tell it apart from the operator's provider:
-	// the client pays the provider directly.
+	// Billing and the audit log tell it apart from local GPU work: the client
+	// pays the provider directly.
 	resp.ProcessedBy = domain.BYOKProcessedByPrefix + fb.Provider
 	if err := withRawBody(resp); err != nil {
 		return nil, err
@@ -1422,32 +1433,6 @@ func withRawBody(resp *domain.ChatResponse) error {
 	}
 	resp.RawBytes = raw
 	return nil
-}
-
-// tryProviderFallback forwards pending to the named closed-source provider using the
-// specified model. It is called only after all local policy steps are exhausted.
-// Returns the ChatResponse on success, or an error if the provider is not configured
-// or the HTTPS call fails.
-func (p *RequestProcessor) tryProviderFallback(pending *domain.PendingRequest, engine, model string) (*domain.ChatResponse, error) {
-	prov, ok := p.providers[engine]
-	if !ok {
-		return nil, fmt.Errorf("provider %q is not configured (missing API key)", engine)
-	}
-
-	ctx, cancel := context.WithDeadline(context.Background(), pending.Deadline)
-	defer cancel()
-
-	log.Infof("Forwarding request %s to provider fallback %s (model: %s)", pending.ID, engine, model)
-	start := time.Now()
-	resp, err := prov.Complete(ctx, pending.Request, model)
-	if err != nil {
-		return nil, fmt.Errorf("provider %s: %w", engine, err)
-	}
-	log.Infof("Provider fallback %s succeeded for request %s (%.0fms)", engine, pending.ID, float64(time.Since(start).Milliseconds()))
-	if err := withRawBody(resp); err != nil {
-		return nil, err
-	}
-	return resp, nil
 }
 
 // isNonRetryable reports whether an ErrorCode represents a client-side failure

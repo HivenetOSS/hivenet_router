@@ -32,7 +32,6 @@ import (
 	"hivenet_router/internal/metrics"
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/prefixindex"
-	"hivenet_router/internal/provider"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/semantic"
 	"hivenet_router/internal/storage"
@@ -185,10 +184,6 @@ type Router struct {
 	// the disconnect marks the agent unhealthy: a late heartbeat can never
 	// mark a disconnected agent healthy again.
 	connHealthMu sync.Mutex
-
-	// providers maps engine name to the configured closed-source provider.
-	// Built once at startup from cfg.Providers; read-only after that.
-	providers map[string]provider.Provider
 
 	// processorCancel stops the request processor goroutine on shutdown.
 	processorCancel context.CancelFunc
@@ -755,37 +750,14 @@ func (r *Router) Start() error {
 
 	log.Infof("libp2p address: %s", p2p.GetP2PAddress(r.p2pHost))
 
-	// Build closed-source provider map from config (keyed by engine name).
-	r.providers = make(map[string]provider.Provider, len(r.cfg.Providers))
-	for _, pc := range r.cfg.Providers {
-		prov, err := provider.New(provider.Config{Name: pc.Name, APIKey: pc.APIKey, BaseURL: r.cfg.ProviderBaseURLs[pc.Name], Metrics: r.metrics})
-		if err != nil {
-			return fmt.Errorf("provider: %w", err)
-		}
-		r.providers[pc.Name] = prov
-		log.Warnf("Provider API key loaded: %s — deprecated: the operator's provider keys and fallback_provider will be removed; give clients an external_fallback (their own provider key) on their API key instead", pc.Name)
-	}
-
-	// Fail fast: if the global policy declares a fallback_provider, the API key must be present.
-	if err := r.validateProviderPolicy(r.executor.GetPolicy()); err != nil {
-		return err
-	}
-	// Same check for every named policy.
-	for name, np := range r.executor.GetNamedPolicies() {
-		if err := r.validateProviderPolicy(np); err != nil {
-			return fmt.Errorf("named policy %q: %w", name, err)
-		}
-	}
-
-	// Log the effective fallback provider declared by the active policy.
-	if fp := r.executor.GetPolicy().FallbackProvider; fp != nil {
-		log.Infof("Provider fallback active: %s (model: %s)", fp.Engine, fp.Model)
-	} else {
-		log.Info("Provider fallback: not configured in policy")
+	// The router-wide provider keys served the removed fallback_provider:
+	// a client's external fallback is its own provider account (BYOK).
+	for _, env := range r.cfg.IgnoredProviderKeyEnvs {
+		log.Warnf("%s is set but ignored: the operator's provider fallback (fallback_provider) was removed; give each client's API key an external_fallback (bring your own key) instead", env)
 	}
 
 	// Create request processor now that httpHost is ready
-	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.providers, r.rateLimiter,
+	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
 		WithPrefixKeys(prefixKeys(r.cfg, r.salter)),
 		WithPrefixScope(prefixScope(r.salter)),
@@ -979,7 +951,6 @@ func (r *Router) startHTTPServer() {
 		r.requestQueue,
 		r.cfg.RequestTimeout,
 		r.executor,
-		r.validateProviderPolicy,
 		r.metrics.PolicyReload,
 		r.rateLimiter,
 		func(mc api.MetricContext) {
@@ -1040,29 +1011,6 @@ func (r *Router) startHTTPServer() {
 	if err := server.Start(); err != nil {
 		log.Errorf("HTTP server error: %v", err)
 	}
-}
-
-// validateProviderPolicy checks that if the policy declares a fallback_provider,
-// the corresponding provider is configured (API key is set). This is called both
-// at startup and on SIGHUP policy reload to catch mismatches early.
-func (r *Router) validateProviderPolicy(p *policy.Policy) error {
-	if fp := p.FallbackProvider; fp != nil {
-		if !provider.IsSupported(fp.Engine) {
-			return fmt.Errorf("policy declares fallback_provider engine %q: unknown engine — supported: openai, anthropic", fp.Engine)
-		}
-		if _, ok := r.providers[fp.Engine]; !ok {
-			engine := strings.ToLower(fp.Engine)
-			switch engine {
-			case "openai":
-				return fmt.Errorf("policy declares fallback_provider engine %q but no API key is configured — set HIVENET_ROUTER_OPENAI_API_KEY", fp.Engine)
-			case "anthropic":
-				return fmt.Errorf("policy declares fallback_provider engine %q but no API key is configured — set HIVENET_ROUTER_ANTHROPIC_API_KEY", fp.Engine)
-			default:
-				return fmt.Errorf("policy declares fallback_provider engine %q but this engine is not supported; supported engines: openai, anthropic", fp.Engine)
-			}
-		}
-	}
-	return nil
 }
 
 // limiterIdleTTL is how long an occupancy state must sit empty before the GC
@@ -1147,9 +1095,6 @@ func (r *Router) watchPolicyReload() {
 			p, err := policy.Load(r.cfg.PolicyFile)
 			if err != nil {
 				log.Errorf("SIGHUP: policy reload failed (%v) — keeping previous policy active", err)
-				r.metrics.PolicyReload("sighup", "error")
-			} else if err := r.validateProviderPolicy(p); err != nil {
-				log.Errorf("SIGHUP: policy reload rejected (%v) — keeping previous policy active", err)
 				r.metrics.PolicyReload("sighup", "error")
 			} else if err := r.checkAdmissionAgainstKeys([]*policy.Policy{p}); err != nil {
 				log.Errorf("SIGHUP: policy reload rejected (%v) — keeping previous policy active", err)
@@ -1480,13 +1425,8 @@ func (r *Router) reloadPolicyModelDir() {
 		_, prevHadDefault = r.policyDirHashes["_default.yml"]
 	}
 	if snap.Global != nil {
-		if err := r.validateProviderPolicy(snap.Global); err != nil {
-			log.Errorf("SIGHUP: _default.yaml validation failed (%v) — keeping previous global policy", err)
-			reloadOK = false
-		} else {
-			r.executor.SetPolicy(snap.Global)
-			log.Infof("SIGHUP: global policy reloaded from %s/_default.yaml", r.cfg.PolicyModelDir)
-		}
+		r.executor.SetPolicy(snap.Global)
+		log.Infof("SIGHUP: global policy reloaded from %s/_default.yaml", r.cfg.PolicyModelDir)
 	} else if prevHadDefault {
 		// _default.yaml was deleted — revert all models to the built-in default.
 		r.executor.SetPolicy(policy.Default())
@@ -1565,11 +1505,6 @@ func (r *Router) reloadPolicyModelDir() {
 			}
 		}
 
-		if err := r.validateProviderPolicy(np); err != nil {
-			log.Errorf("SIGHUP: named policy %q validation failed (%v) — skipping", stem, err)
-			reloadOK = false
-			continue
-		}
 		valid[stem] = np
 	}
 

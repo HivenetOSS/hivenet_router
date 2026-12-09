@@ -86,7 +86,7 @@ func newIsoServerWith(t *testing.T, keys []auth.APIKeyEntry, models []string) *i
 	healthy := func(string) int { return 1 }
 	h := api.NewHandlers(
 		aliasStorage{models: models}, nil, q, 2*time.Second,
-		nil, nil, nil, lim,
+		nil, nil, lim,
 		nil, nil, nil, nil, nil, nil,
 		healthy,
 		nil, nil, nil, nil, nil, nil, nil,
@@ -570,7 +570,7 @@ func aclServer(t *testing.T, iso api.Isolation) *isoServer {
 	q := make(chan *domain.PendingRequest, 8)
 	lim := newCountingLimiter()
 	h := api.NewHandlers(aliasStorage{models: []string{"chat", "coder"}}, nil, q, 2*time.Second,
-		exec, nil, nil, lim, nil, nil, nil, nil, nil, nil, healthy, nil, nil, nil, nil, nil, nil, nil)
+		exec, nil, lim, nil, nil, nil, nil, nil, nil, healthy, nil, nil, nil, nil, nil, nil, nil)
 	h.SetIsolation(iso)
 	rpm, tpd := 100, 0
 	prov, err := auth.NewStaticKeyProvider([]auth.APIKeyEntry{
@@ -969,7 +969,7 @@ func TestIsolation_ModelDetailHidesAgentIdentity(t *testing.T) {
 		healthy := func(string) int { return 1 }
 		lim := &fakeLimiter{}
 		h := api.NewHandlers(identityStorage{}, nil, make(chan *domain.PendingRequest, 1), time.Second,
-			nil, nil, nil, lim, nil, nil, nil, nil, nil, nil, healthy, nil, nil, nil, nil, nil, nil, nil)
+			nil, nil, lim, nil, nil, nil, nil, nil, nil, healthy, nil, nil, nil, nil, nil, nil, nil)
 		h.SetIsolation(api.Isolation{HideAgentIdentity: hide})
 		apiProv, _ := auth.NewStaticKeyProvider([]auth.APIKeyEntry{{KeyHash: sha256Hex(isoKeyA), Metadata: auth.KeyMetadata{Name: "a", Owner: "tenant-a"}}})
 		adminProv, _ := auth.NewStaticAdminKeyProvider([]string{isoAdminKey})
