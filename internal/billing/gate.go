@@ -196,6 +196,7 @@ type Gate struct {
 	buf     map[string]UsageRecord // compacted outage buffer: request id (running) or "f:"+id (final)
 	spool   *spool
 
+	closed        bool  // Close started: no new background work
 	pricesVersion int64 // version of g.prices (Snapshot.PricesVersion)
 
 	refreshSem chan struct{} // bounds concurrent background refreshes
@@ -328,6 +329,9 @@ func (g *Gate) Close() {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
+		g.mu.Lock()
+		g.closed = true // under g.mu: no refresh starts after this (see refreshDueLocked)
+		g.mu.Unlock()
 		close(g.stop)
 		g.stopped.Wait()
 		g.mu.Lock()
@@ -479,6 +483,9 @@ func (g *Gate) decideLocked(e *entry, now time.Time) (Decision, bool) {
 func (g *Gate) refreshDueLocked(e *entry, now time.Time) bool {
 	if !e.authorized || e.refreshing || !g.Reachable() {
 		return false
+	}
+	if g.closed {
+		return false // closing: Close is waiting on g.stopped, nothing new may join it
 	}
 	// Jittered per user (1/2 to 3/4 of the TTL) so a resync, which stamps
 	// every user alike, does not make them all refresh at once.

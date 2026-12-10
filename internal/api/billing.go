@@ -146,10 +146,13 @@ func finishBilling(c *gin.Context, t *billing.Ticket) {
 	}
 	outcome, reason := billing.OutcomeOK, ""
 	switch status := c.Writer.Status(); {
-	case c.Request.Context().Err() != nil:
-		outcome, reason = billing.OutcomeAborted, billing.ReasonClientGone
+	// Truncation first: drainStream leaves it empty when the client really
+	// left, so a set reason is a platform failure. A client that closes on
+	// the error frame must not turn it into a charge.
 	case c.GetString(ctxKeyStreamTruncated) != "":
 		outcome, reason = billing.OutcomeInterrupted, c.GetString(ctxKeyStreamTruncated)
+	case c.Request.Context().Err() != nil:
+		outcome, reason = billing.OutcomeAborted, billing.ReasonClientGone
 	case status >= 400 && c.GetString(auditKeyErrorCode) != "":
 		outcome = billing.OutcomeError
 	}

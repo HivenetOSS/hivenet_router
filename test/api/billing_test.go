@@ -5,7 +5,9 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -353,4 +355,61 @@ func TestBillingAdmit_ProviderAnswerNotBilled(t *testing.T) {
 	if r, ok := svc.final(id); ok {
 		t.Fatalf("a provider-answered request was billed: %+v", r)
 	}
+}
+
+// TestBillingAdmit_TruncatedStreamIsNotBilledWhenClientCloses: a stream the
+// backend broke is interrupted (not billed) even when the client's context is
+// already done when the request ends (it closed on the error frame).
+func TestBillingAdmit_TruncatedStreamIsNotBilledWhenClientCloses(t *testing.T) {
+	svc := newBillingService(t, billing.Snapshot{UserID: "acme", Authorized: true, Amount: 1000, Subscribers: 1, Version: 1})
+	q := make(chan *domain.PendingRequest, 1)
+	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
+	h.SetBilling(newBillingGate(t, svc.srv.URL))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w := httptest.NewRecorder()
+		r := gin.New()
+		r.POST("/v1/chat/completions", func(c *gin.Context) {
+			c.Set("tenant_id", "acme")
+			c.Next()
+		}, h.BillingAdmit(), h.Passthrough)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(billedChat))).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+	}()
+
+	var id string
+	select {
+	case pending := <-q:
+		id = pending.ID
+		pr, pw := io.Pipe()
+		pending.StreamDone = make(chan struct{})
+		pending.StreamedCompletionTokens.Store(40)
+		pending.StreamedPromptTokens.Store(3)
+		pending.StreamTruncated.Store("missing_terminal")
+		go func() {
+			_, _ = pw.Write([]byte("data: {}\n\n"))
+			cancel() // the client closes on the error frame
+			close(pending.StreamDone)
+			pw.Close()
+		}()
+		pending.Response <- &domain.ChatResponse{Body: pr, ProcessedBy: "agent-1"}
+	case <-time.After(2 * time.Second):
+		t.Fatal("request not queued")
+	}
+	<-done
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if r, ok := svc.final(id); ok {
+			if r.Outcome != billing.OutcomeInterrupted || r.Reason != billing.ReasonMissingTerm {
+				t.Fatalf("final = %+v, want interrupted/missing_terminal", r)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no final usage record reached the billing service")
 }

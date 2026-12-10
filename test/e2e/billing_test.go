@@ -327,3 +327,88 @@ func TestBillingE2E_ClientGoneIsBilledForWhatItReceived(t *testing.T) {
 		return n == 3
 	})
 }
+
+// brokenStreamBackend streams `chunks` chunks and then drops the connection
+// without a terminal event: a backend that breaks mid-generation.
+func brokenStreamBackend(t *testing.T, chunks int) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"id":"x","object":"chat.completion","created":1,"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"PONG"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`, stubModel)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		for i := 0; i < chunks; i++ {
+			fmt.Fprintf(w, `data: {"id":"x","object":"chat.completion.chunk","created":1,"model":%q,"choices":[{"index":0,"delta":{"content":"abcd"},"finish_reason":null}]}`+"\n\n", stubModel)
+			fl.Flush()
+			time.Sleep(5 * time.Millisecond)
+		}
+		// no finish_reason, no [DONE]: drop the connection
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				conn.Close()
+			}
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestBillingE2E_BrokenBackendStreamIsNotBilled: a backend that breaks mid-
+// stream is a platform failure (interrupted, not billed) even when the client
+// closes the moment it reads the router's error frame.
+func TestBillingE2E_BrokenBackendStreamIsNotBilled(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	f := newFakeBilling(t)
+	f.users["acme"] = map[string]any{"user_id": "acme", "authorized": true, "amount": 1e6, "subscribers": 1, "version": 1,
+		"prices": map[string]any{"*": map[string]float64{"output": 1}}, "prices_version": 1}
+	backend := brokenStreamBackend(t, 10)
+	baseURL := billedStack(t, f.srv.URL, backend, testKey{Token: "tok-acme", Owner: "acme", Name: "k"})
+
+	const runs = 10
+	for i := 0; i < runs; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/chat/completions", bytes.NewReader([]byte(fmt.Sprintf(
+			`{"model":%q,"messages":[{"role":"user","content":"ping"}],"stream":true,"stream_options":{"include_usage":true}}`, stubModel))))
+		req.Header.Set("Authorization", "Bearer tok-acme")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			if strings.Contains(sc.Text(), "stream_truncated") || strings.Contains(sc.Text(), "error") {
+				break // close as soon as the error frame is read
+			}
+		}
+		cancel()
+		resp.Body.Close()
+	}
+
+	waitFor(t, 10*time.Second, "all finals", func() bool {
+		n := 0
+		for _, r := range f.finals() {
+			if r["user_id"] != "acme" {
+				continue
+			}
+			if r["outcome"] != "interrupted" {
+				t.Fatalf("final = %v, want interrupted (a broken backend stream is not billed)", r)
+			}
+			n++
+		}
+		return n == runs
+	})
+}
