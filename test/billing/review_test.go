@@ -462,3 +462,100 @@ func TestSpoolLockedPerRouter(t *testing.T) {
 		t.Fatalf("another router id in the same directory: %v", err)
 	}
 }
+
+// TestFinishNeverRecordsLessThanTracked: an estimated final (a client that
+// left before the totals were known) never records less than the stream
+// already showed.
+func TestFinishNeverRecordsLessThanTracked(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 1e9, Subscribers: 1, Version: 1})
+	g := newGate(t, f, nil)
+	tk, _ := admit(t, g, "alice", "r1")
+	tk.Bind(func() {})
+	tk.Track(50)
+	tk.Finish(0, 0, false, billing.OutcomeAborted, billing.ReasonClientGone)
+	eventually(t, "final", func() bool { return f.finals()["r1"].OutputTokens == 50 })
+}
+
+// TestCachedInputTokensOnFinal: the cached count the backend reported is on
+// the final record, and only there.
+func TestCachedInputTokensOnFinal(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 1e9, Subscribers: 1, Version: 1})
+	g := newGate(t, f, nil)
+	tk, _ := admit(t, g, "alice", "c1")
+	tk.Bind(func() {})
+	tk.SetCached(64)
+	tk.Finish(100, 10, true, billing.OutcomeOK, "")
+	eventually(t, "final", func() bool { return f.finals()["c1"].CachedInputTokens == 64 })
+}
+
+// TestCutStreamAtShutdownIsBilled: a stream billing already cut and that is
+// still running at Close is aborted with the cut reason (billed), not
+// interrupted/shutdown.
+func TestCutStreamAtShutdownIsBilled(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 1e9, Subscribers: 1, Version: 1})
+	g := newGate(t, f, nil)
+	eventually(t, "push stream", g.Reachable)
+	tk, _ := admit(t, g, "alice", "s1")
+	tk.Bind(func() {})
+	tk.Track(100)
+	f.push <- billing.Snapshot{UserID: "alice", Event: "block", Authorized: false, Reason: billing.ReasonNoCredits, Cut: true, Version: 2}
+	eventually(t, "cut", func() bool { return tk.Cut() != "" })
+	g.Close()
+	r := f.finals()["s1"]
+	if r.Outcome != billing.OutcomeAborted || r.Reason != billing.ReasonNoCredits || r.OutputTokens != 100 {
+		t.Fatalf("final = %+v, want aborted/no_credits/100", r)
+	}
+}
+
+// TestPriceTableHasItsOwnVersion: a state fresh for one user but carrying an
+// older table, or an empty one, never replaces the newer table.
+func TestPriceTableHasItsOwnVersion(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "a", Authorized: true, Amount: 10, Low: true, Subscribers: 1, Version: 1,
+		Prices: map[string]billing.Price{"*": {Output: 1}}, PricesVersion: 7})
+	f.set(billing.Snapshot{UserID: "b", Authorized: true, Amount: 1e9, Subscribers: 1, Version: 1,
+		Prices: map[string]billing.Price{"*": {Output: 0.001}}, PricesVersion: 3})
+	f.set(billing.Snapshot{UserID: "c", Authorized: true, Amount: 1e9, Subscribers: 1, Version: 1,
+		Prices: map[string]billing.Price{}, PricesVersion: 99})
+	g := newGate(t, f, nil)
+	w1, _ := admit(t, g, "a", "w1")
+	w1.Discard()
+	admit(t, g, "b", "w2")
+	admit(t, g, "c", "w3")
+	tk, _ := admit(t, g, "a", "p1")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tk.Bind(cancel)
+	tk.Track(10) // at the version-7 price (1 per token) this is the whole balance
+	if ctx.Err() == nil {
+		t.Fatal("an older or empty price table replaced the current one")
+	}
+}
+
+// TestBufferCapIsCheap: re-buffering thousands of records over the cap does
+// not stall admissions (the cap runs once per batch, not per record).
+func TestBufferCapIsCheap(t *testing.T) {
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 1e12, Subscribers: 1, Version: 1})
+	g := newGate(t, f, func(c *billing.Config) { c.SpoolMaxRecords = 20000 })
+	eventually(t, "push stream", g.Reachable)
+	warm, _ := admit(t, g, "alice", "warm")
+	warm.Discard()
+	f.down.Store(true)
+	eventually(t, "outage", func() bool { return !g.Reachable() })
+	start := time.Now()
+	for i := 0; i < 30000; i++ {
+		tk, d := admit(t, g, "alice", fmt.Sprintf("b%d", i))
+		if !d.Admitted() {
+			t.Fatalf("admit %d: %+v", i, d)
+		}
+		tk.Bind(func() {})
+		tk.Finish(1, 1, true, billing.OutcomeOK, "")
+	}
+	if el := time.Since(start); el > 5*time.Second {
+		t.Fatalf("30000 finishes in an outage took %v", el)
+	}
+}

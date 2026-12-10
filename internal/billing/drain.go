@@ -65,12 +65,14 @@ func (g *Gate) bufferLocked(rec UsageRecord, spool bool) {
 			g.buf[rec.RequestID] = rec
 		}
 	}
-	g.capBufferLocked()
 }
 
 // capBufferLocked keeps the outage buffer within SpoolMaxRecords: the oldest
 // running counts go first (the service still gets their final, or closes the
 // stream from the missing heartbeat), finals only when nothing else is left.
+// Callers run it once per batch of bufferLocked calls, not per record: it
+// sorts the buffer. A dropped final is billable usage lost, so it is logged
+// (at most once a minute) as well as counted.
 func (g *Gate) capBufferLocked() {
 	over := len(g.buf) - g.cfg.SpoolMaxRecords
 	if over <= 0 {
@@ -91,9 +93,19 @@ func (g *Gate) capBufferLocked() {
 		}
 		return all[i].ts < all[j].ts
 	})
+	finals := 0
 	for _, x := range all[:over] {
 		delete(g.buf, x.k)
 		g.m.bufferDropped.Inc()
+		if x.f {
+			finals++
+		}
+	}
+	g.droppedFinals += finals
+	if g.droppedFinals > 0 && g.now().Sub(g.lastDropLog) >= time.Minute {
+		log.Errorf("billing: outage buffer full (%d records): dropped %d final usage records, their usage is lost",
+			g.cfg.SpoolMaxRecords, g.droppedFinals)
+		g.droppedFinals, g.lastDropLog = 0, g.now()
 	}
 }
 
@@ -141,6 +153,7 @@ func (g *Gate) drainOnce() {
 			for i := sent; i < nFresh; i++ {
 				g.bufferLocked(all[i], true) // not in the spool yet
 			}
+			g.capBufferLocked()
 			g.bufGaugeLocked()
 			g.mu.Unlock()
 			return
@@ -164,6 +177,7 @@ func (g *Gate) drainOnce() {
 	empty := len(g.buf) == 0
 	if empty && g.spool != nil {
 		g.spool.pending = nil
+		g.spool.dropped = nil // nothing is spooled any more to forget
 	}
 	g.bufGaugeLocked()
 	g.mu.Unlock()
@@ -196,6 +210,7 @@ func (g *Gate) spoolLoop() {
 		for _, rec := range g.collectLocked() {
 			g.bufferLocked(rec, true)
 		}
+		g.capBufferLocked()
 		g.bufGaugeLocked()
 		g.mu.Unlock()
 		g.spoolSync()
@@ -210,6 +225,7 @@ func (g *Gate) replayLocked(recs []UsageRecord) {
 	for _, rec := range recs {
 		g.bufferLocked(rec, false)
 	}
+	g.capBufferLocked()
 	closed := 0
 	for id, rec := range g.buf {
 		if rec.Final || len(id) > 2 && id[:2] == "f:" {

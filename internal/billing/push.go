@@ -76,7 +76,7 @@ func (g *Gate) subscribeOnce(base string) (connected bool, err error) {
 	g.pushLast.Store(g.now().UnixMilli())
 	g.pushUp.Store(true)
 	g.m.pushUp.Set(1)
-	go g.resync() // the stream is registered: re-send every cached user
+	g.loop(g.resync) // the stream is registered: re-send every cached user
 
 	done := make(chan struct{})
 	defer close(done)

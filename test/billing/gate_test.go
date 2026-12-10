@@ -53,7 +53,9 @@ func newFakeService(t testing.TB) *fakeService {
 		f.lookups++
 		s, ok := f.users[id]
 		f.subs[id] = true
-		s.Prices = f.prices
+		if s.Prices == nil {
+			s.Prices = f.prices
+		}
 		f.mu.Unlock()
 		if !ok {
 			http.NotFound(w, r)
@@ -72,7 +74,9 @@ func newFakeService(t testing.TB) *fakeService {
 		f.mu.Lock()
 		for _, id := range req.Add {
 			if s, ok := f.users[id]; ok {
-				s.Prices = f.prices
+				if s.Prices == nil {
+					s.Prices = f.prices
+				}
 				out.States = append(out.States, s)
 			}
 		}
@@ -110,7 +114,9 @@ func newFakeService(t testing.TB) *fakeService {
 				return
 			case s := <-f.push:
 				f.mu.Lock()
-				s.Prices = f.prices
+				if s.Prices == nil {
+					s.Prices = f.prices
+				}
 				f.mu.Unlock()
 				b, _ := json.Marshal(s)
 				fmt.Fprintf(w, "data: %s\n\n", b)

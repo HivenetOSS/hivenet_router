@@ -156,8 +156,13 @@ const providerProcessedByPrefix = "provider:"
 // provider (the client's own account, BYOK) rather than a local GPU replica.
 // Provider tokens consume no local KV cache or decode throughput, so the
 // local-resource accounting (OTPM charge, estimator learning) must skip them.
-func (r *ChatResponse) ServedByProvider() bool {
-	return strings.HasPrefix(r.ProcessedBy, providerProcessedByPrefix) || strings.HasPrefix(r.ProcessedBy, BYOKProcessedByPrefix)
+func (r *ChatResponse) ServedByProvider() bool { return IsProviderAgent(r.ProcessedBy) }
+
+// IsProviderAgent reports whether a ProcessedBy / agent id names a provider
+// (the client's own BYOK account) rather than a local replica. Billing never
+// bills these.
+func IsProviderAgent(id string) bool {
+	return strings.HasPrefix(id, providerProcessedByPrefix) || strings.HasPrefix(id, BYOKProcessedByPrefix)
 }
 
 // BYOKProcessedByPrefix marks a response served by the client's own provider

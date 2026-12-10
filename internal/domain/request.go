@@ -127,6 +127,12 @@ type PendingRequest struct {
 	// interrupted, not billed.
 	StreamTruncated atomic.Value // string
 
+	// StreamDone is closed by the processor's streaming goroutine once the
+	// totals above are stored. Set (before the handler sees the response) only
+	// for a streamed response. A handler whose copy failed (the client went
+	// away) waits on it, so the totals it reads are the final ones.
+	StreamDone chan struct{}
+
 	// StreamedCachedTokens is the prompt tokens the engine reported serving
 	// from its prefix cache on a streamed response, bounded to
 	// StreamedPromptTokens, and StreamedCachedKnown whether it reported them

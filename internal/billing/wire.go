@@ -55,6 +55,11 @@ type Snapshot struct {
 	// from a state that was not stale. Without one it cannot count spend, so
 	// it falls back to counting tokens (Config.UnpricedTokenCost).
 	Prices map[string]Price `json:"prices,omitempty"`
+	// PricesVersion is the table's own version, monotonic: the table is
+	// global but Version is per user, so a state that is fresh for one user
+	// must not replace a newer table another user brought. An empty table is
+	// treated as missing.
+	PricesVersion int64 `json:"prices_version,omitempty"`
 }
 
 // Price is the cost of one token, in the unit of Snapshot.Amount.
@@ -126,6 +131,10 @@ type UsageRecord struct {
 	Kind         string `json:"kind,omitempty"` // chat | embedding | rerank
 	InputTokens  int    `json:"input_tokens"`
 	OutputTokens int    `json:"output_tokens"`
+	// CachedInputTokens is the part of InputTokens the backend reported
+	// serving from its prompt cache (final only; 0 when it did not report
+	// one). Compute may price it differently.
+	CachedInputTokens int `json:"cached_input_tokens,omitempty"`
 	// Exact: the counts came from the backend's usage object, not an estimate.
 	Exact   bool   `json:"exact"`
 	Final   bool   `json:"final"`

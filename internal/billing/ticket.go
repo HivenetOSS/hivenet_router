@@ -18,6 +18,7 @@ type Ticket struct {
 	started                    time.Time
 
 	input, output int     // latest counts
+	cached        int     // backend-reported cached prompt tokens (final only)
 	counted       float64 // spend already counted for this request
 	// inEpoch is the part of counted in the entry's current amount epoch:
 	// what Discard or a true-up may take back from localSpend. Spend counted
@@ -52,6 +53,17 @@ func (t *Ticket) Bind(cancel context.CancelFunc) {
 	if t.cut != "" {
 		t.g.cancels = append(t.g.cancels, cancel)
 	}
+}
+
+// SetCached records the prompt tokens the backend reported serving from its
+// prefix cache; call it before Finish, only for a count the backend reported.
+func (t *Ticket) SetCached(tokens int) {
+	if t == nil || tokens <= 0 {
+		return
+	}
+	t.g.mu.Lock()
+	defer t.g.mu.Unlock()
+	t.cached = tokens
 }
 
 // Cut reports why billing stopped the request ("" if it did not).
@@ -115,6 +127,10 @@ func (t *Ticket) Finish(inputTokens, outputTokens int, exact bool, outcome, reas
 	if t.cut != "" {
 		outcome, reason = OutcomeAborted, t.cut
 	}
+	if !exact {
+		// An estimate never records less than the stream already showed.
+		inputTokens, outputTokens = max(inputTokens, t.input), max(outputTokens, t.output)
+	}
 	g.finishLocked(t, inputTokens, outputTokens, exact, outcome, reason)
 }
 
@@ -138,11 +154,12 @@ func (t *Ticket) Discard() {
 	t.e.localSpend -= t.inEpoch
 	delete(t.e.running, t)
 	delete(g.running, t)
-	if _, buffered := g.buf[t.id]; buffered {
+	_, buffered := g.buf[t.id]
+	if buffered {
 		delete(g.buf, t.id)
 		g.bufGaugeLocked()
 	}
-	g.spool.dropLocked(t.id)
+	g.spool.dropLocked(t.id, buffered)
 	if t.sentAny {
 		rec := t.recordLocked(true)
 		rec.InputTokens, rec.OutputTokens = 0, 0
@@ -182,10 +199,14 @@ func (g *Gate) finishLocked(t *Ticket, in, out int, exact bool, outcome, reason 
 }
 
 func (t *Ticket) recordLocked(final bool) UsageRecord {
-	return UsageRecord{
+	rec := UsageRecord{
 		RequestID: t.id, UserID: t.user, KeyID: t.key, Model: t.model, Kind: t.kind,
 		InputTokens: t.input, OutputTokens: t.output, Final: final,
 		Site: t.g.cfg.Site, RouterID: t.g.cfg.RouterID, Instance: t.g.instance,
 		StartedAt: t.started.UnixMilli(), Ts: t.g.now().UnixMilli(),
 	}
+	if final {
+		rec.CachedInputTokens = t.cached
+	}
+	return rec
 }

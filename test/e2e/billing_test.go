@@ -6,6 +6,7 @@ package e2e
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -277,4 +278,52 @@ func TestBillingE2E_ReservedKeyNeverCallsService(t *testing.T) {
 	if b, _ := os.ReadFile(auditLogPath()); !bytes.Contains(b, []byte(`"billing_mode":"reserved"`)) {
 		t.Fatal("audit log has no billing_mode=reserved line")
 	}
+}
+
+// TestBillingE2E_ClientGoneIsBilledForWhatItReceived: a client that stops a
+// stream mid-way pays for the tokens it received (aborted/client_gone), not
+// 0, and the request is not recorded as a broken backend (interrupted).
+func TestBillingE2E_ClientGoneIsBilledForWhatItReceived(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	f := newFakeBilling(t)
+	f.users["acme"] = map[string]any{"user_id": "acme", "authorized": true, "amount": 1e6, "subscribers": 1, "version": 1,
+		"prices": map[string]any{"*": map[string]float64{"output": 1}}, "prices_version": 1}
+	backend := slowStreamBackend(t, 200, 20*time.Millisecond)
+	baseURL := billedStack(t, f.srv.URL, backend, testKey{Token: "tok-acme", Owner: "acme", Name: "k"})
+
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/chat/completions", bytes.NewReader([]byte(fmt.Sprintf(
+			`{"model":%q,"messages":[{"role":"user","content":"ping"}],"stream":true,"stream_options":{"include_usage":true}}`, stubModel))))
+		req.Header.Set("Authorization", "Bearer tok-acme")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc := bufio.NewScanner(resp.Body)
+		for chunks := 0; chunks < 30 && sc.Scan(); {
+			if strings.HasPrefix(sc.Text(), "data: {") {
+				chunks++
+			}
+		}
+		cancel()
+		resp.Body.Close()
+	}
+
+	waitFor(t, 10*time.Second, "three client_gone finals", func() bool {
+		n := 0
+		for _, r := range f.finals() {
+			if r["user_id"] != "acme" {
+				continue
+			}
+			if r["outcome"] != "aborted" || r["reason"] != "client_gone" || r["output_tokens"].(float64) < 30 {
+				t.Fatalf("final = %v, want aborted/client_gone with >= 30 output tokens", r)
+			}
+			n++
+		}
+		return n == 3
+	})
 }

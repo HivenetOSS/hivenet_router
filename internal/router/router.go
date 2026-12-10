@@ -2391,6 +2391,9 @@ func (r *Router) setupBilling() error {
 		log.Warn("Billing: HIVENET_ROUTER_BILLING_INSECURE is set: http:// service URLs accepted (tests only)")
 	}
 	if cfg.BillingTokenFile == "" {
+		if !cfg.BillingInsecure {
+			return errors.New("billing needs HIVENET_ROUTER_BILLING_TOKEN_FILE (the router's credential for the billing service); set HIVENET_ROUTER_BILLING_INSECURE only for tests")
+		}
 		log.Warn("Billing: no HIVENET_ROUTER_BILLING_TOKEN_FILE: calls to the billing service carry no credential")
 	}
 	g, err := billing.New(billing.Config{

@@ -1422,7 +1422,16 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	if flusher, ok := c.Writer.(http.Flusher); ok {
 		dst = &sseFlushingWriter{ResponseWriter: c.Writer, flusher: flusher}
 	}
-	io.Copy(dst, resp.Body) //nolint:errcheck
+	if _, err := io.Copy(dst, resp.Body); err != nil && pending.StreamDone != nil {
+		// The client went away: the copy returned before the processor stored
+		// the final totals. Close the pipe so its goroutine stops, then wait
+		// for the totals: the tokens the client received are billed.
+		resp.Body.Close()
+		select {
+		case <-pending.StreamDone:
+		case <-time.After(streamDoneWait):
+		}
+	}
 
 	// Streaming-only: overwrite the audit token counts with the real totals the
 	// processor's meter goroutine populated. They were 0 above because resp.Usage
@@ -1853,6 +1862,7 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 		c.Set(auditKeyInputTokens, int64(resp.Usage.PromptTokens))
 		c.Set(auditKeyOutputTokens, int64(0))
 		c.Set(auditKeyUsageSource, usageSource(!resp.UsageEstimated))
+		c.Set(ctxKeyUsageExact, !resp.UsageEstimated)
 		// Embeddings and rerank: "unknown" unless the engine reported a cache hit.
 		setCachedAudit(c, int64(resp.Usage.CachedTokens), resp.Usage.CachedKnown, int64(resp.Usage.PromptTokens))
 		if pending.RemainingTokens >= 0 {

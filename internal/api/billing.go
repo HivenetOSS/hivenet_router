@@ -6,6 +6,7 @@ package api
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -29,6 +30,10 @@ const ctxKeyBillingTicket = "billing_ticket"
 // ctxKeyStreamTruncated carries why the processor ended a stream the backend
 // broke, for the billing outcome (set by the handler after the stream).
 const ctxKeyStreamTruncated = "billing_stream_truncated"
+
+// streamDoneWait bounds how long the handler waits for the processor to store
+// a stream's totals after the client went away.
+const streamDoneWait = 5 * time.Second
 
 // billingRetryAfter is the Retry-After of a fail-closed refusal, in seconds.
 const billingRetryAfter = "5"
@@ -135,18 +140,21 @@ func finishBilling(c *gin.Context, t *billing.Ticket) {
 		t.Discard()
 		return
 	}
-	if strings.HasPrefix(agent, domain.BYOKProcessedByPrefix) || strings.HasPrefix(agent, "provider:") {
+	if domain.IsProviderAgent(agent) {
 		t.Discard()
 		return
 	}
 	outcome, reason := billing.OutcomeOK, ""
 	switch status := c.Writer.Status(); {
-	case c.GetString(ctxKeyStreamTruncated) != "":
-		outcome, reason = billing.OutcomeInterrupted, c.GetString(ctxKeyStreamTruncated)
 	case c.Request.Context().Err() != nil:
 		outcome, reason = billing.OutcomeAborted, billing.ReasonClientGone
+	case c.GetString(ctxKeyStreamTruncated) != "":
+		outcome, reason = billing.OutcomeInterrupted, c.GetString(ctxKeyStreamTruncated)
 	case status >= 400 && c.GetString(auditKeyErrorCode) != "":
 		outcome = billing.OutcomeError
+	}
+	if c.GetString(auditKeyCachedSource) == cachedSourceExact {
+		t.SetCached(auditInt(c, auditKeyCachedInputTokens)) // only what the backend reported
 	}
 	t.Finish(in, out, c.GetBool(ctxKeyUsageExact), outcome, reason)
 }

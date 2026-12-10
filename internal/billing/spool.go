@@ -28,6 +28,7 @@ type spool struct {
 	pending []UsageRecord
 	rewrite bool                // replace the file with pending (it was compacted)
 	dropped map[string]struct{} // request ids discarded since the last write
+	lines   int                 // records in the file (appends since the last rewrite)
 
 	fmu sync.Mutex // the file
 	f   *os.File
@@ -46,7 +47,10 @@ func openSpool(dir, routerID string) (*spool, []UsageRecord, error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, nil, fmt.Errorf("billing: spool %s is held by another router process (same router id?): %w", path, err)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, nil, fmt.Errorf("billing: spool %s is held by another router process (same router id?): %w", path, err)
+		}
+		return nil, nil, fmt.Errorf("billing: lock spool %s: %w", path, err)
 	}
 	recs, err := readSpool(f)
 	if err != nil {
@@ -79,7 +83,7 @@ func readSpool(f *os.File) ([]UsageRecord, error) {
 
 // dropLocked forgets request id: its pending records are removed, and the
 // next write compacts the file without it. Safe on a nil spool.
-func (s *spool) dropLocked(id string) {
+func (s *spool) dropLocked(id string, buffered bool) {
 	if s == nil {
 		return
 	}
@@ -89,7 +93,12 @@ func (s *spool) dropLocked(id string) {
 			kept = append(kept, r)
 		}
 	}
+	found := len(kept) != len(s.pending) || buffered
 	s.pending = kept
+	if !found {
+		// Never in the buffer or the spool file this outage: nothing to forget.
+		return
+	}
 	if s.dropped == nil {
 		s.dropped = map[string]struct{}{}
 	}
@@ -109,6 +118,12 @@ func (g *Gate) spoolSync() {
 	s.fmu.Lock()
 	defer s.fmu.Unlock()
 	g.mu.Lock()
+	// Compact once the file holds more than twice the buffer cap: every
+	// running update is appended, so a long outage would otherwise grow it
+	// without bound (and replay reads it into memory).
+	if s.lines+len(s.pending) > 2*g.cfg.SpoolMaxRecords {
+		s.rewrite = true
+	}
 	recs, rewrite := s.pending, s.rewrite || len(s.dropped) > 0
 	if rewrite {
 		recs = make([]UsageRecord, 0, len(g.buf))
@@ -116,6 +131,8 @@ func (g *Gate) spoolSync() {
 			recs = append(recs, r)
 		}
 	}
+	dropped := s.dropped
+	prevPending := s.pending
 	s.pending, s.rewrite, s.dropped = nil, false, nil
 	g.mu.Unlock()
 	if len(recs) == 0 && !rewrite {
@@ -127,9 +144,32 @@ func (g *Gate) spoolSync() {
 	} else {
 		err = writeRecords(s.f, recs)
 	}
+	if err == nil {
+		g.mu.Lock()
+		if rewrite {
+			s.lines = len(recs)
+		} else {
+			s.lines += len(recs)
+		}
+		g.mu.Unlock()
+	}
 	if err != nil {
 		g.m.spoolErrors.Inc()
 		log.Warnf("billing: spool write: %v", err)
+		// Keep what did not reach the disk: the next sync writes it (a
+		// compacted rewrite carries the whole buffer, so it is safe to retry).
+		g.mu.Lock()
+		s.rewrite = true
+		if !rewrite {
+			s.pending = append(prevPending, s.pending...)
+		}
+		for id := range dropped {
+			if s.dropped == nil {
+				s.dropped = map[string]struct{}{}
+			}
+			s.dropped[id] = struct{}{}
+		}
+		g.mu.Unlock()
 	}
 }
 
@@ -188,6 +228,9 @@ func (g *Gate) spoolClear() {
 	}
 	if err := s.f.Truncate(0); err == nil {
 		_ = s.f.Sync()
+		g.mu.Lock()
+		s.lines = 0
+		g.mu.Unlock()
 	}
 }
 

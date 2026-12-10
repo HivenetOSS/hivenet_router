@@ -139,6 +139,9 @@ func ValidateURLs(urls []string, insecure bool) ([]string, error) {
 		if u.Scheme == "http" && !insecure {
 			return nil, fmt.Errorf("billing: service URL %q is not https (set the insecure opt-out only for tests)", raw)
 		}
+		if u.User != nil {
+			return nil, fmt.Errorf("billing: service URL %q: no credentials in the URL (use the token file)", raw)
+		}
 		if u.RawQuery != "" || u.Fragment != "" {
 			return nil, fmt.Errorf("billing: service URL %q: no query or fragment", raw)
 		}
@@ -168,6 +171,7 @@ type entry struct {
 	confirmedAt time.Time
 	lastUsed    time.Time
 	refreshing  bool    // a background refresh is in flight
+	jitter      uint8   // spreads this user's refresh point
 	localSpend  float64 // spend on this router since amount arrived
 	epoch       uint64  // bumped when a newer amount arrives (localSpend restarts)
 	running     map[*Ticket]struct{}
@@ -191,6 +195,13 @@ type Gate struct {
 	cancels []func()               // cut functions to run once g.mu is released (see unlock)
 	buf     map[string]UsageRecord // compacted outage buffer: request id (running) or "f:"+id (final)
 	spool   *spool
+
+	pricesVersion int64 // version of g.prices (Snapshot.PricesVersion)
+
+	refreshSem chan struct{} // bounds concurrent background refreshes
+
+	droppedFinals int       // finals the buffer cap dropped since the last log line
+	lastDropLog   time.Time // when that was last logged
 
 	sfMu sync.Mutex
 	sf   map[string]*lookupCall
@@ -223,16 +234,17 @@ func New(cfg Config) (*Gate, error) {
 	}
 	cfg.defaults()
 	g := &Gate{
-		cfg:      cfg,
-		client:   cfg.HTTPClient,
-		instance: newInstanceID(),
-		now:      time.Now,
-		m:        newGateMetrics(),
-		entries:  map[string]*entry{},
-		running:  map[*Ticket]struct{}{},
-		buf:      map[string]UsageRecord{},
-		sf:       map[string]*lookupCall{},
-		stop:     make(chan struct{}),
+		cfg:        cfg,
+		client:     cfg.HTTPClient,
+		instance:   newInstanceID(),
+		now:        time.Now,
+		m:          newGateMetrics(),
+		entries:    map[string]*entry{},
+		running:    map[*Ticket]struct{}{},
+		buf:        map[string]UsageRecord{},
+		sf:         map[string]*lookupCall{},
+		refreshSem: make(chan struct{}, 8),
+		stop:       make(chan struct{}),
 	}
 	if cfg.TokenFile != "" {
 		if g.token, err = newTokenSource(cfg.TokenFile); err != nil {
@@ -320,7 +332,12 @@ func (g *Gate) Close() {
 		g.stopped.Wait()
 		g.mu.Lock()
 		for t := range g.running {
-			g.finishLocked(t, t.input, t.output, false, OutcomeInterrupted, ReasonShutdown)
+			outcome, reason := OutcomeInterrupted, ReasonShutdown
+			if t.cut != "" {
+				// billing already cut it: its tokens were served, so billed
+				outcome, reason = OutcomeAborted, t.cut
+			}
+			g.finishLocked(t, t.input, t.output, false, outcome, reason)
 		}
 		g.unlock()
 		g.drainOnce()
@@ -373,7 +390,7 @@ func (g *Gate) Admit(ctx context.Context, user, key, model, kind, requestID stri
 			refresh := g.refreshDueLocked(e, now)
 			g.unlock()
 			if refresh {
-				go g.refresh(user)
+				g.loop(func() { g.refresh(user) })
 			}
 			return t, d
 		}
@@ -463,8 +480,16 @@ func (g *Gate) refreshDueLocked(e *entry, now time.Time) bool {
 	if !e.authorized || e.refreshing || !g.Reachable() {
 		return false
 	}
-	if now.Sub(e.confirmedAt) < g.cfg.TTLAllowed*3/4 {
+	// Jittered per user (1/2 to 3/4 of the TTL) so a resync, which stamps
+	// every user alike, does not make them all refresh at once.
+	due := g.cfg.TTLAllowed/2 + time.Duration(e.jitter)*g.cfg.TTLAllowed/4/256
+	if now.Sub(e.confirmedAt) < due {
 		return false
+	}
+	select {
+	case g.refreshSem <- struct{}{}:
+	default:
+		return false // enough refreshes in flight; the next request retries
 	}
 	e.refreshing = true
 	return true
@@ -472,6 +497,7 @@ func (g *Gate) refreshDueLocked(e *entry, now time.Time) bool {
 
 // refresh re-reads user's state in the background.
 func (g *Gate) refresh(user string) {
+	defer func() { <-g.refreshSem }()
 	snap, err := g.lookup(context.Background(), user)
 	now := g.now()
 	g.mu.Lock()
@@ -590,17 +616,21 @@ func (g *Gate) applyLocked(s Snapshot, now time.Time, create bool) *entry {
 		if !create {
 			return nil
 		}
-		e, created = &entry{}, true
+		e, created = &entry{jitter: newJitter()}, true
 		g.entries[string(s.UserID)] = e
 		g.m.cached.Set(float64(len(g.entries)))
 	} else if s.Version < e.version {
 		g.m.staleSnapshots.Inc()
 		return e
 	}
-	// prices only from a state that is not stale
-	if s.Prices != nil {
-		g.prices = s.Prices
-		g.m.priced.Set(float64(len(s.Prices)))
+	// The price table is global but versions are per user: it has its own
+	// version, and an older table (or an empty one) never replaces the
+	// current one. A stale state already returned above.
+	if len(s.Prices) > 0 {
+		if s.PricesVersion >= g.pricesVersion {
+			g.prices, g.pricesVersion = s.Prices, s.PricesVersion
+			g.m.priced.Set(float64(len(s.Prices)))
+		}
 	} else {
 		g.m.noPrices.Inc()
 	}
@@ -687,4 +717,11 @@ func (g *Gate) lookupAt(base, user string) (Snapshot, error) {
 		err = fmt.Errorf("lookup answered user %q, asked %q", s.UserID, user)
 	}
 	return s, err
+}
+
+// newJitter is a random byte that spreads a user's background refresh point.
+func newJitter() uint8 {
+	var b [1]byte
+	_, _ = rand.Read(b[:])
+	return b[0]
 }

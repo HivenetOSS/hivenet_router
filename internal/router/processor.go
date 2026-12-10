@@ -830,6 +830,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		deferClose = false
 		deferCancel = false
 		pr, pw := io.Pipe()
+		pending.StreamDone = make(chan struct{})
 		meter := NewSSETokenMeter()
 		// Grow the occupancy reservation as undeclared output streams so the
 		// budget reflects live footprint (a no-op for a declared request, which
@@ -948,6 +949,12 @@ func (p *RequestProcessor) drainStream(
 	defer cancel()
 	defer pw.Close()
 	defer resp.Body.Close()
+	// Runs first (LIFO), after the totals are stored.
+	defer func() {
+		if pending.StreamDone != nil {
+			close(pending.StreamDone)
+		}
+	}()
 	if pending.Usage != nil {
 		// A billing stop must end the copy below now: cancelling the context
 		// does not interrupt a body read on every transport (libp2p streams
@@ -970,6 +977,15 @@ func (p *RequestProcessor) drainStream(
 	// truncation — do not count it and do not inject a frame (the write would
 	// be a no-op anyway).
 	clientGone := copyErr != nil && srcErr == nil
+	// The backend call's context derives from the client's: a client cancel can
+	// surface as a source read error. When the request context is done and
+	// billing did not cut the stream, that is the client leaving, not a broken
+	// backend.
+	if srcErr != nil && pending.Ctx != nil && pending.Ctx.Err() != nil &&
+		(pending.Usage == nil || pending.Usage.Cut() == "") {
+		clientGone = true
+		srcErr = nil
+	}
 	if clientGone {
 		log.Debugf("Stream for request %s ended because the client disconnected — not counted as truncation", pending.ID)
 	}
