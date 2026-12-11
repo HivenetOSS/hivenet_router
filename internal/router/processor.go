@@ -173,8 +173,6 @@ func WithPeerCloser(pc PeerCloser) ProcessorOption {
 	return func(p *RequestProcessor) { p.peers = pc }
 }
 
-// WithCacheSalter makes every forward attempt salt the body for the tenant
-// (see cachesalt.Salter.Apply). nil (the default) forwards bodies unchanged.
 // WithOnAgentRouted sets fn to be called with the model each time a request
 // is sent to an agent. It must be cheap: it runs on every request.
 func WithOnAgentRouted(fn func(model string)) ProcessorOption {
@@ -187,6 +185,8 @@ func (p *RequestProcessor) agentRouted(model string) {
 	}
 }
 
+// WithCacheSalter makes every forward attempt salt the body for the tenant
+// (see cachesalt.Salter.Apply). nil (the default) forwards bodies unchanged.
 func WithCacheSalter(s *cachesalt.Salter) ProcessorOption {
 	return func(p *RequestProcessor) { p.salter = s }
 }

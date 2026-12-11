@@ -20,10 +20,12 @@ type DemandEntry struct {
 	// Removed is set on the last event of a model this router no longer
 	// holds requests for (it left the sibling map). Its counts are 0.
 	Removed bool `json:"removed,omitempty"`
-	// LastRouted is when the router last sent a request for the model to an
-	// agent, to the nearest RoutedGranularity: it moves at most once per
-	// RoutedGranularity, so a busy model sends at most one event per
-	// interval. Zero when no request was routed since the router started.
+	// LastRouted is the time of the first request for the model routed to
+	// an agent at least RoutedGranularity after the previous mark, so a busy
+	// model sends at most one event per interval. It may be up to
+	// RoutedGranularity older than the latest routed request: an idle
+	// timeout built on it must be well above RoutedGranularity. Zero when no
+	// request was routed since the router started.
 	LastRouted time.Time `json:"last_routed,omitzero"`
 	TS         time.Time `json:"ts"`
 }
@@ -59,6 +61,9 @@ type Feed struct {
 	mu   sync.Mutex
 	last map[string]DemandEntry
 	subs map[chan DemandEntry]struct{}
+	// stopped is set once Run has returned: a later Subscribe gets a
+	// closed channel, so its client reconnects to the next router process.
+	stopped bool
 
 	routedMu sync.Mutex
 	routed   map[string]time.Time
@@ -81,9 +86,12 @@ func NewFeed(source func() map[string]DemandEntry, interval time.Duration) *Feed
 
 // MarkRouted records that a request for model was sent to an agent. Called
 // on every routed request, so it only takes a lock and compares a time; the
-// recorded time moves (and an event is sent) at most once per
-// RoutedGranularity.
+// recorded time moves (and an event is sent) only when at least
+// RoutedGranularity passed since the previous mark. A nil Feed does nothing.
 func (f *Feed) MarkRouted(model string) {
+	if f == nil {
+		return
+	}
 	now := f.now().UTC()
 	f.routedMu.Lock()
 	prev, ok := f.routed[model]
@@ -103,8 +111,12 @@ func (f *Feed) lastRouted(model string) time.Time {
 	return f.routed[model]
 }
 
-// Notify asks the feed to recheck the demand now. It never blocks.
+// Notify asks the feed to recheck the demand now. It never blocks. A nil
+// Feed does nothing.
 func (f *Feed) Notify() {
+	if f == nil {
+		return
+	}
 	select {
 	case f.signal <- struct{}{}:
 	default:
@@ -131,12 +143,17 @@ func (f *Feed) Run(ctx context.Context) {
 
 // Subscribe returns the current demand of every model, sorted by model, and a
 // channel that receives each later change. The channel closes when the
-// subscriber falls behind or the feed stops. cancel must be called.
+// subscriber falls behind or the feed stops; after the feed stopped it is
+// returned already closed. cancel must be called.
 func (f *Feed) Subscribe() ([]DemandEntry, <-chan DemandEntry, func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	ch := make(chan DemandEntry, subscriberBuffer)
-	f.subs[ch] = struct{}{}
+	if f.stopped {
+		close(ch)
+	} else {
+		f.subs[ch] = struct{}{}
+	}
 	snapshot := make([]DemandEntry, 0, len(f.last))
 	for _, e := range f.last {
 		snapshot = append(snapshot, e)
@@ -198,6 +215,7 @@ func (f *Feed) publish() {
 func (f *Feed) closeAll() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.stopped = true
 	for ch := range f.subs {
 		delete(f.subs, ch)
 		close(ch)

@@ -173,14 +173,18 @@ func TestFeed_TickCatchesUnnotifiedChange(t *testing.T) {
 	src := &demandSource{m: map[string]wake.DemandEntry{}}
 	src.set("a", 0, 1)
 	f := wake.NewFeed(src.read, 10*time.Millisecond)
+	// Subscribe before Run, so Run's first publication is the first event
+	// whenever it runs, instead of racing with the change below.
+	_, ch, unsub := f.Subscribe()
+	defer unsub()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go f.Run(ctx)
-	time.Sleep(30 * time.Millisecond)
-	_, ch, unsub := f.Subscribe()
-	defer unsub()
+	if e := next(t, ch); e.Active != 1 {
+		t.Fatalf("first event = %+v, want active 1", e)
+	}
 
-	src.set("a", 0, 0)
+	src.set("a", 0, 0) // nothing notifies: only the tick can see it
 	if e := next(t, ch); e.Active != 0 {
 		t.Errorf("event = %+v, want active 0", e)
 	}
@@ -273,4 +277,38 @@ func TestFeed_MarkRoutedThrottled(t *testing.T) {
 
 	f.MarkRouted("not-wakeable") // a model the feed does not report
 	quiet(t, ch)
+}
+
+// TestFeed_SubscribeAfterStopIsClosed checks that a client subscribing after
+// the feed stopped (the router is shutting down, the HTTP server still
+// serves) gets a closed channel, so its stream ends and it reconnects to the
+// next router process instead of hanging on a frozen snapshot.
+func TestFeed_SubscribeAfterStopIsClosed(t *testing.T) {
+	src := &demandSource{m: map[string]wake.DemandEntry{}}
+	f := wake.NewFeed(src.read, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.Run(ctx); close(done) }()
+	cancel()
+	<-done
+
+	_, ch, unsub := f.Subscribe()
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("got an event, want a closed channel")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("channel not closed when subscribing after stop")
+	}
+	unsub()
+	unsub() // safe to call again
+}
+
+// TestFeed_NilIsNoop checks that a nil feed (hold at zero disabled) can be
+// notified and marked without a guard at every call site.
+func TestFeed_NilIsNoop(t *testing.T) {
+	var f *wake.Feed
+	f.Notify()
+	f.MarkRouted("m")
 }

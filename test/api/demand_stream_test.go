@@ -6,6 +6,7 @@ package api_test
 import (
 	"bufio"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -121,4 +122,30 @@ func TestDemandStream_NotImplementedWithoutHold(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusNotImplemented, resp.StatusCode)
+}
+
+// TestDemandStream_EndsWhenFeedStopped checks that a client connecting after
+// the feed stopped (the router is shutting down) gets the snapshot and then
+// an ended response, so it reconnects instead of hanging on keepalives.
+func TestDemandStream_EndsWhenFeedStopped(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	closed := make(chan wake.DemandEntry)
+	close(closed)
+	h := newDemandHandlers()
+	h.SetDemandFeed(&fakeDemandFeed{changes: closed})
+	router := gin.New()
+	router.GET("/admin/demand-stream", h.DemandStream)
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/admin/demand-stream", nil)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err, "stream did not end")
+	require.Contains(t, string(body), "event: snapshot")
 }

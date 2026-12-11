@@ -402,7 +402,7 @@ curl -N \
   http://localhost:8080/admin/demand-stream
 ```
 
-The first frame is a snapshot of every model; each later frame is one model's change:
+The first frame is a snapshot of every model; each later frame is one model's change. In the snapshot, each entry's `ts` is when that model last changed, and the top-level `ts` is when the frame was sent:
 
 ```text
 event: snapshot
@@ -418,7 +418,7 @@ data: {"model":"llama-3-70b","pending":0,"active":1,"last_routed":"2026-11-23T12
 | `model` | Model name |
 | `pending` | Distinct requests waiting for the model: the same count as `hivenet_pending_demand{model}` |
 | `active` | Healthy agents of the shared pool that serve the model on this router |
-| `last_routed` | When the router last sent a request for the model to an agent, at most once every 30 seconds; absent before the first. An autoscaler uses it to keep a woken model up while it serves traffic |
+| `last_routed` | Time of the first request for the model routed to an agent at least 30 seconds after the previous mark; absent before the first. It may be up to 30 seconds older than the latest routed request. An autoscaler uses it to keep a woken model up while it serves traffic: keep its idle timeout well above 30 seconds |
 | `removed` | `true` on the last event of a model the sibling map no longer places here with `scale_from_zero: true`; its counts are `0` |
 | `ts` | Time of the change, RFC 3339 |
 
