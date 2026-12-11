@@ -357,6 +357,9 @@ func AuditMiddleware() gin.HandlerFunc {
 			if src, ok := c.Get(auditKeyUsageSource); ok {
 				fields = append(fields, zap.String("usage_source", strDefault(src, "")))
 			}
+			if bm, ok := c.Get(auditKeyBillingMode); ok {
+				fields = append(fields, zap.String("billing_mode", strDefault(bm, "")))
+			}
 			// Semantic alias requests: model above is the resolved model; record
 			// the alias the client asked for and the route that chose it.
 			if alias, ok := c.Get(auditKeyAlias); ok {
