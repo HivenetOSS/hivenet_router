@@ -53,10 +53,6 @@ fallback_chain:
 
     strategy: least-loaded
     max_tries: 2
-
-fallback_provider:
-  engine: openai
-  model: gpt-4o-mini
 ```
 
 ## Top-level fields
@@ -72,7 +68,7 @@ fallback_provider:
 | `shed_if` | Object | No | Front-door thresholds for aggregate healthy-pool engine pressure |
 | `routing_policy` | Object | Yes | Primary local routing step |
 | `fallback_chain` | Array | No | Ordered local fallback steps |
-| `fallback_provider` | Object | No | Final external provider fallback |
+| `fallback_provider` | — | — | **Removed**: a policy that declares it is rejected. See [Provider fallback](#provider-fallback) |
 
 The `models` field is ignored for a global policy loaded through:
 
@@ -107,7 +103,7 @@ All numeric limits default to `0`, which disables the corresponding check. The e
 
 ### `max_input_tokens` and `images_max`
 
-These are the B1 hard caps. The token check uses the same learned estimate used by occupancy and token quotas. It includes message text, the Anthropic top-level `system` prompt, and raw tool-definition JSON. The image check counts OpenAI `image_url` parts and Anthropic `image` blocks. The token check rejects only when the estimate exceeds 1.5× `max_input_tokens`; closer prompts are left to the backend, which counts exactly. Either breach returns HTTP `400 input_too_long`.
+These are the B1 hard caps. The token check uses the learned text estimate also used by occupancy and token quotas, without the images' estimate. It includes message text, the Anthropic top-level `system` prompt, and raw tool-definition JSON. The image check counts OpenAI `image_url` parts and Anthropic `image` blocks. The token check rejects only when the estimate exceeds 1.5× `max_input_tokens`; closer prompts are left to the backend, which counts exactly. Either breach returns HTTP `400 input_too_long`.
 
 ### `admit_budget_tokens` and `max_inflight`
 
@@ -737,54 +733,9 @@ See [Fallback chains](/routing/fallback-chains) for examples and execution behav
 
 ## Provider fallback
 
-`fallback_provider` defines one external API used after every local step is exhausted.
+A policy does not declare an external provider. The external fallback after every local step belongs to the client's API key: [`external_fallback`](/routing/provider-fallback#bring-your-own-key), the client's own provider account and credential (bring your own key).
 
-<Warning>
-  Deprecated: it sends every client's requests to the operator's provider account. Give each client an [`external_fallback`](/routing/provider-fallback#bring-your-own-key) on its API key (its own provider key) instead; it takes precedence. A request with a scope narrower than `all` never goes to an external provider.
-</Warning>
-
-```yaml
-fallback_provider:
-  engine: openai
-  model: gpt-4o-mini
-```
-
-It is a top-level field. Do not put it inside `fallback_chain`.
-
-| Field | Type | Required | Purpose |
-| --- | --- | --- | --- |
-| `engine` | String | Yes | External provider |
-| `model` | String | Yes | Model sent to that provider |
-
-Supported engines are:
-
-```text
-openai
-anthropic
-```
-
-Configure credentials through environment variables:
-
-| Provider | Environment variable |
-| --- | --- |
-| OpenAI | `HIVENET_ROUTER_OPENAI_API_KEY` |
-| Anthropic | `HIVENET_ROUTER_ANTHROPIC_API_KEY` |
-
-Credentials do not belong in the policy YAML.
-
-The router rejects a policy when:
-
-- the provider engine is unsupported
-- the corresponding API key is not configured
-- the provider model is empty
-
-<Warning>
-  Provider fallback is intended for non-streaming Chat Completions requests.
-
-  Embedding and reranking requests do not use it, and it is not a transparent fallback for Anthropic token counting or every Messages field.
-</Warning>
-
-See [Provider fallback](/routing/provider-fallback) for request translation and feature limitations.
+The former top-level `fallback_provider`, which sent every client's requests to the operator's provider account, was removed. A policy that still declares it is rejected with `policy: fallback_provider was removed`: the router does not start with it, and a `SIGHUP` reload or `PUT /admin/policy` keeps the previous policy. See [Removed: fallback_provider](/routing/provider-fallback#removed-fallback_provider) to migrate.
 
 ## Global policy file
 
@@ -981,7 +932,6 @@ It does not inherit or merge:
 - global `match` values
 - global gates
 - global fallback steps
-- global provider fallback
 
 Repeat any global behavior that the per-model policy still needs.
 
@@ -1101,10 +1051,6 @@ fallback_chain:
 
     strategy: least-loaded
     max_tries: 2
-
-fallback_provider:
-  engine: openai
-  model: gpt-4o-mini
 ```
 
 ## Per-model example
@@ -1135,7 +1081,7 @@ fallback_chain:
     max_tries: 2
 ```
 
-Because `BAAI/bge-m3` is an embedding model, a configured `fallback_provider` would not be used for its requests.
+Because `BAAI/bge-m3` is an embedding model, a key's `external_fallback` would not be used for its requests.
 
 ## Validation checklist
 
@@ -1149,7 +1095,7 @@ Before loading a policy, check that:
 - percentage thresholds use fractions
 - SRTT uses milliseconds
 - TTFT and ITL use seconds
-- provider credentials are set when provider fallback is configured
+- no policy declares the removed `fallback_provider`
 - every named file declares at least one model
 - no two named files claim the same model
 - YAML indentation is valid
@@ -1167,8 +1113,7 @@ Before loading a policy, check that:
     - unknown metric field
     - missing comparison operator
     - several operators on one metric
-    - missing provider engine or model
-    - provider API key not configured
+    - a `fallback_provider` block, which was removed (give the client's API key an `external_fallback` instead)
     - invalid YAML indentation
   </Accordion>
 

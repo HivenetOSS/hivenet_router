@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"hivenet_router/internal/admission"
 	"hivenet_router/internal/api"
 	"hivenet_router/internal/domain"
 	"hivenet_router/internal/metrics"
+	"hivenet_router/internal/policy"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/wake"
 
@@ -84,8 +87,23 @@ func (l *atomicLimiter) AllowRequest(string, string, string, int) (bool, int, er
 // those models (none = every model).
 func newWakeSite(t *testing.T, cfg api.WakeConfig, maxHeld int, doc redirect.MapDoc, allowed ...string) *wakeSite {
 	t.Helper()
+	return newWakeSiteAdmission(t, cfg, maxHeld, doc, nil, nil, allowed...)
+}
+
+// newWakeSiteAdmission is newWakeSite with an occupancy admission controller
+// and a policy for every model (nil = none), and the overload spill on when
+// ctrl is set.
+func newWakeSiteAdmission(t *testing.T, cfg api.WakeConfig, maxHeld int, doc redirect.MapDoc, ctrl *admission.Controller, pol *policy.Policy, allowed ...string) *wakeSite {
+	t.Helper()
 	s := &wakeSite{testSite: &testSite{queue: make(chan *domain.PendingRequest, 8)}, healthy: map[string]int{}}
-	s.rd = &redirect.Redirector{Self: "b", Map: redirect.NewMap(testDomains), Signer: testSigner(t), Replay: redirect.NewReplayGuard()}
+	s.rd = &redirect.Redirector{Self: "b", Map: redirect.NewMap(testDomains), Signer: testSigner(t), Replay: redirect.NewReplayGuard(),
+		Spill: ctrl != nil,
+		OnRedirect: func(model, site string, hop int, reason string) {
+			s.mu.Lock()
+			s.redirs = append(s.redirs, fmt.Sprintf("%s→%s@%d/%s", model, site, hop, reason))
+			s.mu.Unlock()
+		},
+	}
 	push(t, doc, s.testSite)
 	s.holder = wake.NewHolder(wake.Limits{PerModel: maxHeld, PerCaller: maxHeld, Total: 1000}, s.count, nil)
 	s.holder.SetPollInterval(time.Hour) // only wakeUp releases
@@ -93,12 +111,16 @@ func newWakeSite(t *testing.T, cfg api.WakeConfig, maxHeld int, doc redirect.Map
 	keys := testKeys(t, allowed...)
 	lim := &atomicLimiter{fakeLimiter: fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000}}
 	s.charged = &lim.n
+	var exec *policy.Executor
+	if pol != nil {
+		exec = policy.NewExecutor(nil, nil, pol, 0, 0)
+	}
 	h := api.NewHandlers(
 		nil, nil, s.queue, 2*time.Second,
-		nil, nil, nil, lim,
+		exec, nil, lim,
 		nil, nil, nil, nil, keys, nil,
 		s.count,
-		nil, nil, nil, nil, nil, nil, nil,
+		nil, ctrl, nil, nil, nil, nil, nil,
 	)
 	h.SetRedirect(s.rd)
 	h.SetWake(s.holder, cfg)
@@ -538,5 +560,47 @@ func TestWakeHold_ReleasedWaitsForCapacity(t *testing.T) {
 	}
 	if d := s.holder.Demand(); len(d) != 0 {
 		t.Errorf("demand after the answer = %v, want empty", d)
+	}
+}
+
+// TestWakeHold_ReleasedIsNeverSpilled: a request held while m woke here is
+// served here once released, even if m is then full here and a sibling has
+// room: the overload spill never moves a released request.
+func TestWakeHold_ReleasedIsNeverSpilled(t *testing.T) {
+	fresh := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	// m is also placed on a (FR), cold: b holds and wakes instead of
+	// redirecting the miss.
+	doc := fleetDoc(1, placement("m", redirect.KindChat, "a"))
+	doc.HintsExpireAt = fresh
+	for i := range doc.Placements {
+		if doc.Placements[i].Model == "m" && doc.Placements[i].Site == "a" {
+			doc.Placements[i].Hint = &redirect.Hint{Warm: new(bool)}
+		}
+	}
+	ctrl := admission.NewController(1, 4)
+	s := newWakeSiteAdmission(t, noKeepAlive, 10, doc, ctrl, &policy.Policy{MaxInflight: 1})
+	done := sendAsync(s.testSite, chatPath, chatBody, bearer())
+	s.waitHeld(t, "m", 1)
+
+	// While it is held, a turns warm with room and m fills up here.
+	doc = fleetDoc(2, placement("m", redirect.KindChat, "a"))
+	doc.HintsExpireAt = fresh
+	push(t, doc, s.testSite)
+	full := ctrl.Admit(context.Background(), "m", 10, false, 10, 0)
+	if full == nil || !ctrl.Saturated("m") {
+		t.Fatal("could not fill m")
+	}
+
+	s.wakeUp("m")
+	time.Sleep(200 * time.Millisecond) // past the 50 ms admission probe
+	full.Release()
+	serveOne(t, s.testSite)
+	if w := result(t, done); w.Code != http.StatusOK || w.Header().Get("Location") != "" {
+		t.Fatalf("status %d Location %q, want 200 here and no redirect", w.Code, w.Header().Get("Location"))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.redirs) != 0 {
+		t.Errorf("redirects %v, want none", s.redirs)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -174,11 +175,6 @@ type Handlers struct {
 	// timeout defines how long a request may run before failing.
 	timeout time.Duration
 
-	// providerValidator validates that any fallback_provider declared in a policy
-	// has a configured API key. Called by PutPolicy before activating a new policy.
-	// May be nil when no providers are configured.
-	providerValidator func(*policy.Policy) error
-
 	// policyReloadObserver is called after each policy reload attempt.
 	// trigger is "api" or "sighup"; result is "success" or "error".
 	// May be nil when metrics are not configured.
@@ -282,6 +278,11 @@ type Handlers struct {
 	// admission gates, and learns from each backend usage report. Nil falls back
 	// to the legacy len/4 estimate (tests).
 	estimator *tokenizer.Estimator
+	// imageEstimator estimates the prompt tokens of a request's images, learned
+	// per model; nil counts images as nothing. onImageEstimate is told the
+	// ratio of the backend's image tokens to the estimate (SetImageEstimator).
+	imageEstimator  *tokenizer.ImageEstimator
+	onImageEstimate func(model string, ratio float64)
 
 	// resolver turns a semantic alias (e.g. "auto") into a concrete model; see
 	// AliasMiddleware. Always non-nil; inert unless a policy document declares
@@ -304,7 +305,7 @@ type Handlers struct {
 }
 
 // NewHandlers initializes a Handlers instance with all required dependencies.
-// providerValidator, policyReloadObserver, limiter, onTokenLimited, keyRegistry,
+// policyReloadObserver, limiter, onTokenLimited, keyRegistry,
 // and healthyAgentCount may be nil (the per-model quota path falls back to the
 // legacy flat shape when healthyAgentCount is nil).
 func NewHandlers(
@@ -313,7 +314,6 @@ func NewHandlers(
 	requestQueue chan *domain.PendingRequest,
 	timeout time.Duration,
 	executor *policy.Executor,
-	providerValidator func(*policy.Policy) error,
 	policyReloadObserver func(trigger, result string),
 	limiter auth.RateLimiter,
 	onTokenLimited func(MetricContext),
@@ -337,7 +337,6 @@ func NewHandlers(
 		requestQueue:         requestQueue,
 		timeout:              timeout,
 		executor:             executor,
-		providerValidator:    providerValidator,
 		policyReloadObserver: policyReloadObserver,
 		limiter:              limiter,
 		onTokenLimited:       onTokenLimited,
@@ -448,10 +447,18 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 	if !h.authorizeModel(c, req.Model) {
 		return
 	}
-	// Compute the input estimate once, so B1, the occupancy reservation, the
-	// per-key ITPM charge, and the later true-up all see the same value — the
-	// shared estimator can shift between calls as other requests complete.
-	inputEstimate := h.estimatePromptTokens(&req)
+	// Compute the input estimates once, so B1, the occupancy reservation, the
+	// per-key ITPM charge, and the later true-up all see the same values — the
+	// shared estimators can shift between calls as other requests complete.
+	// Three of them: the text alone for B1, which rejects and so must not
+	// count the images' estimate (the engine decides on those); text plus the
+	// images' point estimate for the token quotas; text plus the images' upper
+	// bound for the occupancy budget, which must not oversubscribe the KV.
+	textEstimate := h.estimatePromptTokens(&req)
+	_, keyID, _ := callerIDs(c)
+	imagePoint, imageUpper := h.estimateImageTokens(&req, keyID)
+	inputEstimate := textEstimate + imagePoint
+	reserveEstimate := textEstimate + imageUpper
 	// /v1/messages/count_tokens is a stateless tokenizer lookup: it holds no KV
 	// cache and generates nothing, so charging it against the occupancy budget,
 	// the per-key token buckets, or the daily token budget would double-bill
@@ -459,6 +466,9 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 	// It skips the admission gates and the token quotas and is guarded by the
 	// per-key RPM flood limit alone.
 	countOnly := path == "/v1/messages/count_tokens"
+	if !countOnly {
+		c.Set(auditKeyKind, kindChat)
+	}
 	var reservation admission.Reservations
 	// The request timeout counts from here, so a wait for room in the
 	// occupancy budget is part of it. A request released by a wake already
@@ -466,7 +476,7 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 	// admitted.
 	deadlineFrom := m.start
 	if !countOnly {
-		if !h.enforceRequestCaps(c, &req, inputEstimate) {
+		if !h.enforceRequestCaps(c, &req, textEstimate) {
 			return
 		}
 		if !h.enforceShedPressure(c, req.Model) {
@@ -476,7 +486,7 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 		// below via this single defer — success, error, timeout, disconnect, and
 		// the daily-budget reject that may follow — so a slot is never leaked.
 		var admitted bool
-		reservation, admitted = h.enforceOccupancyBudget(c, &req, inputEstimate)
+		reservation, admitted = h.enforceOccupancyBudget(c, &req, reserveEstimate)
 		if !admitted {
 			return
 		}
@@ -505,14 +515,23 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 	// count_tokens is also exempt from the daily token budget: it generates
 	// nothing, and a count-then-send client would otherwise pay for every
 	// prompt twice (once counted, once sent).
-	chargedInput := 0
+	var hold domain.TokenHold
+	heldInput := 0
 	if !countOnly {
-		ok, charged := h.reserveInputBudget(c, &req, m)
+		ok, held, n := h.reserveInputBudget(c, &req, m, inputEstimate)
 		if !ok {
 			return
 		}
-		chargedInput = charged
+		hold, heldInput = held, n
 	}
+	// The processor settles the hold with the tokens used; every other way
+	// out (an error, a timeout, a client that left) frees it. After a settle
+	// the release does nothing.
+	defer func() {
+		if hold != nil {
+			hold.Release()
+		}
+	}()
 	if !captureRawBody(c, &req, m.requestID) {
 		return
 	}
@@ -531,9 +550,12 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 	pending.Scope = requestScope(c)
 	pending.Pool = requestPool(c)
 	pending.ExternalFallback = requestExternalFallback(c)
-	pending.Path = path                          // forward to the backend's native endpoint at this path
-	pending.EstimatedInputTokens = inputEstimate // same value the reservation was charged, for the true-up
-	pending.ChargedInputTokens = chargedInput    // the daily budgets' prompt charge, trued up after the response
+	pending.Path = path                           // forward to the backend's native endpoint at this path
+	pending.EstimatedInputTokens = inputEstimate  // same value ITPM was charged, for its true-up
+	pending.ReservedInputTokens = reserveEstimate // what the occupancy reservation was charged, for its true-up
+	pending.EstimatedImageTokens = imagePoint
+	pending.DailyHold = hold // the daily budgets' hold, settled after the response
+	pending.HeldInputTokens = heldInput
 	if len(reservation) > 0 {
 		pending.Reservation = reservation // processor grows it as undeclared output streams
 	}
@@ -811,7 +833,20 @@ func (h *Handlers) enforceOccupancyBudget(c *gin.Context, req *domain.ChatReques
 	if h.admission != nil && (poolBudget > 0 || poolInflight > 0) {
 		// Each pool has its own budget: a reserved pool's load never fills the
 		// shared one, and the reverse.
-		res := admitOccupancy(c, h.admission, domain.PoolKey(req.Model, requestPool(c)), footprint, grows, pool)
+		key := domain.PoolKey(req.Model, requestPool(c))
+		var res *admission.Reservation
+		// A request the overload spill may redirect waits only briefly for
+		// room: with none, it goes to a sibling that has room instead of
+		// waiting here. With no such sibling it waits as before.
+		if h.mayOverloadSpill(c) {
+			budget, inflight := pool()
+			if res = h.admission.AdmitWithin(c.Request.Context(), key, footprint, grows, budget, inflight, spillProbe); res == nil && h.spillAtAdmission(c, req.Model) {
+				return nil, false
+			}
+		}
+		if res == nil {
+			res = admitOccupancy(c, h.admission, key, footprint, grows, pool)
+		}
 		if res == nil {
 			h.fireAdmissionReject("b2", req.Model)
 			if !rejectReleased(c, req.Model) {
@@ -1000,6 +1035,27 @@ func (h *Handlers) estimatePromptTokens(req *domain.ChatRequest) int {
 	return promptTokens
 }
 
+// estimateImageTokens returns the estimated prompt tokens of the request's
+// images, sent with API key keyID: point for the token quotas, upper for the
+// occupancy budget. Images are sized from inline data only; an image URL is
+// never fetched. Without an
+// image estimator, images count nothing (the text estimate's per-message floor
+// still applies).
+func (h *Handlers) estimateImageTokens(req *domain.ChatRequest, keyID string) (point, upper int) {
+	if h.imageEstimator == nil {
+		return 0, 0
+	}
+	return h.imageEstimator.Estimate(req.Model, keyID, req.ImageInfos())
+}
+
+// SetImageEstimator enables the image token estimate: e learns each model's
+// cost per image from answered requests; observe, if set, is told the ratio
+// of the backend's image tokens to the estimate after each answered request
+// with images, per model. Call once during wiring, before the server starts.
+func (h *Handlers) SetImageEstimator(e *tokenizer.ImageEstimator, observe func(model string, ratio float64)) {
+	h.imageEstimator, h.onImageEstimate = e, observe
+}
+
 // allowedModels returns the set of models the calling API key may use:
 //
 //  1. quota.per_model (strict per-model quotas): the map's keys. A caller with
@@ -1108,65 +1164,97 @@ const perMessageTokenOverhead = 4
 // remaining budget WITHOUT charging and rejects the request up front (clean
 // 429) if its worst case — estimated prompt tokens plus the requested max
 // output — cannot fit, so a rejected request consumes no budget. Only when the
-// request is admitted is the prompt estimate charged; the processor deducts
-// the actual completion tokens after the response (max_tokens is never
-// deducted, only used to size the admission check). A request with no daily
-// budget is still charged, so it counts in its tenant's usage today. Returns
-// false (after writing 429) when the request cannot be admitted.
-func (h *Handlers) reserveInputBudget(c *gin.Context, req *domain.ChatRequest, m reqMeta) (ok bool, charged int) {
+// request is admitted is that worst case held; the processor settles the
+// hold with the prompt and completion tokens actually used after the response
+// (max_tokens is never charged, only used to size the admission check). A
+// request with no daily budget is still counted at the settle, so it counts
+// in its tenant's usage today. Returns false (after writing 429) when the
+// request cannot be admitted, and the hold with what it holds otherwise.
+func (h *Handlers) reserveInputBudget(c *gin.Context, req *domain.ChatRequest, m reqMeta, promptTokens int) (ok bool, hold domain.TokenHold, held int) {
 	if h.limiter == nil {
-		return true, 0
+		return true, nil, 0
 	}
-	// EstimateTokens only sees text content; estimatePromptTokens floors a
-	// multimodal or tool-only message at a per-message overhead so it is charged
-	// (and passes through this gate) rather than bypassing it with a 0 estimate.
-	promptTokens := h.estimatePromptTokens(req)
+	// Worst-case output. max_completion_tokens is the 2026 field; fall back to
+	// max_tokens (also the Anthropic field name).
+	reservedOutput := req.MaxCompletionTokens
+	if reservedOutput == 0 {
+		reservedOutput = req.MaxTokens
+	}
+	// promptTokens is the request's input estimate: the text (floored at a
+	// per-message overhead, so a textless request is still charged) plus its
+	// images' point estimate.
 	if promptTokens == 0 {
-		return true, 0 // genuinely empty body — nothing to budget
+		return true, nil, 0 // genuinely empty body — nothing to budget
 	}
-	budget := m.budget()
-	if budget.KeyTokensPerDay > 0 || budget.TenantTokensPerDay > 0 {
-		// Worst-case output. max_completion_tokens is the 2026 field; fall back to
-		// max_tokens (also the Anthropic field name).
-		reservedOutput := req.MaxCompletionTokens
-		if reservedOutput == 0 {
-			reservedOutput = req.MaxTokens
-		}
-		// Admission check — peek, do not charge. If we cannot read the budget, fail open.
-		remaining, err := h.limiter.RemainingTokens(budget)
-		if err != nil {
-			log.Warnf("Remaining-budget check error for request %s: %v (fail-open)", m.requestID, err)
-			return true, 0
-		}
-		if need := promptTokens + reservedOutput; remaining >= 0 && need > remaining {
-			h.fireTokenLimited(m, req.Model)
-			c.Header(headerRateLimitRemainingTokens, strconv.Itoa(remaining))
-			msg := "daily token budget exceeded"
-			if reservedOutput > 0 {
-				msg = "insufficient daily token budget for requested max_tokens"
-			}
-			h.refuseBudget(c, budget, need, msg)
-			return false, 0
-		}
+	if !h.admitDailyTokens(c, m, req.Model, promptTokens, reservedOutput) {
+		return false, nil, 0
 	}
 
-	// Admitted — charge the prompt estimate now (the processor charges the actual
-	// completion after the response). A concurrent request may have consumed the
-	// budget between the peek and here, so honour a late deduction failure.
-	allowed, remainingAfter, err := h.limiter.AllowInputTokens(budget, promptTokens)
+	// Admitted — hold the worst case, the prompt estimate and the requested
+	// maximum output, so the requests in flight together never promise more
+	// than the budget has (the processor settles it with the tokens actually
+	// used after the response).
+	dh, ok := h.holdDailyTokens(c, m, req.Model, promptTokens, reservedOutput)
+	if !ok {
+		return false, nil, 0
+	}
+	if dh == nil {
+		return true, nil, 0
+	}
+	return true, dh, promptTokens
+}
+
+// holdDailyTokens holds promptTokens+reservedOutput on the daily budgets of
+// a request admitted by admitDailyTokens. A concurrent request may have taken
+// the budget between that peek and here, so a late refusal writes 429 and
+// returns false. The hold is nil when there is no limiter to hold on.
+func (h *Handlers) holdDailyTokens(c *gin.Context, m reqMeta, model string, promptTokens, reservedOutput int) (domain.TokenHold, bool) {
+	budget := m.budget()
+	dh, allowed, remainingAfter, err := h.limiter.HoldTokens(budget, promptTokens+reservedOutput)
 	if err != nil {
 		log.Warnf("Input token check error for request %s: %v (fail-open)", m.requestID, err)
 	}
 	if !allowed {
-		h.fireTokenLimited(m, req.Model)
+		h.fireTokenLimited(m, model)
 		c.Header(headerRateLimitRemainingTokens, "0")
 		h.refuseBudget(c, budget, promptTokens, "daily token budget exceeded")
-		return false, 0
+		return nil, false
 	}
 	if remainingAfter >= 0 {
 		c.Header(headerRateLimitRemainingTokens, strconv.Itoa(remainingAfter))
 	}
-	return true, promptTokens
+	if dh == nil {
+		return nil, true
+	}
+	return dh, true
+}
+
+// admitDailyTokens is the daily budgets' admission check, a peek that charges
+// nothing: a request of promptTokens estimated input tokens that may generate
+// up to reservedOutput tokens is refused with 429 when both cannot fit what is
+// left of the key's or the tenant's budget. It fails open when the budget
+// cannot be read. Returns false after writing the 429.
+func (h *Handlers) admitDailyTokens(c *gin.Context, m reqMeta, model string, promptTokens, reservedOutput int) bool {
+	budget := m.budget()
+	if h.limiter == nil || (budget.KeyTokensPerDay <= 0 && budget.TenantTokensPerDay <= 0) {
+		return true
+	}
+	remaining, err := h.limiter.RemainingTokens(budget)
+	if err != nil {
+		log.Warnf("Remaining-budget check error for request %s: %v (fail-open)", m.requestID, err)
+		return true
+	}
+	if need := promptTokens + reservedOutput; remaining >= 0 && need > remaining {
+		h.fireTokenLimited(m, model)
+		c.Header(headerRateLimitRemainingTokens, strconv.Itoa(remaining))
+		msg := "daily token budget exceeded"
+		if reservedOutput > 0 {
+			msg = "insufficient daily token budget for requested max_tokens"
+		}
+		h.refuseBudget(c, budget, need, msg)
+		return false
+	}
+	return true
 }
 
 // refuseBudget answers 429 token_limit_exceeded for a request whose need
@@ -1294,6 +1382,12 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	c.Set(auditKeyInputTokens, int64(resp.Usage.PromptTokens))
 	c.Set(auditKeyOutputTokens, int64(resp.Usage.CompletionTokens))
 	c.Set(auditKeyAgentID, resp.ProcessedBy)
+	if resp.Body == nil {
+		c.Set(auditKeyUsageSource, usageSource(usageExact))
+		// After the estimate fallback above, which drops any cached count:
+		// a usage the engine did not report has no cache hit to bill.
+		setCachedAudit(c, int64(resp.Usage.CachedTokens), resp.Usage.CachedKnown, int64(resp.Usage.PromptTokens))
+	}
 	h.copyBackendHeaders(c, resp.HttpHeaders, m.requestID)
 	c.Status(http.StatusOK)
 
@@ -1330,6 +1424,8 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	if ct := pending.StreamedCompletionTokens.Load(); ct > 0 {
 		c.Set(auditKeyOutputTokens, ct)
 	}
+	c.Set(auditKeyUsageSource, usageSource(pending.StreamedPromptExact.Load()))
+	setCachedAudit(c, pending.StreamedCachedTokens.Load(), pending.StreamedCachedKnown.Load(), pending.StreamedPromptTokens.Load())
 	h.chargeOutputRate(c, req, m, int(pending.StreamedCompletionTokens.Load()))
 	h.chargeInputShortfall(c, req, m, pending, int(pending.StreamedPromptTokens.Load()), pending.StreamedPromptExact.Load())
 	h.learnInputTokens(req, pending, int(pending.StreamedPromptTokens.Load()), pending.StreamedPromptExact.Load())
@@ -1337,25 +1433,50 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 
 // learnInputTokens reconciles a completed request against the backend's exact
 // prompt_tokens: it trues up the reservation by the estimate error and folds the
-// count into the per-model estimator so future estimates self-calibrate.
+// count into the per-model estimators so future estimates self-calibrate: the
+// text ratio from a text-only request, the image estimator from a request with
+// images (what the backend counted beyond the text's estimate).
 //
 // exact reports whether promptTokens came from a real backend usage object; a
 // fallback estimate is never fed back, or the estimator would just relearn its
-// own heuristic. The estimator is a text tokens-per-byte model, so a request
-// carrying images is skipped for learning — its prompt_tokens include image
-// tokens that would inflate the text ratio — but the true-up still applies,
-// since it corrects the reservation to the real footprint (images included).
+// own heuristic. The text estimator is a tokens-per-byte model, so a request
+// carrying images never teaches it — its prompt_tokens include image tokens
+// that would inflate the text ratio — but the true-up still applies, since it
+// corrects the reservation to the real footprint (images included).
 func (h *Handlers) learnInputTokens(req *domain.ChatRequest, pending *domain.PendingRequest, promptTokens int, exact bool) {
 	if !exact || promptTokens <= 0 {
 		return
 	}
-	if pending.Reservation != nil && pending.EstimatedInputTokens > 0 {
-		pending.Reservation.Adjust(promptTokens - pending.EstimatedInputTokens)
+	reserved := pending.ReservedInputTokens
+	if reserved == 0 {
+		reserved = pending.EstimatedInputTokens
 	}
-	if h.estimator != nil && domain.CountImages(req.Messages) == 0 {
-		textBytes, _ := domain.PromptTextBytes(req)
-		h.estimator.Observe(req.Model, textBytes, promptTokens)
+	if pending.Reservation != nil && reserved > 0 {
+		pending.Reservation.Adjust(promptTokens - reserved)
 	}
+	images := req.ImageInfos()
+	if len(images) == 0 {
+		if h.estimator != nil {
+			textBytes, _ := domain.PromptTextBytes(req)
+			h.estimator.Observe(req.Model, textBytes, promptTokens)
+		}
+		return
+	}
+	// The images cost what the backend counted beyond the text's estimate.
+	if h.imageEstimator == nil {
+		return
+	}
+	// The text's estimate made at admission, not a new one: the shared
+	// estimator may have moved since, and the images were charged against
+	// that one.
+	imageTokens := promptTokens - (pending.EstimatedInputTokens - pending.EstimatedImageTokens)
+	if imageTokens <= 0 {
+		return
+	}
+	if h.onImageEstimate != nil && pending.EstimatedImageTokens > 0 {
+		h.onImageEstimate(req.Model, float64(imageTokens)/float64(pending.EstimatedImageTokens))
+	}
+	h.imageEstimator.Observe(req.Model, pending.KeyID, images, imageTokens)
 }
 
 // writeErrorResponse writes a worker error, carrying real usage/agent into the
@@ -1375,6 +1496,7 @@ func writeErrorResponse(c *gin.Context, pending *domain.PendingRequest, err erro
 	if re.Usage != nil {
 		c.Set(auditKeyInputTokens, int64(re.Usage.PromptTokens))
 		c.Set(auditKeyOutputTokens, int64(re.Usage.CompletionTokens))
+		setCachedAudit(c, int64(re.Usage.CachedTokens), re.Usage.CachedKnown, int64(re.Usage.PromptTokens))
 	}
 	if re.AgentID != "" {
 		c.Set(auditKeyAgentID, re.AgentID)
@@ -1608,8 +1730,10 @@ func (h *Handlers) Rerank(c *gin.Context) {
 }
 
 // enqueueInferenceRequest is the shared handler for embedding and reranking requests.
-// It parses the model field, enqueues a PendingRequest with the given capability,
-// and waits for the processor to return the raw response bytes from the agent.
+// It parses the model field, charges the estimated input tokens to the key's
+// per-minute and daily token limits, enqueues a PendingRequest with the given
+// capability, and waits for the processor to return the raw response bytes
+// from the agent.
 func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 	// Parse the model field — QuotaMiddleware already cached the body via ShouldBindBodyWith.
 	var req struct {
@@ -1626,6 +1750,7 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 
 	// Set audit model key now so all subsequent early returns carry the model in the audit log.
 	c.Set(auditKeyModel, req.Model)
+	c.Set(auditKeyKind, poolingKind(capability))
 
 	// Check model access with the same rule as chat: the key's allowlist, or
 	// its per_model quota entries, or none at all (unless an allowlist is
@@ -1638,28 +1763,63 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 	rawBody, _ := c.Get(gin.BodyBytesKey)
 	rawBytes, _ := rawBody.([]byte)
 
-	tenantID, keyID, deploymentID := callerIDs(c)
+	m := reqMeta{start: time.Now(), requestID: requestIDFrom(c)}
+	m.tenantID, m.keyID, m.deploymentID = callerIDs(c)
+	m.tpd, m.quotaModel = quotaBudgetFromContext(c)
+	m.tenantTPD = quotaLimitsFromContext(c).TenantTokensPerDay
 
 	if h.onRequestReceived != nil {
-		h.onRequestReceived(MetricContext{TenantID: tenantID, KeyID: keyID, DeploymentID: deploymentID})
+		h.onRequestReceived(MetricContext{TenantID: m.tenantID, KeyID: m.keyID, DeploymentID: m.deploymentID})
 	}
 
-	requestID := requestIDFrom(c)
 	chatReq := &domain.ChatRequest{
 		Model:       req.Model,
 		RawBytes:    rawBytes,
 		HttpHeaders: forwardHeaders(c, false),
 	}
-	pending := domain.NewPendingRequest(requestID, chatReq, h.timeout)
+
+	// The input tokens, estimated from the body. The per-minute input cap is
+	// charged the estimate; the daily budgets hold it (429 when it does not
+	// fit) and are settled after the response with the exact tokens the
+	// backend reports, or the estimate when it reports none. An answer is
+	// never discarded for its tokens: the request after the one that spends
+	// the budget is refused. A pooling model generates nothing, so nothing is
+	// reserved for output.
+	input := domain.ParsePoolingInput(capability, rawBytes)
+	estimate := h.estimatePoolingTokens(req.Model, capability, input)
+	if !h.enforcePerKeyRates(c, chatReq, m, estimate) {
+		return
+	}
+	var hold domain.TokenHold
+	if h.limiter != nil && estimate > 0 {
+		if !h.admitDailyTokens(c, m, req.Model, estimate, 0) {
+			return
+		}
+		var ok bool
+		if hold, ok = h.holdDailyTokens(c, m, req.Model, estimate, 0); !ok {
+			return
+		}
+		if hold != nil {
+			defer hold.Release() // nothing served: free it (a no-op once settled)
+		}
+	}
+
+	pending := domain.NewPendingRequest(m.requestID, chatReq, h.timeout)
 	pending.Ctx = c.Request.Context()
-	pending.TenantID = tenantID
-	pending.KeyID = keyID
-	pending.DeploymentID = deploymentID
+	pending.TenantID = m.tenantID
+	pending.KeyID = m.keyID
+	pending.DeploymentID = m.deploymentID
+	pending.TokensPerDay = m.tpd
+	pending.TenantTokensPerDay = m.tenantTPD
+	pending.QuotaModel = m.quotaModel
 	pending.Capability = capability
 	setRoutingStrategy(c, pending)
 	pending.Scope = requestScope(c)
 	pending.Pool = requestPool(c)
 	pending.ExternalFallback = requestExternalFallback(c)
+	pending.EstimatedInputTokens = estimate
+	pending.DailyHold = hold
+	pending.HeldInputTokens = estimate
 
 	select {
 	case h.requestQueue <- pending:
@@ -1671,7 +1831,18 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 	select {
 	case resp := <-pending.Response:
 		c.Set(auditKeyAgentID, resp.ProcessedBy)
-		h.copyBackendHeaders(c, resp.HttpHeaders, requestID)
+		c.Set(auditKeyInputTokens, int64(resp.Usage.PromptTokens))
+		c.Set(auditKeyOutputTokens, int64(0))
+		c.Set(auditKeyUsageSource, usageSource(!resp.UsageEstimated))
+		// Embeddings and rerank: "unknown" unless the engine reported a cache hit.
+		setCachedAudit(c, int64(resp.Usage.CachedTokens), resp.Usage.CachedKnown, int64(resp.Usage.PromptTokens))
+		if pending.RemainingTokens >= 0 {
+			c.Header(headerRateLimitRemainingTokens, strconv.Itoa(pending.RemainingTokens))
+		}
+		if !resp.UsageEstimated && input.TokenIDs == 0 && h.estimator != nil {
+			h.estimator.Observe(req.Model, input.TextBytes, resp.Usage.PromptTokens)
+		}
+		h.copyBackendHeaders(c, resp.HttpHeaders, m.requestID)
 		c.Data(http.StatusOK, "application/json", resp.RawBytes)
 
 	case err := <-pending.Error:
@@ -1687,6 +1858,48 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 	case <-time.After(h.timeout):
 		writeRouterError(c, http.StatusGatewayTimeout, domain.ErrCodeRequestTimeout, "Request timeout", domain.SourceRouter)
 	}
+}
+
+// poolingKind is the audit kind of an embedding or rerank capability.
+func poolingKind(capability string) string {
+	if capability == domain.CapabilityReranker {
+		return kindRerank
+	}
+	return kindEmbedding
+}
+
+// poolingBytesPerToken is the bytes per token of a pooling model's input
+// before the estimator has learned the model: embedding and rerank models
+// (BERT and XLM-RoBERTa tokenizers) read natural-language text at 4 to 5 bytes
+// per token in English, where the chat cold start assumes code-dense 3.2. The
+// lower end keeps the estimate on the side of more tokens.
+const poolingBytesPerToken = 4
+
+// The special tokens a pooling model adds to every sequence it reads: [CLS]
+// and [SEP] around an embedding input; up to four around a rerank's
+// query-document pair (XLM-RoBERTa: <s> query </s></s> document </s>).
+const (
+	embeddingSpecialTokens = 2
+	rerankSpecialTokens    = 4
+)
+
+// estimatePoolingTokens estimates the input tokens of an embedding or rerank
+// request: token IDs as given; the text at the model's learned
+// tokens-per-byte ratio, else at poolingBytesPerToken; and the special tokens
+// of every sequence. It is what Infinity, whose usage counts characters, is
+// charged.
+func (h *Handlers) estimatePoolingTokens(model, capability string, in domain.PoolingInput) int {
+	text := (in.TextBytes + poolingBytesPerToken - 1) / poolingBytesPerToken
+	if h.estimator != nil {
+		if ratio, ok := h.estimator.Learned(model); ok {
+			text = int(math.Ceil(float64(in.TextBytes) * ratio))
+		}
+	}
+	special := embeddingSpecialTokens
+	if capability == domain.CapabilityReranker {
+		special = rerankSpecialTokens
+	}
+	return in.TokenIDs + text + in.Segments*special
 }
 
 // passthroughAllowlist is the set of HTTP paths the router forwards to a backend

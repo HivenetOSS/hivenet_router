@@ -31,6 +31,29 @@ Hivenet Router deliberately skips:
 
 These high-frequency infrastructure requests do not carry useful inference or tenant information.
 
+## Delivery guarantees
+
+The audit log is **lossless**: every served request produces exactly one record, and a full queue never drops one. Audit lines are queued to a dedicated writer so a slow disk does not block the request itself, but the queue is not allowed to overflow silently:
+
+- When the audit sink cannot keep up (the queue reaches three quarters of its 8192-line capacity, about 6144 queued lines), the router **fails closed**: new requests that would need auditing get `503 Service Unavailable` with `Retry-After: 1` instead of being served unrecorded. `GET /ready` returns `503` at the same time so a load balancer can stop sending traffic here; `GET /health` stays `200` for liveness (both are registered outside the audit middleware). A slow sink can take a while to reach that threshold; alert on `hivenet_log_ready{log="audit"} == 0` and on `hivenet_log_write_errors_total{log="audit"}` as well.
+- `GET /ready` also returns `503` as soon as the process receives `SIGTERM`. Point the readiness probe at `/ready` and give the deployment a `preStop` sleep (a few seconds) plus `terminationGracePeriodSeconds: 45` or more, so the endpoint update propagates before the listener closes.
+- On graceful shutdown the HTTP server stops accepting requests and waits up to 5 seconds for in-flight ones to finish; the audit queue is then drained (up to 5 seconds) and the file is closed. The fsync is bounded too, so a hung disk cannot block shutdown forever. `go-log` and the stdlib log are flushed in parallel. If the sink stays stalled past those windows, the remaining lines are counted as dropped in the metrics below.
+- A failed write to the audit file (for example `ENOSPC` or `EIO`) is **retried** from the first unwritten byte, with backoff, until it succeeds or the shutdown window expires. A transient error during the final flush is retried too; the record of a served request is not dropped.
+- Lines can still be lost on a crash or `SIGKILL`, if the sink is still stalled when the shutdown window expires, or if a handler outlives the forced close. Those losses are counted (`hivenet_log_dropped_lines_total{log="audit"}`), never silent.
+
+The application log (`go-log`), the gin access log and the stdlib log are a different contract: they are **best-effort** and drop-and-count under a stalled container log drain, so they never block request handling. All four writers export their health:
+
+| Metric | Meaning |
+| --- | --- |
+| `hivenet_log_dropped_lines_total{log}` | Lines dropped (full queue, closed writer, or failed sink write) |
+| `hivenet_log_dropped_bytes_total{log}` | Bytes of those dropped lines |
+| `hivenet_log_write_errors_total{log}` | Underlying sink write failures |
+| `hivenet_log_queued_lines{log}` | Lines waiting for the drain |
+| `hivenet_log_capacity_lines{log}` | Queue size |
+| `hivenet_log_ready{log}` | `1` when the writer can accept lines without dropping; `hivenet_log_ready{log="audit"} == 0` means requests are being rejected to avoid unrecorded work |
+
+`log` is one of `audit`, `access`, `stdlib`, or `golog`. Alert on any non-zero `hivenet_log_write_errors_total` or `hivenet_log_dropped_lines_total`, and on `hivenet_log_ready{log="audit"} == 0`.
+
 ## Audit record format
 
 The default file is:
@@ -55,6 +78,7 @@ Each request produces one JSON object on one line:
   "latency_ms": 1523,
   "input_tokens": 15,
   "output_tokens": 42,
+  "cached_input_tokens": 0,
   "agent_id": "12D3KooW...",
   "error_code": "",
   "source_ip": "10.0.0.5",
@@ -78,15 +102,41 @@ The timestamp and values above are examples.
 | `model` | Top-level request model when the handler could read it |
 | `status_code` | Final HTTP response status |
 | `latency_ms` | Time from request entry until the response completes |
-| `input_tokens` | Input-token count available to the request handler |
+| `input_tokens` | Input-token count available to the request handler. For embeddings and reranking, the tokens the model read: a rerank counts the query once with every document |
 | `output_tokens` | Output-token count available to the request handler |
+| `cached_input_tokens` | The part of `input_tokens` the engine reported serving from its prefix cache: `usage.prompt_tokens_details.cached_tokens` (OpenAI shape) or `cache_read_input_tokens` (Anthropic shape), streamed or not. Never above `input_tokens`. `0` when the engine reported none. See [Cached input](#cached-input) |
 | `agent_id` | Selected agent peer ID or provider marker; empty when no dispatch occurred |
 | `error_code` | Hivenet Router domain error code; empty for successful responses |
 | `source_ip` | Client IP resolved by Gin |
 | `alias` | Present only on [semantic alias](/routing/semantic-routing) requests: the alias the client named. `model` holds the resolved model, or the alias when resolution failed |
 | `semantic_route` | Present only on semantic alias requests: the route that chose the model; empty when resolution failed |
 | `ts` | Request start time in the `Europe/Rome` time zone, including the active UTC offset |
+| `kind` | Present on inference requests: `chat` (chat completions and `/v1/messages`), `embedding` or `rerank`. `/v1/messages/count_tokens` has none |
+| `cached_source` | Present on inference requests: `exact` when `cached_input_tokens` is the engine's count, `unknown` when the engine reported none (`cached_input_tokens` is then `0`) |
+| `usage_source` | Present on answered inference requests: `exact` when the token counts are the backend's usage, `estimated` when they are the router's estimate (the backend reported none, or, like Infinity, counts characters) |
 | `router_id` | Present when the router runs with `--router-id`: the router that wrote the line. Several routers of a site can write to one log; a retried or redirected request appears on more than one |
+
+### Cached input
+
+`cached_input_tokens` lets billing charge prompt-cache hits at their own price: the full input price applies to `input_tokens - cached_input_tokens`, the cached price to `cached_input_tokens`.
+
+The count is always the engine's own report, read from the response:
+
+- non-streamed responses: `usage.prompt_tokens_details.cached_tokens`, or `usage.cache_read_input_tokens` on `/v1/messages`
+- streamed chat completions: the final usage chunk, which the client asks for with `"stream_options": {"include_usage": true}` or the engine always sends (vLLM `--enable-force-include-usage`)
+- streamed `/v1/messages`: `cache_read_input_tokens` in `message_start` or `message_delta`
+
+The engine must be configured to report it: vLLM with `--enable-prompt-tokens-details`, SGLang with `--enable-cache-report`. Without a report, `cached_source` is `unknown` and `cached_input_tokens` is `0`, so the whole input is billed at the full price. The router never substitutes its own estimate, including the prediction of [prefix-aware routing](/routing/prefix-aware-routing).
+
+A count above `input_tokens` (or below `0`) is bounded to `input_tokens` (or `0`) and counted in `hivenet_cached_input_clamped_total`. Embedding and reranking requests record `0` and `unknown`: their engines report no cache hits.
+
+A request served by an external provider records the provider's own count. With [bring your own key](/routing/provider-fallback#bring-your-own-key) (`agent_id` `byok:<provider>`) the client pays its provider directly, so the count is informational only.
+
+Cache writes (`cache_creation_input_tokens` on `/v1/messages`) are part of `input_tokens` and billed at the full input price: the engines behind the router charge nothing extra to write their prefix cache.
+
+<Info>
+On `/v1/messages`, `input_tokens` in the engine's usage excludes the prompt tokens read from or written to the cache (the Anthropic convention, which vLLM follows since v0.24). Hivenet Router records the whole prompt as `input_tokens` on the audit line: the engine's `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. `cached_input_tokens` is `cache_read_input_tokens`.
+</Info>
 
 ### Request IDs
 
@@ -671,6 +721,23 @@ sum by (tenant_id) (
 )
 ```
 
+### Cached input tokens by tenant
+
+```logql
+sum by (tenant_id) (
+  sum_over_time(
+    {
+      job="hivenet-router",
+      log_type="audit"
+    }
+      | json
+      | unwrap cached_input_tokens
+      | __error__ = ""
+    [1d]
+  )
+)
+```
+
 ### Average latency by tenant
 
 ```logql
@@ -967,7 +1034,6 @@ as part of the complete data-flow assessment.
     - pre-routing rejection: empty agent ID
     - no tracing: empty trace ID
     - static key: empty key ID
-    - embedding or reranking: zero token counts
   </Accordion>
 
   <Accordion title="The request ID was replaced">

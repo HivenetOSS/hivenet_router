@@ -36,7 +36,7 @@ func newDemandHandlers() *api.Handlers {
 		nil, nil, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		nil, nil, nil, nil,
-		nil, nil,
+		nil,
 	)
 }
 

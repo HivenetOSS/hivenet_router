@@ -28,7 +28,7 @@ func meteredHandler(q chan *domain.PendingRequest, pol *policy.Policy, keyAdm *a
 	exec := policy.NewExecutor(nil, nil, pol, 0, 0)
 	return api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		admission.NewController(1.0, 0), pressure, keyAdm, minLim,
 		func(r, _ string) { *reason = r }, nil,

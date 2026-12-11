@@ -28,7 +28,7 @@ func newEstimatorHandlers(q chan *domain.PendingRequest, ctrl *admission.Control
 	exec := policy.NewExecutor(nil, nil, global, 0, 0)
 	return api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		ctrl, nil, nil, nil,
 		nil, tokenizer.NewEstimator(),
@@ -102,7 +102,7 @@ func TestCountTokens_SkipsDailyBudget(t *testing.T) {
 	exec := policy.NewExecutor(nil, nil, &policy.Policy{}, 0, 0)
 	h := api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, lim,
+		exec, nil, lim,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		admission.NewController(1.0, 0), nil, nil, nil,
 		nil, tokenizer.NewEstimator(),

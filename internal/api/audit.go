@@ -5,6 +5,7 @@ package api
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,7 +19,9 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"hivenet_router/internal/auth"
+	"hivenet_router/internal/domain"
 	"hivenet_router/internal/logger"
+	"hivenet_router/internal/logging"
 )
 
 // cetLocation is loaded once at startup. Falls back to UTC if the zone is somehow absent.
@@ -41,7 +44,59 @@ const (
 	// statusToErrorCode(), which cannot distinguish multiple domain codes that share
 	// the same HTTP status (e.g. five distinct codes all map to 503).
 	auditKeyErrorCode = "audit_error_code"
+	// auditKeyKind is the kind of inference a request asked for (kindChat,
+	// kindEmbedding, kindRerank): the billing unit differs by kind, and
+	// rating happens downstream.
+	auditKeyKind = "audit_kind"
+	// auditKeyUsageSource says where input_tokens and output_tokens come
+	// from: "exact" (the backend's usage) or "estimated" (the router's
+	// estimate, when the backend reported none).
+	auditKeyUsageSource = "audit_usage_source"
+	// auditKeyCachedInputTokens is the part of input_tokens the engine
+	// reported serving from its prefix cache (int64, never above
+	// input_tokens), and auditKeyCachedSource where it comes from: "exact"
+	// (the engine reported it) or "unknown" (it did not: cached_input_tokens
+	// is 0 and the whole input is billed at the full price). Never a router
+	// prediction.
+	auditKeyCachedInputTokens = "audit_cached_input_tokens"
+	auditKeyCachedSource      = "audit_cached_source"
 )
+
+// The audit line's "cached_source" values.
+const (
+	cachedSourceExact   = "exact"
+	cachedSourceUnknown = "unknown"
+)
+
+// The kinds of inference in the audit line's "kind" field.
+const (
+	kindChat      = "chat"
+	kindEmbedding = "embedding"
+	kindRerank    = "rerank"
+)
+
+// usageSource is the audit line's "usage_source" value.
+func usageSource(exact bool) string {
+	if exact {
+		return "exact"
+	}
+	return "estimated"
+}
+
+// setCachedAudit records the cached input of a request on its audit line:
+// the engine's count bounded to the input tokens billed (domain.BoundCached;
+// the processor already bounded it and counted any clamp), or 0 and
+// "unknown" when the engine reported none.
+func setCachedAudit(c *gin.Context, cached int64, known bool, input int64) {
+	if !known {
+		c.Set(auditKeyCachedInputTokens, int64(0))
+		c.Set(auditKeyCachedSource, cachedSourceUnknown)
+		return
+	}
+	n, _ := domain.BoundCached(int(cached), int(input))
+	c.Set(auditKeyCachedInputTokens, int64(n))
+	c.Set(auditKeyCachedSource, cachedSourceExact)
+}
 
 // auditLog writes flat JSON audit lines to a dedicated file
 // (HIVENET_ROUTER_AUDIT_LOG_PATH, default /var/log/hivenet-router/audit.jsonl).
@@ -103,32 +158,49 @@ func newAuditLogger() *zap.Logger {
 // Retained so SyncAuditLog can flush pending kernel buffers and release the file descriptor.
 var auditLogFile *os.File
 
+// auditBounded is the bounded writer the audit logger writes to. It is
+// LOSSLESS: the audit line is the only durable per-request record of tenant,
+// key and token counts, so it is never dropped. When its drain cannot keep
+// up, AuditMiddleware fails closed (503) instead of serving requests that
+// would not be recorded. The pointer is atomic because SyncAuditQueue and
+// AuditReady may read it while openAuditFile (once) writes it.
+var auditBounded atomic.Pointer[logging.BoundedWriter]
+
 // openAuditFile opens (or creates) the audit log file for append, owner-only
 // (logger.OpenOwnerOnly). Path is read from HIVENET_ROUTER_AUDIT_LOG_PATH;
 // defaults to /var/log/hivenet-router/audit.jsonl. Falls back to stdout on any
 // error, recorded in auditOpenErr (OpenAuditLog reports it at startup).
+//
+// The sink is wrapped in a bounded, non-blocking writer: a stalled
+// drain must never hold a request goroutine on a log write.
 func openAuditFile() zapcore.WriteSyncer {
+	auditOpenErr = nil
 	path := os.Getenv("HIVENET_ROUTER_AUDIT_LOG_PATH")
 	if path == "" {
 		path = "/var/log/hivenet-router/audit.jsonl"
 	}
+	var sink io.Writer
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		auditOpenErr = fmt.Errorf("audit: cannot create the directory of %s: %w", path, err)
 		fmt.Fprintf(os.Stderr, "%v — falling back to stdout\n", auditOpenErr)
-		return zapcore.AddSync(os.Stdout)
-	}
-	f, err := logger.OpenOwnerOnly(path)
-	if f == nil {
+		sink = os.Stdout
+	} else if f, err := logger.OpenOwnerOnly(path); f == nil {
 		auditOpenErr = fmt.Errorf("audit: cannot open %s: %w", path, err)
 		fmt.Fprintf(os.Stderr, "%v — falling back to stdout\n", auditOpenErr)
-		return zapcore.AddSync(os.Stdout)
+		sink = os.Stdout
+	} else {
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "audit: %v\n", err)
+		}
+		auditLogFile = f
+		sink = f
 	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "audit: %v\n", err)
-	}
-	auditLogFile = f
-	// zapcore.Lock wraps the file with a mutex so concurrent goroutines don't interleave lines.
-	return zapcore.Lock(zapcore.AddSync(f))
+	w := logging.NewBoundedLossless(sink, logging.DefaultQueueSize)
+	auditBounded.Store(w)
+	logging.Register("audit", w)
+	// zapcore.Lock wraps the bounded writer with a mutex so concurrent
+	// goroutines don't interleave lines.
+	return zapcore.Lock(zapcore.AddSync(w))
 }
 
 // SyncAuditLog flushes any pending audit log entries and closes the underlying file.
@@ -141,10 +213,42 @@ func SyncAuditLog() {
 	if !auditOpened.Load() {
 		return
 	}
+	// Drain the bounded audit queue first (bounded by closeFlushTimeout, so a
+	// stalled sink cannot hang shutdown; anything still queued is counted).
+	if w := auditBounded.Load(); w != nil {
+		_ = w.Close()
+	}
+	// BoundedWriter implements zapcore.WriteSyncer: this drains the queue and
+	// fsyncs the underlying file (both bounded by syncTimeout, so a hung disk
+	// cannot block shutdown).
 	_ = auditLogger().Sync()
 	if auditLogFile != nil {
 		_ = auditLogFile.Close()
 	}
+}
+
+// SyncAuditQueue waits (bounded) until the audit queue is fully drained to
+// the underlying file — a NON-terminal flush: the logger keeps writing
+// afterwards (contrast SyncAuditLog, the shutdown path that closes it).
+// Call it after a batch of requests and before reading the audit file
+// (the e2e log-isolation tests do).
+func SyncAuditQueue() {
+	if w := auditBounded.Load(); w != nil {
+		_ = w.Sync()
+	}
+}
+
+// AuditReady reports whether the audit pipeline can accept another line
+// without risking a loss. When it cannot, AuditMiddleware rejects new
+// requests with 503 rather than serving them without an audit record.
+func AuditReady() bool {
+	if !auditOpened.Load() {
+		// The logger opens lazily on the first audited request; the file
+		// fallback still yields a writer, so allow that first request.
+		return true
+	}
+	w := auditBounded.Load()
+	return w == nil || w.Ready()
 }
 
 // AuditMiddleware emits one JSON audit line per HTTP request after the response is sent.
@@ -159,6 +263,18 @@ func AuditMiddleware() gin.HandlerFunc {
 		// tenant/model/inference value; would generate false error entries (204 != 200).
 		if c.Request.URL.Path == "/health" || c.Request.Method == http.MethodOptions {
 			c.Next()
+			return
+		}
+
+		// Fail closed when the audit sink cannot keep up: the audit line is the
+		// only durable per-request record, so an unrecordable request must not
+		// be served. /health is registered before this middleware and stays
+		// available; the 503 itself is not audited (no work was done).
+		if !AuditReady() {
+			c.Header("Retry-After", "1")
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error": gin.H{"message": "audit log unavailable, retry shortly", "type": "service_unavailable"},
+			})
 			return
 		}
 
@@ -180,6 +296,7 @@ func AuditMiddleware() gin.HandlerFunc {
 			model, _ := c.Get(auditKeyModel)
 			inTok, _ := c.Get(auditKeyInputTokens)
 			outTok, _ := c.Get(auditKeyOutputTokens)
+			cachedTok, _ := c.Get(auditKeyCachedInputTokens)
 			agentID, _ := c.Get(auditKeyAgentID)
 
 			// 4xx/5xx → error; 2xx/3xx → success (standard HTTP classification).
@@ -219,6 +336,7 @@ func AuditMiddleware() gin.HandlerFunc {
 				zap.Int64("latency_ms", latencyMs),
 				zap.Int64("input_tokens", int64Default(inTok, 0)),
 				zap.Int64("output_tokens", int64Default(outTok, 0)),
+				zap.Int64("cached_input_tokens", int64Default(cachedTok, 0)),
 				zap.String("agent_id", strDefault(agentID, "")),
 				zap.String("error_code", errorCode),
 				zap.String("source_ip", c.ClientIP()),
@@ -226,6 +344,18 @@ func AuditMiddleware() gin.HandlerFunc {
 			}
 			if auditRouterID != "" {
 				fields = append(fields, zap.String("router_id", auditRouterID))
+			}
+			// Inference requests only: what was asked for, and whether the
+			// token counts are the backend's or the router's estimate.
+			if kind, ok := c.Get(auditKeyKind); ok {
+				fields = append(fields, zap.String("kind", strDefault(kind, "")))
+				// Whether cached_input_tokens is the engine's count; an
+				// inference request that recorded none bills its whole input.
+				cachedSrc, _ := c.Get(auditKeyCachedSource)
+				fields = append(fields, zap.String("cached_source", strDefault(cachedSrc, cachedSourceUnknown)))
+			}
+			if src, ok := c.Get(auditKeyUsageSource); ok {
+				fields = append(fields, zap.String("usage_source", strDefault(src, "")))
 			}
 			// Semantic alias requests: model above is the resolved model; record
 			// the alias the client asked for and the route that chose it.

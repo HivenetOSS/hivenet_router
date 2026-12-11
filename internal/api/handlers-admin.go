@@ -69,15 +69,6 @@ func (h *Handlers) PutPolicy(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if h.providerValidator != nil {
-		if err := h.providerValidator(p); err != nil {
-			if h.policyReloadObserver != nil {
-				h.policyReloadObserver("api", "error")
-			}
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-	}
 	h.executor.SetPolicy(p)
 	if h.policyReloadObserver != nil {
 		h.policyReloadObserver("api", "success")
@@ -137,15 +128,6 @@ func (h *Handlers) PutModelPolicy(c *gin.Context) {
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "policy body must include a 'models:' field with at least one model name"})
 		return
-	}
-	if h.providerValidator != nil {
-		if err := h.providerValidator(p); err != nil {
-			if h.policyReloadObserver != nil {
-				h.policyReloadObserver("api", "error")
-			}
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
 	}
 	if err := h.executor.SetNamedPolicy(name, p); err != nil {
 		if h.policyReloadObserver != nil {

@@ -86,7 +86,7 @@ func newIsoServerWith(t *testing.T, keys []auth.APIKeyEntry, models []string) *i
 	healthy := func(string) int { return 1 }
 	h := api.NewHandlers(
 		aliasStorage{models: models}, nil, q, 2*time.Second,
-		nil, nil, nil, lim,
+		nil, nil, lim,
 		nil, nil, nil, nil, nil, nil,
 		healthy,
 		nil, nil, nil, nil, nil, nil, nil,
@@ -207,7 +207,7 @@ func TestIsolation_TenantFromKeyOnly(t *testing.T) {
 
 // isoPublicRoutes are the only routes outside /v1 and /admin, and the only
 // ones that answer without a credential.
-var isoPublicRoutes = map[string]bool{"GET /health": true}
+var isoPublicRoutes = map[string]bool{"GET /health": true, "GET /ready": true}
 
 // TestIsolation_NoUnclassifiedRoutes: every route is under /v1 (API keys),
 // under /admin (admin keys), or on the short public list. A new root route
@@ -570,7 +570,7 @@ func aclServer(t *testing.T, iso api.Isolation) *isoServer {
 	q := make(chan *domain.PendingRequest, 8)
 	lim := newCountingLimiter()
 	h := api.NewHandlers(aliasStorage{models: []string{"chat", "coder"}}, nil, q, 2*time.Second,
-		exec, nil, nil, lim, nil, nil, nil, nil, nil, nil, healthy, nil, nil, nil, nil, nil, nil, nil)
+		exec, nil, lim, nil, nil, nil, nil, nil, nil, healthy, nil, nil, nil, nil, nil, nil, nil)
 	h.SetIsolation(iso)
 	rpm, tpd := 100, 0
 	prov, err := auth.NewStaticKeyProvider([]auth.APIKeyEntry{
@@ -918,7 +918,12 @@ func TestIsolation_DecisionLogAttributable(t *testing.T) {
 
 // TestIsolation_CORSNotOnAdmin: /admin responses carry no CORS headers, so a
 // web page on another origin cannot read them, and an admin preflight is not
-// answered. /v1 and /health keep Access-Control-Allow-Origin: *.
+// answered. /v1 keeps Access-Control-Allow-Origin: *.
+//
+// Note: /health deliberately carries NO CORS header — the liveness probe is
+// registered before the global middleware so it cannot be taken down by a
+// stalled log pipeline, and CORS on a machine probe is an accidental
+// byproduct, not a contract.
 func TestIsolation_CORSNotOnAdmin(t *testing.T) {
 	s := newIsoServer(t)
 	acao := func(w *httptest.ResponseRecorder) string { return w.Header().Get("Access-Control-Allow-Origin") }
@@ -926,8 +931,8 @@ func TestIsolation_CORSNotOnAdmin(t *testing.T) {
 	if w := s.do(http.MethodOptions, "/v1/chat/completions", nil, nil); w.Code != http.StatusNoContent || acao(w) != "*" {
 		t.Errorf("/v1 preflight: status %d ACAO %q, want 204 and *", w.Code, acao(w))
 	}
-	if w := s.do(http.MethodGet, "/health", nil, nil); acao(w) != "*" {
-		t.Errorf("/health ACAO %q, want *", acao(w))
+	if w := s.do(http.MethodGet, "/health", nil, nil); acao(w) != "" {
+		t.Errorf("/health ACAO %q, want none (probe path is middleware-free)", acao(w))
 	}
 	// No /admin route takes OPTIONS, so a preflight is a 404 with no CORS
 	// header: a change to the admin routing shows here.
@@ -964,7 +969,7 @@ func TestIsolation_ModelDetailHidesAgentIdentity(t *testing.T) {
 		healthy := func(string) int { return 1 }
 		lim := &fakeLimiter{}
 		h := api.NewHandlers(identityStorage{}, nil, make(chan *domain.PendingRequest, 1), time.Second,
-			nil, nil, nil, lim, nil, nil, nil, nil, nil, nil, healthy, nil, nil, nil, nil, nil, nil, nil)
+			nil, nil, lim, nil, nil, nil, nil, nil, nil, healthy, nil, nil, nil, nil, nil, nil, nil)
 		h.SetIsolation(api.Isolation{HideAgentIdentity: hide})
 		apiProv, _ := auth.NewStaticKeyProvider([]auth.APIKeyEntry{{KeyHash: sha256Hex(isoKeyA), Metadata: auth.KeyMetadata{Name: "a", Owner: "tenant-a"}}})
 		adminProv, _ := auth.NewStaticAdminKeyProvider([]string{isoAdminKey})

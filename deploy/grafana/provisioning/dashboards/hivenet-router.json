@@ -391,13 +391,13 @@
         "graphMode": "area",
         "reduceOptions": { "calcs": ["lastNotNull"] }
       },
-      "title": "Provider Fallback",
+      "title": "BYOK Fallback",
       "type": "stat",
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum(hivenet_policy_provider_fallback_total{model=~\"$model\"}) or vector(0)",
-          "legendFormat": "provider fallback",
+          "expr": "sum(hivenet_routing_requests_routed_total{region=\"byok\", model=~\"$model\"}) or vector(0)",
+          "legendFormat": "byok fallback",
           "refId": "A"
         }
       ]

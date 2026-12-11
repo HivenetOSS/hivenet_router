@@ -1063,11 +1063,10 @@ hivenet_agent_memory_available_bytes
 ```promql
 hivenet_policy_primary_routed_total
 hivenet_policy_fallback_routed_total
-hivenet_policy_provider_fallback_total
 hivenet_policy_exhausted_total
 ```
 
-All use the `model` label. `hivenet_policy_provider_fallback_total` counts the requests served by the operator's provider (the deprecated policy `fallback_provider`); a request served by the client's own provider account ([bring your own key](/routing/provider-fallback#bring-your-own-key)) is not counted there, and shows in `hivenet_routing_requests_routed_total` with `region="byok"` and the provider as `engine`.
+All use the `model` label. A request served by the client's own provider account ([bring your own key](/routing/provider-fallback#bring-your-own-key)) shows in `hivenet_routing_requests_routed_total` with `region="byok"` and the provider as `engine`. (`hivenet_policy_provider_fallback_total` was removed with the policy `fallback_provider`.)
 
 Local fallback rate by model:
 
@@ -1079,12 +1078,12 @@ sum by (model) (
 )
 ```
 
-Provider fallback rate:
+External (BYOK) fallback rate:
 
 ```promql
 sum by (model) (
   rate(
-    hivenet_policy_provider_fallback_total[5m]
+    hivenet_routing_requests_routed_total{region="byok"}[5m]
   )
 )
 ```
@@ -1146,6 +1145,20 @@ sum by (model, reason) (
   )
 )
 ```
+
+### Cached input clamped
+
+```promql
+hivenet_cached_input_clamped_total
+```
+
+Labels:
+
+```text
+model
+```
+
+Counts responses whose engine-reported cached prompt tokens were above the prompt tokens, or negative. The router bounds the count to the prompt tokens, so `cached_input_tokens` never exceeds `input_tokens`. A steady rate points to an engine that reports `input_tokens` without the cached tokens.
 
 ### Prefix-aware routing
 
@@ -1345,7 +1358,30 @@ sum by (tenant_id, deployment_id) (
 ```promql
 hivenet_tenant_input_tokens_total
 hivenet_tenant_output_tokens_total
+hivenet_tenant_cached_input_tokens_total
 ```
+
+Embedding and reranking requests add their input tokens to `hivenet_tenant_input_tokens_total` and no output tokens.
+
+`hivenet_tenant_cached_input_tokens_total` counts the part of the input tokens that the engine reported serving from its prefix cache. It is a subset of `hivenet_tenant_input_tokens_total` and has the same labels. It only grows when the engine reports cached tokens: vLLM with `--enable-prompt-tokens-details`, SGLang with `--enable-cache-report`, or `cache_read_input_tokens` on `/v1/messages`. Streamed chat completions report them only in the final usage chunk: the client sets `"stream_options": {"include_usage": true}`, or the engine always sends it (vLLM `--enable-force-include-usage`). On `/v1/messages` the input counter takes the whole prompt (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`). The router never counts its own prediction. Embedding and reranking requests add nothing. The per-request count is `cached_input_tokens` in the [audit log](/observability/audit-logging#cached-input).
+
+Prefix-cache hit rate of input tokens by tenant:
+
+```promql
+sum by (tenant_id) (
+  rate(
+    hivenet_tenant_cached_input_tokens_total[1h]
+  )
+)
+/
+sum by (tenant_id) (
+  rate(
+    hivenet_tenant_input_tokens_total[1h]
+  )
+)
+```
+
+Only engines that report cached tokens are measured: the input tokens of the others count in the denominator.
 
 Token rate by tenant and model:
 
@@ -1359,6 +1395,20 @@ sum by (tenant_id, model) (
     hivenet_tenant_output_tokens_total[5m]
   )
 )
+```
+
+### Image token estimate
+
+```promql
+hivenet_image_token_estimate_ratio
+```
+
+A histogram, by `model`, of each answered request with images: the image tokens the backend counted divided by the router's estimate before sending ([Images](/routing/admission-control#images)). `1` is exact; above `1` the estimate was low. The first requests to a model use the default and land far from `1`; a model that stays away from `1` sends images whose sizes the router cannot read (URLs) and that vary a lot.
+
+Median ratio per model:
+
+```promql
+histogram_quantile(0.5, sum by (le, model) (rate(hivenet_image_token_estimate_ratio_bucket[1h])))
 ```
 
 ### Request-rate rejection
@@ -1464,7 +1514,7 @@ Label:
 tenant_id
 ```
 
-The value is the tenant's tokens used today on chat completions and `/v1/messages`, summed over all its keys and models, whether or not a key has a daily budget: the prompt estimate charged at admission, then the completion tokens and any prompt tokens the backend reports beyond the estimate, charged after the response. It counts only tokens that were charged: a request refused for a daily budget adds nothing, and when a response overflows a budget only what fitted is counted. Embeddings and reranking are not charged to daily budgets and are not counted. It resets at midnight UTC. This is the counter a tenant's daily budget (`tenant_tokens_per_day`) is checked against.
+The value is the tenant's tokens used today on chat completions, `/v1/messages`, embeddings and reranking, summed over all its keys and models, whether or not a key has a daily budget: the tokens the backend reports, charged after the response (the estimate held at admission is not counted). It counts only tokens that were charged: a request refused for a daily budget adds nothing, and when a response overflows a budget only what fitted is counted. It resets at midnight UTC. This is the counter a tenant's daily budget (`tenant_tokens_per_day`) is checked against.
 
 The router refreshes it for every tenant on each `--sync-interval`. With [shared counters](/deploy/multiple-routers) the value is the site total, so every router of the site exports the same value. Aggregate it with `max`, not `sum`, which would count it once per router. While a router cannot read a tenant's site total from the store, it keeps that tenant's last value instead of reporting `0`.
 
@@ -1599,7 +1649,8 @@ These series exist only when [cross-site redirect](/routing/cross-site-redirect)
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `hivenet_redirects_total` | Counter | `model`, `site`, `hop` | `307` responses to a sibling site; `hop="2"` means the sibling map was stale |
+| `hivenet_redirects_total` | Counter | `model`, `site`, `hop`, `reason` | `307` responses to a sibling site; `hop="2"` means the sibling map was stale; `reason` is `miss` or `overload` |
+| `hivenet_overload_spill_skipped_total` | Counter | `model`, `reason` | Requests for a model full on this router that the overload spill did not redirect: `hints_expired`, `no_candidate` or `all_full` |
 | `hivenet_redirect_rejections_total` | Counter | `reason` | Refused redirect tokens: `malformed`, `signature`, `expired`, `clock`, `site`, `path`, `scope`, `replay`, `key`, `body` |
 | `hivenet_sibling_map_version` | Gauge | None | Version of the sibling map this router holds; `0` before the first push |
 | `hivenet_sibling_map_hints_expired` | Gauge | None | `1` while the map’s hints are expired or absent and every hint is ignored, else `0` |

@@ -45,7 +45,7 @@ func newB2Handlers(q chan *domain.PendingRequest, ctrl *admission.Controller, gl
 	exec := policy.NewExecutor(nil, nil, global, 0, 0)
 	return api.NewHandlers(
 		nil, nil, q, timeout,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		ctrl, nil, nil, nil,
 		nil, nil,
@@ -334,7 +334,7 @@ func newB2PoolHandlers(q chan *domain.PendingRequest, ctrl *admission.Controller
 	exec := policy.NewExecutor(nil, nil, global, 0, 0)
 	return api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, healthy, nil,
 		ctrl, nil, nil, nil,
 		nil, nil,
