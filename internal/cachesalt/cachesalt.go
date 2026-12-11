@@ -116,6 +116,8 @@ func DefaultCapabilities() Capabilities {
 		"sglang": {
 			"/v1/chat/completions": {Action: Salt, Since: "0.5.11"},
 		},
+		// NIM is a vLLM-backed profile; cache isolation is unverified, so pass requests through without a tenant salt.
+		"nim": {},
 		"llamacpp": {
 			"/v1/chat/completions": {Action: NoCache},
 			"/v1/messages":         {Action: NoCacheExtraParams, Since: "b11795"},

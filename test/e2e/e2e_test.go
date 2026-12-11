@@ -86,6 +86,16 @@ func startStubBackend(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	mux.HandleFunc("/v1/health/ready", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"object":"list","data":[{"id":%q,"object":"model"}]}`, stubModel)
+	})
+	mux.HandleFunc("/v1/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "vllm:num_requests_running 0\n")
+	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var req struct {
@@ -384,6 +394,99 @@ func healthyAgentsAs(baseURL, apiKey, model string) int {
 		}
 	}
 	return 0
+}
+
+// TestNIMRouterAgentEndToEnd runs the NIM engine through the router for both
+// non-streaming and streaming chat completions.
+func TestNIMRouterAgentEndToEnd(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+
+	baseURL, routerCfg := startRouter(t)
+	backend := startStubBackend(t)
+	identityPath := filepath.Join(t.TempDir(), "nim_agent_identity.key")
+
+	startAgentWithEngine(t, routerCfg, backend.URL, identityPath, &agent.NIMEngine{}, nil)
+	waitFor(t, 30*time.Second, "NIM agent registered and healthy", func() bool {
+		return modelHealthy(baseURL)
+	})
+
+	t.Run("completion", func(t *testing.T) {
+		resp, err := postChat(baseURL, false)
+		if err != nil {
+			t.Fatalf("POST /v1/chat/completions: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body: %s", resp.StatusCode, body)
+		}
+		var out struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode response: %v; body: %s", err, body)
+		}
+		if len(out.Choices) == 0 || out.Choices[0].Message.Content != "PONG" {
+			t.Fatalf("unexpected completion body: %s", body)
+		}
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		resp, err := postChat(baseURL, true)
+		if err != nil {
+			t.Fatalf("POST stream: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("status = %d, want 200; body: %s", resp.StatusCode, body)
+		}
+		var dataLines int
+		var sawDone bool
+		var content strings.Builder
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			payload := strings.TrimPrefix(line, "data: ")
+			if payload == "[DONE]" {
+				sawDone = true
+				break
+			}
+			dataLines++
+
+			var chunk struct {
+				Choices []struct {
+					Delta struct {
+						Content string `json:"content"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+				t.Fatalf("decode SSE data chunk: %v; data: %s", err, payload)
+			}
+			for _, choice := range chunk.Choices {
+				content.WriteString(choice.Delta.Content)
+			}
+		}
+		if dataLines == 0 {
+			t.Fatal("no SSE data chunks received")
+		}
+		if !sawDone {
+			t.Fatal("stream ended without [DONE]")
+		}
+		if got := content.String(); got != "PONG" {
+			t.Errorf("stream content = %q, want PONG", got)
+		}
+	})
 }
 
 // TestRouterAgentEndToEnd runs one router+agent stack and drives it through

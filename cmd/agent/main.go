@@ -15,6 +15,7 @@
 //   - sglang: SGLang inference server
 //   - llamacpp: llama.cpp inference server (launch with --metrics)
 //   - infinity: Infinity server (embedding + reranking models)
+//   - nim: NVIDIA NIM (vLLM-backed profile)
 //   - custom: any OpenAI-compatible server (requires --model and --health-url)
 //
 // Usage:
@@ -53,7 +54,7 @@ func main() {
 	cfg := config.DefaultAgentConfig()
 
 	// Engine selection
-	engineName := flag.String("engine", cfg.Engine, "Inference engine: vllm, ollama, sglang, or custom")
+	engineName := flag.String("engine", cfg.Engine, "Inference engine: vllm, ollama, sglang, llamacpp, infinity, nim, or custom")
 
 	// Backend URL
 	backendURL := flag.String("backend-url", cfg.BackendURL, "Backend inference server URL")
@@ -204,6 +205,8 @@ func main() {
 		engine = &agent.OllamaEngine{}
 	case "sglang":
 		engine = &agent.SGLangEngine{}
+	case "nim":
+		engine = &agent.NIMEngine{}
 	case "llamacpp":
 		engine = &agent.LlamaCPPEngine{}
 	case "infinity":
@@ -219,7 +222,7 @@ func main() {
 		}
 		engine = &agent.CustomEngine{HealthURL: cfg.HealthURL}
 	default:
-		log.Errorf("Error: unknown engine %q (supported: vllm, ollama, sglang, llamacpp, infinity, custom)", cfg.Engine)
+		log.Errorf("Error: unknown engine %q (supported: vllm, ollama, sglang, llamacpp, infinity, nim, custom)", cfg.Engine)
 		os.Exit(1)
 	}
 
