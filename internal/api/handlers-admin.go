@@ -84,11 +84,33 @@ func (h *Handlers) GetModelPolicies(c *gin.Context) {
 	c.JSON(http.StatusOK, h.executor.GetNamedPolicies())
 }
 
+// policyName is the policy document name in the URL (the *name catch-all),
+// or false after answering 400: a name is required, and it has no empty,
+// "." or ".." segment, so a name cannot read as a path that leaves
+// /admin/policy/models.
+func policyName(c *gin.Context) (string, bool) {
+	name := strings.TrimPrefix(c.Param("name"), "/")
+	if name == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "policy name is required in URL"})
+		return "", false
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "policy name must not have an empty, \".\" or \"..\" segment"})
+			return "", false
+		}
+	}
+	return name, true
+}
+
 // GetModelPolicy handles GET /admin/policy/models/*name.
 // The URL segment identifies the policy document name (not a model name).
 // Returns 404 if no document with that name exists.
 func (h *Handlers) GetModelPolicy(c *gin.Context) {
-	name := strings.TrimPrefix(c.Param("name"), "/")
+	name, ok := policyName(c)
+	if !ok {
+		return
+	}
 	p, ok := h.executor.GetNamedPolicy(name)
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "no policy named: " + name})
@@ -103,9 +125,8 @@ func (h *Handlers) GetModelPolicy(c *gin.Context) {
 // which model names this policy applies to — exactly as in a .yaml file on disk.
 // The change is ephemeral — on router restart the policy model dir on disk is loaded.
 func (h *Handlers) PutModelPolicy(c *gin.Context) {
-	name := strings.TrimPrefix(c.Param("name"), "/")
-	if name == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "policy name is required in URL"})
+	name, ok := policyName(c)
+	if !ok {
 		return
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20) // 1 MB cap
@@ -173,9 +194,8 @@ func (h *Handlers) ResetMetrics(c *gin.Context) {
 // Removes the named policy document; all models it served revert to the global
 // policy. Returns 200 even if no document with that name existed (idempotent).
 func (h *Handlers) DeleteModelPolicy(c *gin.Context) {
-	name := strings.TrimPrefix(c.Param("name"), "/")
-	if name == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "policy name is required in URL"})
+	name, ok := policyName(c)
+	if !ok {
 		return
 	}
 	h.executor.DeleteNamedPolicy(name)

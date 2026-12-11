@@ -239,6 +239,9 @@ tags:
 | Flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
 | `--http-port` | `HIVENET_ROUTER_HTTP_PORT` | `:8080` | Client, health, and administration HTTP listen address |
+| `--admin-addr` | `HIVENET_ROUTER_ADMIN_ADDR` | Empty | Serve `/admin/*` on its own listener at this address, and no longer on `--http-port`; empty keeps it on `--http-port` |
+| `--admin-tls-cert-file` | `HIVENET_ROUTER_ADMIN_TLS_CERT_FILE` | — | PEM certificate for HTTPS on `--admin-addr`, with `--admin-tls-key-file`; re-read every minute |
+| `--admin-tls-key-file` | `HIVENET_ROUTER_ADMIN_TLS_KEY_FILE` | — | PEM private key for HTTPS on `--admin-addr`, with `--admin-tls-cert-file` |
 | `--grpc-port` | `HIVENET_ROUTER_GRPC_PORT` | `:50051` | Agent-authentication gRPC listen address |
 | `--metrics-port` | `HIVENET_ROUTER_METRICS_PORT` | `:2112` | Prometheus metrics listen address (`:port` for every interface, or `host:port`) |
 | `--metrics-bearer-token-file` | `HIVENET_ROUTER_METRICS_BEARER_TOKEN` | — | Bearer token `/metrics` requires; empty leaves it open |
@@ -257,9 +260,42 @@ The HTTP server exposes:
 /admin/*
 ```
 
-Use a reverse proxy or another ingress layer for TLS.
+Use a reverse proxy or another ingress layer for TLS on client traffic: the HTTP API port does not enable HTTPS itself.
 
-The HTTP server does not enable HTTPS itself.
+### Admin listener
+
+With `--admin-addr`, the administration API moves to its own listener:
+
+- `/admin/*` is served **only** on `--admin-addr`. The HTTP API port answers it `404`, like an unknown path, so a client that reaches the router through an ingress cannot reach the admin API at all;
+- the admin listener answers `404` to everything else, including `/health` and `/ready`, which stay on the HTTP API port;
+- both listeners answer `404` to a path with an empty, `.` or `..` segment, plain or percent-encoded (`/v1/../admin/health`, `/admin/models/%2e%2e/x`), so a path cannot reach the other listener's routes. Every such `404` is audited, logged and counted like any other request;
+- network controls can then allow the admin port only from the operator services that use it.
+
+Both ports are bound before the router starts serving: when either cannot be bound (an address in use, a port already taken by the other) the router logs the error and exits with a non-zero status, and nothing else is left running.
+
+The admin listener closes a connection that has not sent its request headers (and, with TLS, finished its handshake) within 10 seconds, and an idle keep-alive connection after 120 seconds. It sets no read or write timeout, so `/admin/registration-stream` stays open. The HTTP API port applies the same 10-second limit to request headers.
+
+To probe the admin listener, call `GET /admin/health` on it with the admin key, or use a TCP check on the port: it answers no unauthenticated path.
+
+With `--admin-tls-cert-file` and `--admin-tls-key-file` the admin listener serves **HTTPS** (TLS 1.2 minimum; plain HTTP is refused), so the admin key never crosses the network in clear when a service calls the router directly, without a TLS-terminating proxy in between.
+
+- The router re-reads both files every minute and switches to a renewed certificate without a restart, which suits short-lived certificates such as those cert-manager writes into a Kubernetes Secret volume.
+- A pair that fails to load at a later read (a key that does not match, a corrupt file), has expired, or expires before the certificate in use (an older certificate put back) is logged once and the certificate in use is kept. A certificate and key that do not match are read a second time first, so a renewal caught between its two writes is not reported.
+- At startup a pair that does not load, or has expired, refuses the start.
+- The router logs a warning, and starts, when the key file is readable by its group or by others: give it mode `0400` or `0600` (for a Kubernetes Secret volume, `defaultMode: 0400`).
+- The expiry of the certificate in use is exported as [`hivenet_admin_tls_cert_expiry_timestamp_seconds`](/observability/prometheus-metrics#admin-listener-certificate): alert on it to catch a renewal that is not picked up.
+
+The router refuses to start when only one of the two files is set, when they are set without `--admin-addr`, or when `--admin-addr` is the HTTP API port. Two addresses clash when they have the same port (other than `0`) and their hosts overlap: an all-interfaces host (empty, `0.0.0.0`, `::`) on either side, two loopback hosts (`localhost`, `127.0.0.1`, `::1`), or the same address.
+
+```bash
+hivenet-router \
+  --http-port :8080 \
+  --admin-addr :8443 \
+  --admin-tls-cert-file /etc/hivenet-router/admin-tls/tls.crt \
+  --admin-tls-key-file /etc/hivenet-router/admin-tls/tls.key
+```
+
+A router started with `--multi-tenant` logs a warning when the admin API is served without TLS on an address that is not loopback (the HTTP API port, or an admin listener without a certificate): one admin key reaches every tenant's keys.
 
 ### Metrics
 

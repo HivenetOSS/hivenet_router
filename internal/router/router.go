@@ -149,8 +149,10 @@ type Router struct {
 	sessionManager *auth.SessionManager
 	jwtValidator   *auth.JWTValidator
 	grpcTLSCert    tls.Certificate
-	agents         *AgentRegistry
-	executor       *policy.Executor
+	// adminCerts serves HTTPS on the admin listener (nil = no admin TLS).
+	adminCerts *api.CertReloader
+	agents     *AgentRegistry
+	executor   *policy.Executor
 	// prefixIndex is the prefix memory of prefix-aware routing (memo, board,
 	// pending notes), fed by the agents through /prefix-state.
 	prefixIndex *prefixindex.Index
@@ -186,8 +188,8 @@ type Router struct {
 	// processorCancel stops the request processor goroutine on shutdown.
 	processorCancel context.CancelFunc
 
-	// apiServer is the HTTP server. It is stored atomically because the
-	// startHTTPServer goroutine writes it and the shutdown goroutine reads it.
+	// apiServer is the HTTP server. It is stored atomically because Start
+	// writes it and the shutdown goroutine reads it.
 	apiServer atomic.Pointer[api.Server]
 
 	// policyDirHashes holds the sha256 of each file last loaded from cfg.PolicyModelDir.
@@ -362,7 +364,17 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := ValidateIsolationSettings(cfg); err != nil {
 		return nil, err
 	}
+	if err := ValidateAdminListener(cfg); err != nil {
+		return nil, err
+	}
+	adminCerts, err := loadAdminCerts(cfg)
+	if err != nil {
+		return nil, err
+	}
 	for _, w := range IsolationWarnings(cfg) {
+		log.Warn(w)
+	}
+	if w := AdminKeyFileWarning(cfg); w != "" {
 		log.Warn(w)
 	}
 	// Open the audit log now, so a wrong path or a missing volume shows at
@@ -425,6 +437,9 @@ func New(cfg *config.Config) (*Router, error) {
 	// Export the bounded log writers' drop/error/readiness counters
 	// (including the audit readiness used as an admission gate).
 	routerMetrics.Register(boundedlog.NewCollector())
+	if adminCerts != nil {
+		routerMetrics.RegisterAdminTLSCertExpiry(adminCerts.NotAfter)
+	}
 	counters := metrics.NewUniversalCounterStore(store, routerMetrics)
 	hardwareStore := metrics.NewHardwareStore(store, routerMetrics)
 	enginePunctualStore := metrics.NewEnginePunctualStore(store, routerMetrics)
@@ -557,6 +572,7 @@ func New(cfg *config.Config) (*Router, error) {
 		sessionManager:       sessionManager,
 		jwtValidator:         jwtValidator,
 		grpcTLSCert:          tlsCert,
+		adminCerts:           adminCerts,
 		agents:               agents,
 		executor:             executor,
 		prefixIndex:          prefixIx,
@@ -628,8 +644,28 @@ func New(cfg *config.Config) (*Router, error) {
 }
 
 // Start starts the router
-func (r *Router) Start() error {
+func (r *Router) Start() (err error) {
 	log.Info("Starting Hivenet Router...")
+
+	// Bind the HTTP API port and the admin listener before anything else
+	// runs: a port that cannot be bound refuses the start (the process exits
+	// non-zero), instead of a router that serves gRPC and libp2p without its
+	// HTTP or admin API. They are served at the end of Start.
+	server := r.newHTTPServer()
+	if err := server.Listen(); err != nil {
+		server.Close()
+		return err
+	}
+	r.apiServer.Store(server)
+	defer func() {
+		if err != nil {
+			// A later step failed: release the ports bound above.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_ = server.Shutdown(ctx)
+			cancel()
+			server.Close()
+		}
+	}()
 
 	// Create libp2p host.
 	// When P2PAnnounceAddr is set (e.g. behind Docker/NAT), AddrsFactory overrides
@@ -804,7 +840,7 @@ func (r *Router) Start() error {
 	go r.healthMonitor(processorCtx)
 	go r.processor.Start(processorCtx)
 	go r.runPrefixIndex(processorCtx)
-	go r.startHTTPServer()
+	go r.serveHTTP(server)
 
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
@@ -919,8 +955,17 @@ func (r *Router) ShutdownHTTP(ctx context.Context) {
 	}
 }
 
-// startHTTPServer initializes and runs the Gin HTTP API server.
-func (r *Router) startHTTPServer() {
+// serveHTTP serves the HTTP API (and the admin listener) on the listeners
+// Start bound.
+func (r *Router) serveHTTP(server *api.Server) {
+	if err := server.Start(); err != nil {
+		log.Errorf("HTTP server error: %v", err)
+	}
+}
+
+// newHTTPServer builds the Gin HTTP API server, with its admin listener when
+// --admin-addr is set.
+func (r *Router) newHTTPServer() *api.Server {
 	// Guard the reset callback: pass nil when no counter store is configured so the
 	// admin endpoint returns its clean "not available" 503 instead of panicking on a
 	// nil receiver. (r.counters is non-nil on all normal paths.)
@@ -989,10 +1034,10 @@ func (r *Router) startHTTPServer() {
 		HideAgentIdentity:     r.cfg.HideAgentIdentity,
 	})
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
-	r.apiServer.Store(server)
-	if err := server.Start(); err != nil {
-		log.Errorf("HTTP server error: %v", err)
+	if r.cfg.AdminAddr != "" {
+		server.SetAdminListener(r.cfg.AdminAddr, r.adminCerts)
 	}
+	return server
 }
 
 // limiterIdleTTL is how long an occupancy state must sit empty before the GC
