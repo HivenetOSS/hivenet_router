@@ -134,6 +134,7 @@ Clients should therefore handle:
 | `agent_disconnected` | `503` | `router` | The selected agent could not be reached |
 | `backend_unavailable` | `503` | `backend` | Backend was unreachable, loading, overloaded, or temporarily unavailable |
 | `queue_full` | `503` | `router` | The router’s global pending-request channel remained full |
+| None (`error.type` is `service_unavailable`) | `503` | Router | The audit log cannot keep up, so the router rejects requests it cannot record ([Audit log unavailable](#audit-log-unavailable)) |
 | `model_waking` | `503` | `router` | A model scaled to zero on this site did not wake within the hold budget, too many requests already wait for it, or it woke but the admission gate had no room for a released request before its hold budget ended ([Hold at zero](/routing/hold-at-zero)) |
 | `backend_error` | `500` or `502` | `router` or `backend` | Unexpected internal, backend, provider, or response-format failure |
 | `request_timeout` | `504` | `router` | The router-side request deadline expired |
@@ -471,6 +472,28 @@ export HIVENET_ROUTER_MAX_REQUEST_BYTES=0
 to disable the built-in limit, while accounting for any smaller reverse-proxy or ingress limit.
 
 Do not retry the unchanged request.
+
+## Audit log unavailable
+
+### HTTP `503` without an error code
+
+When the audit log cannot keep up, Hivenet Router rejects new requests instead of serving them unrecorded. The response has a `Retry-After: 1` header and no `error.code` or `error.source`:
+
+```http
+HTTP/1.1 503 Service Unavailable
+Retry-After: 1
+```
+
+```json
+{
+  "error": {
+    "message": "audit log unavailable, retry shortly",
+    "type": "service_unavailable"
+  }
+}
+```
+
+Handle this case using the HTTP status and `error.type`. Honor `Retry-After` and retry with backoff. For when the router starts and stops rejecting, see [Delivery guarantees](/observability/audit-logging#delivery-guarantees).
 
 ## Quota errors
 
@@ -1317,6 +1340,7 @@ Inspect the specific code.
 | `agent_disconnected` | libp2p address and network path |
 | `backend_unavailable` | Inference backend health and startup |
 | `queue_full` | Router concurrency and pending-request pressure |
+| None (`error.type` is `service_unavailable`) | Audit log sink and `hivenet_log_ready{log="audit"}` ([Delivery guarantees](/observability/audit-logging#delivery-guarantees)) |
 
 ### HTTP `504`
 
@@ -1356,6 +1380,7 @@ Before retrying, determine both:
 | `agent_disconnected` | Retry with backoff after checking connectivity |
 | `backend_unavailable` | Retry with exponential backoff |
 | `queue_full` | Retry with exponential backoff |
+| HTTP `503` with `error.type` `service_unavailable` | Honor `Retry-After` and retry with backoff |
 | `backend_error` | Retry at most selectively and investigate repeated failures |
 | `request_timeout` | Retry only when duplicate execution is acceptable |
 | `stream_truncated` | Discard the partial output and retry when duplicate execution is acceptable |
