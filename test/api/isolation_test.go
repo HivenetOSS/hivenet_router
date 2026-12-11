@@ -126,7 +126,7 @@ func (s *isoServer) serve(t *testing.T) *domain.PendingRequest {
 	t.Helper()
 	select {
 	case p := <-s.queue:
-		p.Response <- &domain.ChatResponse{RawBytes: []byte(`{"served":true}`)}
+		p.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"served":true}`))}
 		return p
 	case <-time.After(2 * time.Second):
 		t.Fatal("request was not queued")
@@ -457,7 +457,7 @@ func TestIsolation_StaticKeysHaveDistinctB4State(t *testing.T) {
 		}
 	}
 	answer := func(p *domain.PendingRequest, completion int) {
-		p.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`),
+		p.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`)),
 			Usage: domain.Usage{PromptTokens: 5, CompletionTokens: completion, TotalTokens: 5 + completion}}
 	}
 	send := func(t *testing.T, s server, key string, body []byte, completion int) int {
@@ -599,7 +599,7 @@ func (s *isoServer) call(t *testing.T, method, path, body, key string) *httptest
 	case w := <-done:
 		return w
 	case p := <-s.queue:
-		p.Response <- &domain.ChatResponse{RawBytes: []byte(`{"served":true}`)}
+		p.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"served":true}`))}
 		return <-done
 	case <-time.After(3 * time.Second):
 		t.Fatalf("%s %s: no response", method, path)
@@ -1020,7 +1020,7 @@ func TestIsolation_HiddenIdentityFiltersBackendHeaders(t *testing.T) {
 		}()
 		select {
 		case p := <-s.queue:
-			p.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`), HttpHeaders: backend.Clone()}
+			p.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`)), HttpHeaders: backend.Clone()}
 		case <-time.After(2 * time.Second):
 			t.Fatal("request not queued")
 		}

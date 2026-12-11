@@ -221,7 +221,7 @@ func TestPrefix_TextSource(t *testing.T) {
 	_ = json.Unmarshal([]byte(chatBody(false, "")), &cr)
 	anchors, _ := prefixhash.DeriveKeys([]byte("k")).Anchors("m", "", &cr)
 	body, pr := a.preparePrefix(prefixhash.EncodeAnchors(anchors), &cr)
-	if string(body) != string(cr.RawBytes) || pr == nil {
+	if string(body) != string(cr.RawBytes.Bytes()) || pr == nil {
 		t.Fatal("text source must not change the body")
 	}
 	a.served(pr, body)

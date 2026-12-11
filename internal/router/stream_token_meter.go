@@ -6,6 +6,7 @@ package router
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"hivenet_router/internal/domain"
@@ -127,7 +128,7 @@ type sseChunk struct {
 	Type    string `json:"type"` // Anthropic event type (message_start … message_stop)
 	Choices []struct {
 		Delta struct {
-			Content string `json:"content"`
+			Content domain.Text `json:"content"`
 		} `json:"delta"`
 		// Pointer: intermediate chunks carry "finish_reason": null, which must
 		// not count as a terminal marker.
@@ -153,7 +154,7 @@ type sseChunk struct {
 		} `json:"usage"`
 	} `json:"message"`
 	Delta *struct { // Anthropic content_block_delta
-		Text string `json:"text"`
+		Text domain.Text `json:"text"`
 	} `json:"delta"`
 }
 
@@ -237,12 +238,12 @@ func (m *SSETokenMeter) parseLine(line []byte) {
 		}
 	}
 	for _, ch := range c.Choices {
-		if ch.Delta.Content != "" {
-			deliver(ch.Delta.Content)
+		if ch.Delta.Content.Len() > 0 {
+			deliver(ch.Delta.Content.Reveal())
 		}
 	}
-	if c.Delta != nil && c.Delta.Text != "" {
-		deliver(c.Delta.Text)
+	if c.Delta != nil && c.Delta.Text.Len() > 0 {
+		deliver(c.Delta.Text.Reveal())
 	}
 }
 
@@ -287,3 +288,9 @@ func (m *SSETokenMeter) raiseCached(v int) {
 	}
 	m.cachedKnown = true
 }
+
+// The meter holds the streamed completion (buf, content): printed with fmt,
+// it shows its type name only (domain.FormatRedacted), as a value or a
+// pointer.
+func (SSETokenMeter) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "SSETokenMeter") }
+func (SSETokenMeter) String() string             { return domain.RedactedStruct("SSETokenMeter") }

@@ -67,7 +67,7 @@ func TestPooling_HoldsEstimateBeforeSending(t *testing.T) {
 		lim := &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 999_000}
 		var pending *domain.PendingRequest
 		_, code, hdr := servePooling(t, lim, tc.path, tc.body, func(p *domain.PendingRequest) { pending = p },
-			&domain.ChatResponse{RawBytes: []byte(`{}`), Usage: domain.Usage{PromptTokens: 7, TotalTokens: 7}})
+			&domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{}`)), Usage: domain.Usage{PromptTokens: 7, TotalTokens: 7}})
 		if code != http.StatusOK {
 			t.Fatalf("%s: status %d", tc.name, code)
 		}
@@ -119,7 +119,7 @@ func TestPooling_AuditUsage(t *testing.T) {
 		lim := &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 999}
 		c, _, hdr := servePooling(t, lim, tc.path, tc.body,
 			func(p *domain.PendingRequest) { p.RemainingTokens = 500 },
-			&domain.ChatResponse{RawBytes: []byte(`{}`), Usage: domain.Usage{PromptTokens: 26, TotalTokens: 26}, UsageEstimated: tc.estimated})
+			&domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{}`)), Usage: domain.Usage{PromptTokens: 26, TotalTokens: 26}, UsageEstimated: tc.estimated})
 		if got := c.GetString("audit_kind"); got != tc.kind {
 			t.Errorf("%s: kind %q, want %q", tc.name, got, tc.kind)
 		}

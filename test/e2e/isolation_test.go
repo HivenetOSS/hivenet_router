@@ -562,6 +562,11 @@ func (b *bodyRecorder) start(t *testing.T, models ...string) *httptest.Server {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"id":"m","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"PONG"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
 	})
+	mux.HandleFunc("/v1/messages/count_tokens", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"input_tokens":1}`)
+	})
 	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
 		record(r)
 		w.Header().Set("Content-Type", "application/json")
@@ -575,6 +580,18 @@ func (b *bodyRecorder) start(t *testing.T, models ...string) *httptest.Server {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// lastOn is the last call on path.
+func (b *bodyRecorder) lastOn(path string) backendCall {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := len(b.calls) - 1; i >= 0; i-- {
+		if b.calls[i].path == path {
+			return b.calls[i]
+		}
+	}
+	return backendCall{}
 }
 
 func (b *bodyRecorder) last() backendCall {
@@ -870,8 +887,10 @@ func TestIsolation_AuditFileMode(t *testing.T) {
 
 // TestIsolation_LogsContentFree: no log the router or agent writes (audit,
 // application at debug level, access) contains a prompt, a completion, an
-// API key, a client-sent cache_salt, the salt secret or a derived salt.
-// This guards doc-18 G7 (content-free logging is a convention) by test.
+// API key, a client-sent cache_salt, the salt secret or a derived salt, on
+// chat (streaming or not), /v1/messages, count_tokens, embeddings and
+// rerank. With TestContentGuard (content typed so that it cannot print) this
+// is doc-18 G7: content-free logging enforced by type, checked end to end.
 func TestIsolation_LogsContentFree(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping e2e stack in -short mode")
@@ -887,9 +906,13 @@ func TestIsolation_LogsContentFree(t *testing.T) {
 		c.CacheSaltSecret = saltSecret
 	}})
 	be := &bodyRecorder{}
-	backend := be.start(t, "chat-vllm")
+	backend := be.start(t, "chat-vllm", "embed-vllm", "rerank-vllm")
 	startEngineAgent(t, rcfg, backend.URL, &agent.VLLMEngine{}, "chat-vllm", domain.CapabilityLLM)
-	waitFor(t, 30*time.Second, "agent registered and healthy", func() bool { return modelHealthyAs(base, isoKeyA, "chat-vllm") })
+	startEngineAgent(t, rcfg, backend.URL, &agent.VLLMEngine{}, "embed-vllm", domain.CapabilityEmbedding)
+	startEngineAgent(t, rcfg, backend.URL, &agent.VLLMEngine{}, "rerank-vllm", domain.CapabilityReranker)
+	for _, m := range []string{"chat-vllm", "embed-vllm", "rerank-vllm"} {
+		waitFor(t, 30*time.Second, m+" registered and healthy", func() bool { return modelHealthyAs(base, isoKeyA, m) })
+	}
 
 	for _, body := range []string{
 		fmt.Sprintf(`{"model":"chat-vllm","cache_salt":%q,"messages":[{"role":"user","content":%q}],"max_tokens":5}`, clientSalt, promptCanary),
@@ -902,11 +925,22 @@ func TestIsolation_LogsContentFree(t *testing.T) {
 	if code, _ := postFull(t, base, isoKeyA, "/v1/messages", fmt.Sprintf(`{"model":"chat-vllm","max_tokens":5,"messages":[{"role":"user","content":%q}]}`, promptCanary)); code != http.StatusOK {
 		t.Fatalf("messages status %d", code)
 	}
+	for path, body := range map[string]string{
+		"/v1/embeddings": fmt.Sprintf(`{"model":"embed-vllm","input":%q}`, promptCanary),
+		"/v1/rerank":     fmt.Sprintf(`{"model":"rerank-vllm","query":%q,"documents":[%q]}`, promptCanary, promptCanary),
+	} {
+		if code, _ := postFull(t, base, isoKeyA, path, body); code != http.StatusOK {
+			t.Fatalf("%s status %d", path, code)
+		}
+	}
+	if code, _ := postFull(t, base, isoKeyA, "/v1/messages/count_tokens", fmt.Sprintf(`{"model":"chat-vllm","messages":[{"role":"user","content":%q}]}`, promptCanary)); code != http.StatusOK {
+		t.Fatalf("count_tokens status %d", code)
+	}
 	if code, _ := postFull(t, base, badKey, "/v1/chat/completions", `{"model":"chat-vllm"}`); code != http.StatusUnauthorized {
 		t.Fatalf("bad key status %d", code)
 	}
 	var derived map[string]any
-	_ = json.Unmarshal(be.last().body, &derived)
+	_ = json.Unmarshal(be.lastOn("/v1/chat/completions").body, &derived)
 	salt, _ := derived["cache_salt"].(string)
 	if salt == "" {
 		t.Fatal("backend saw no salt; the test would not check the derived salt")

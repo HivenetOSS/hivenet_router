@@ -58,8 +58,10 @@ const (
 // when inference actually completed before the error was raised (e.g. output token
 // budget exceeded after a successful agent response).
 type RouterError struct {
-	Code    ErrorCode   `json:"code"`
-	Message string      `json:"message"`
+	Code ErrorCode `json:"code"`
+	// Message is for the client: a backend's text (often an echo of the
+	// input) for SourceBackend, so a Text, redacted in logs and traces.
+	Message Text        `json:"message"`
 	Source  ErrorSource `json:"source"`
 	// RetryAfter, in seconds, is set on errors the client should retry later
 	// (model_waking); it repeats the Retry-After header in the body.
@@ -79,7 +81,7 @@ type RouterError struct {
 func (e *RouterError) Error() string {
 	switch e.Source {
 	case SourceRouter:
-		return e.Message
+		return e.Message.Reveal()
 	case SourceBackend:
 		return string(e.Code) + " (from the backend)"
 	default:
@@ -96,7 +98,7 @@ type RouterErrorResponse struct {
 
 // NewRouterError constructs a RouterError.
 func NewRouterError(code ErrorCode, message string, source ErrorSource) *RouterError {
-	return &RouterError{Code: code, Message: message, Source: source}
+	return &RouterError{Code: code, Message: NewText(message), Source: source}
 }
 
 // HTTPStatusFor maps an ErrorCode to the appropriate HTTP status code.

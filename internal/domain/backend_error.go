@@ -39,21 +39,21 @@ const maxBackendMessage = 512
 // status and keywords. The agent uses it for every backend error it
 // forwards, and the router for an error body that did not come from an
 // agent (an agent from before this change, or an unexpected answer).
-func ClassifyBackendError(status int, body []byte) *RouterError {
-	msg := string(body)
+func ClassifyBackendError(status int, body Content) *RouterError {
+	msg := string(body.Bytes())
 	var parsed struct {
-		Message string `json:"message"`
+		Message Text   `json:"message"`
 		Type    string `json:"type"`
 		Error   struct {
-			Message string `json:"message"`
+			Message Text   `json:"message"`
 			Type    string `json:"type"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &parsed) == nil {
-		if parsed.Message != "" {
-			msg = parsed.Message
-		} else if parsed.Error.Message != "" {
-			msg = parsed.Error.Message
+	if json.Unmarshal(body.Bytes(), &parsed) == nil {
+		if parsed.Message.Len() > 0 {
+			msg = parsed.Message.Reveal()
+		} else if parsed.Error.Message.Len() > 0 {
+			msg = parsed.Error.Message.Reveal()
 		}
 		errType := parsed.Type
 		// Anthropic wraps the error: the top-level type is just "error".
@@ -75,7 +75,7 @@ func ClassifyBackendError(status int, body []byte) *RouterError {
 	if len(msg) > maxBackendMessage {
 		msg = msg[:maxBackendMessage]
 	}
-	bodyLower := strings.ToLower(string(body))
+	bodyLower := strings.ToLower(string(body.Bytes()))
 	switch status {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		if strings.Contains(bodyLower, "context") &&
@@ -111,8 +111,8 @@ const maxEnvelopeBytes = 4 << 10
 // OpenAI-style string code is no router code. Those are classified as a
 // backend error (ClassifyBackendError), so their text stays out of logs
 // and traces.
-func DecodeAgentError(status int, body []byte) *RouterError {
-	head := body
+func DecodeAgentError(status int, body Content) *RouterError {
+	head := body.Bytes()
 	if len(head) > maxEnvelopeBytes {
 		head = head[:maxEnvelopeBytes]
 	}
@@ -121,7 +121,7 @@ func DecodeAgentError(status int, body []byte) *RouterError {
 		KnownErrorCode(env.Error.Code) && (env.Error.Source == SourceRouter || env.Error.Source == SourceBackend) {
 		return env.Error
 	}
-	if len(body) == 0 {
+	if body.Len() == 0 {
 		return NewRouterError(ErrCodeBackendError, http.StatusText(status), SourceBackend)
 	}
 	return ClassifyBackendError(status, body)

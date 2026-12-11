@@ -983,18 +983,22 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 
 	var chatReq domain.ChatRequest
 	if err := json.Unmarshal(rawBytes, &chatReq); err != nil {
-		span.RecordError(err)
+		// Described, never err itself: a decode error quotes the input.
+		reason := "invalid request: " + domain.DescribeDecodeError(err)
+		span.RecordError(errors.New(reason))
 		span.SetStatus(codes.Error, "invalid request")
 		writeErrorJSON(w, domain.NewRouterError(
 			domain.ErrCodeRequestInvalid,
-			fmt.Sprintf("invalid request: %v", err),
+			reason,
 			domain.SourceRouter,
 		))
 		return
 	}
-	chatReq.RawBytes = rawBytes
+	chatReq.RawBytes = domain.NewContent(rawBytes)
 	var pr *prefixRequest
-	chatReq.RawBytes, pr = a.preparePrefix(prefixHeader, &chatReq)
+	var prepared []byte
+	prepared, pr = a.preparePrefix(prefixHeader, &chatReq)
+	chatReq.RawBytes = domain.NewContent(prepared)
 
 	// Record request attributes on the span.
 	span.SetAttributes(
@@ -1018,9 +1022,9 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 			}))
 		}
 		err := forwardStreamingResponse(ctx, w, a.cfg.BackendURL, a.httpClient,
-			chatReq.RawBytes, a.engine.Name(), opts...)
+			chatReq.RawBytes.Bytes(), a.engine.Name(), opts...)
 		if err == nil {
-			a.served(pr, chatReq.RawBytes)
+			a.served(pr, chatReq.RawBytes.Bytes())
 		}
 		span.SetAttributes(attribute.Float64("duration_ms", float64(time.Since(start).Milliseconds())))
 		if err != nil {
@@ -1074,7 +1078,7 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, domain.NewRouterError(domain.ErrCodeBackendUnavailable, "malformed backend response", domain.SourceBackend))
 			return
 		}
-		a.served(pr, chatReq.RawBytes)
+		a.served(pr, chatReq.RawBytes.Bytes())
 	}
 
 	inferenceMs := float64(time.Since(start).Milliseconds())
@@ -1151,13 +1155,13 @@ func (a *Agent) proxyHandler(w http.ResponseWriter, r *http.Request) {
 // proxyToBackend proxies an incoming libp2p HTTP request to the backend at
 // the given path and writes the raw response back to w.
 func (a *Agent) proxyToBackend(w http.ResponseWriter, r *http.Request, path string) {
-	body, err := io.ReadAll(r.Body)
+	body, err := domain.ReadContent(r.Body)
 	if err != nil {
 		writeErrorJSON(w, domain.NewRouterError(domain.ErrCodeRequestInvalid, "failed to read request body", domain.SourceRouter))
 		return
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, a.cfg.BackendURL+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, a.cfg.BackendURL+path, bytes.NewReader(body.Bytes()))
 	if err != nil {
 		writeErrorJSON(w, domain.NewRouterError(domain.ErrCodeBackendError, "failed to build backend request", domain.SourceRouter))
 		return
@@ -1181,7 +1185,7 @@ func (a *Agent) proxyToBackend(w http.ResponseWriter, r *http.Request, path stri
 	// the message the client gets, from the backend, never something the
 	// router could log or trace as its own (see domain.DecodeAgentError).
 	if resp.StatusCode >= http.StatusBadRequest {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		errBody, _ := domain.ReadContent(io.LimitReader(resp.Body, 64<<10))
 		writeErrorJSON(w, domain.ClassifyBackendError(resp.StatusCode, errBody))
 		return
 	}

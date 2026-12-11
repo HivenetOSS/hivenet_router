@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+
+	"hivenet_router/internal/domain"
 )
 
 // messageStartProber is implemented by engines that can render a chat through
@@ -89,7 +92,7 @@ func postTokens(ctx context.Context, httpClient *http.Client, url string, body a
 		Tokens []int `json:"tokens"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&out); err != nil {
-		return nil, err
+		return nil, errors.New(domain.DescribeDecodeError(err)) // a decode error quotes the input
 	}
 	return out.Tokens, nil
 }
@@ -107,7 +110,7 @@ type chatParts struct {
 func tokenizeChatBody(ctx context.Context, httpClient *http.Client, url, model string, body []byte) ([]int, error) {
 	var p chatParts
 	if err := json.Unmarshal(body, &p); err != nil {
-		return nil, err
+		return nil, errors.New(domain.DescribeDecodeError(err))
 	}
 	req := map[string]any{"model": model, "messages": p.Messages}
 	if len(p.Tools) > 0 && string(p.Tools) != "null" {
@@ -121,3 +124,8 @@ func tokenizeChatBody(ctx context.Context, httpClient *http.Client, url, model s
 	}
 	return postTokens(ctx, httpClient, url, req)
 }
+
+// Customer content: printed with fmt, these show their type name only
+// (domain.FormatRedacted); their JSON is unchanged.
+func (chatParts) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "chatParts") }
+func (chatParts) String() string             { return domain.RedactedStruct("chatParts") }

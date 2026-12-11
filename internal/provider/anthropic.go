@@ -68,8 +68,8 @@ type anthropicResponse struct {
 	ID      string `json:"id"`
 	Model   string `json:"model"`
 	Content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type string      `json:"type"`
+		Text domain.Text `json:"text"`
 	} `json:"content"`
 	StopReason string `json:"stop_reason"`
 	Usage      struct {
@@ -113,13 +113,13 @@ func (p *anthropicProvider) Complete(ctx context.Context, req *domain.ChatReques
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, &HTTPError{Provider: "anthropic", Status: resp.StatusCode, Body: string(errBody)}
+		errBody, _ := domain.ReadContent(io.LimitReader(resp.Body, 4096))
+		return nil, &HTTPError{Provider: "anthropic", Status: resp.StatusCode, Body: domain.NewText(string(errBody.Bytes()))}
 	}
 
 	var anthropicResp anthropicResponse
 	if err := json.NewDecoder(resp.Body).Decode(&anthropicResp); err != nil {
-		return nil, fmt.Errorf("anthropic: decode response: %w", err)
+		return nil, fmt.Errorf("anthropic: decode response: %s", domain.DescribeDecodeError(err)) // a decode error quotes the response
 	}
 
 	return p.translateResponse(&anthropicResp)
@@ -172,7 +172,7 @@ func (p *anthropicProvider) translateResponse(resp *anthropicResponse) (*domain.
 	found := false
 	for _, block := range resp.Content {
 		if block.Type == "text" {
-			content = block.Text
+			content = block.Text.Reveal()
 			found = true
 			break
 		}
@@ -211,3 +211,12 @@ func (p *anthropicProvider) translateResponse(resp *anthropicResponse) (*domain.
 		ProcessedBy: "provider:anthropic",
 	}, nil
 }
+
+// Customer content: printed with fmt, these show their type name only
+// (domain.FormatRedacted); their JSON is unchanged.
+func (anthropicRequest) Format(f fmt.State, _ rune)  { domain.FormatRedacted(f, "anthropicRequest") }
+func (anthropicRequest) String() string              { return domain.RedactedStruct("anthropicRequest") }
+func (anthropicMessage) Format(f fmt.State, _ rune)  { domain.FormatRedacted(f, "anthropicMessage") }
+func (anthropicMessage) String() string              { return domain.RedactedStruct("anthropicMessage") }
+func (anthropicResponse) Format(f fmt.State, _ rune) { domain.FormatRedacted(f, "anthropicResponse") }
+func (anthropicResponse) String() string             { return domain.RedactedStruct("anthropicResponse") }

@@ -91,7 +91,7 @@ func TestB3_BelowThreshold_Passes(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("a request below the shed thresholds must be admitted")
 	}
@@ -115,7 +115,7 @@ func TestB3_NoSignal_Passes(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("a request must pass when no engine signal is available (fail open)")
 	}
@@ -165,7 +165,7 @@ func TestB3_ReadsShedIfNotExcludeIf(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("B3 must read shed_if (0.90), not exclude_if (0.10); the request should pass")
 	}
@@ -188,7 +188,7 @@ func TestB3_InertWhenNoShedIf(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("with no shed_if declared the gate must be inert")
 	}
