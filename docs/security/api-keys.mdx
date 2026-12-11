@@ -647,7 +647,7 @@ curl -X POST \
   }"
 ```
 
-The operation validates every entry before replacing the registry.
+The operation validates every entry before replacing the registry. On a `--multi-tenant` router, replace one owner at a time with `?owner=` (see [One version per owner](#one-version-per-owner-multi-tenant)).
 
 A malformed entry prevents the entire replacement.
 
@@ -725,6 +725,8 @@ A lower version is rejected as stale.
 
 An equal version is accepted. That makes replay possible, but the router does not prove that an equal-version payload is identical to the earlier one. Use a strictly newer version for every distinct intended registry state.
 
+A delete keeps no per-key tombstone, only the version. An upsert of the same key at the **same** version as its delete is accepted as a replay and brings the key back. Never reuse one revision for a delete and an upsert of the same key.
+
 The rule applies to:
 
 - single-key upserts
@@ -739,6 +741,80 @@ rev_10
 ```
 
 because lexical ordering places `rev_10` before `rev_9`.
+
+### One version per owner (multi-tenant)
+
+A router started with `--multi-tenant` keeps **one version per owner** instead of one for the whole registry. Each tenant's keys usually come from that tenant's own revision sequence, so one shared version would reject one tenant's writes as stale against another's, and a full replace from one tenant would remove every other tenant's keys.
+
+With per-owner versions:
+
+- an upsert is checked against the version of the entry's `owner`;
+- a replace and a delete name the owner with `?owner=<owner>` and are checked against that owner's version;
+- a replace with `?owner=` swaps that owner's keys only. Every key in the body must belong to that owner (`400` otherwise). An empty `keys` list removes all of that owner's keys;
+- a replace or a delete **without** `?owner=` is refused with `400`, so one push can never replace or remove every tenant's keys;
+- a write never moves a key between owners. An upsert, replace or delete that names another owner than the one the key (its `id` or its `key_hash`) is registered to is refused with `409`. To move a key, delete it under its owner and create it under the new one;
+- `GET /admin/api-keys/version?owner=<owner>` returns that owner's version, key count and `confirmed` (a replace for that owner since startup). Without `?owner=` the response has `"per_owner": true`, an empty `version` and `unconfirmed_owners`;
+- a `409 stale version` reports the owner's `current_version`.
+
+```bash
+curl -X POST \
+  "http://localhost:8080/admin/api-keys/replace?owner=acme-corp" \
+  -H "Authorization: Bearer <admin-key>" \
+  -H "Content-Type: application/json" \
+  -d '{"version": "rev_00000042", "keys": [ ... acme-corp keys only ... ]}'
+
+curl -X DELETE \
+  "http://localhost:8080/admin/api-keys/acme-prod?version=rev_00000043&owner=acme-corp" \
+  -H "Authorization: Bearer <admin-key>"
+```
+
+#### The `owner` query parameter
+
+| Endpoint | `--multi-tenant` | Single-tenant |
+| --- | --- | --- |
+| `PUT /admin/api-keys/{id}` | Optional. When given, it must equal the body's `owner` (`400` otherwise) | Same |
+| `DELETE /admin/api-keys/{id}` | Required. Selects the version; the key must belong to it (`409` otherwise) | Accepted and ignored: the delete is by ID against the one registry version |
+| `POST /admin/api-keys/replace` | Required. Replaces that owner's keys only | Refused with `400`: ignoring it would replace the whole registry |
+| `GET /admin/api-keys/version` | Optional. That owner's version, key count and `confirmed` | Optional. The registry version and that owner's key count |
+
+An owner that is used must pass the [identifier rules](#dynamic-key-fields) of a key's owner, URL-decoded (`400` otherwise). A key-sync service can therefore always send `?owner=` on deletes and work with both kinds of router.
+
+#### Remove owners that no longer exist
+
+An owner the key-sync service no longer replaces (its organization was deleted upstream, or its delete was lost) would keep its keys forever. After each full sync cycle, key-sync should send the complete list of live owners:
+
+```bash
+curl -X POST \
+  "http://localhost:8080/admin/api-keys/owners" \
+  -H "Authorization: Bearer <admin-key>" \
+  -H "Content-Type: application/json" \
+  -d '{"owners": ["acme-corp", "globex"]}'
+```
+
+The router removes every key of every owner not in the list, with that owner's version and confirmation state, logs each removed owner, and returns them with their key counts. An empty list is refused with `400` unless the body has `"allow_empty": true`, so a push that lost its list cannot remove every tenant. The endpoint answers `400` on a single-tenant router, where a full replace already removes the keys it does not send. See [Remove owners that no longer exist](/use-the-api/admin-endpoints#remove-owners-that-no-longer-exist).
+
+Build the list from the same source as the replaces, after the cycle: an owner created after the list was taken, and pushed before the call, loses its keys until its next replace.
+
+#### Persistence and confirmation per owner
+
+With the persistent key store, each owner's version and the time of its last replace are saved and restored with the keys. `--key-store-max-age` then applies to each owner as well as to the whole snapshot: the keys of an owner whose own last replace is older than the max age, or that was never replaced (its keys only ever came from upserts), are not restored. Other owners' keys are. The dropped owner keeps its version, so a stale push cannot bring its keys back.
+
+A restored registry is confirmed when a replace has been applied since startup and every owner restored with keys has been replaced since, or has no keys left (deleted, or removed by `POST /admin/api-keys/owners`).
+
+#### Switching modes on the same key store
+
+The meta record says which mode wrote it (`per_owner`). The key store is a warm-start cache, so a snapshot written in the other mode is **discarded**, not converted. The router logs why, starts empty and resets the store, and the keys come back with key-sync's next pushes. Converting would need either a version for owners that the snapshot never versioned, or a single version taken from many owners' sequences. Either would refuse some tenant's pushes as stale.
+
+- **Single-tenant to `--multi-tenant`.** The single-tenant snapshot is discarded. Every owner starts with no version, so key-sync's first per-owner push for each owner is accepted.
+- **`--multi-tenant` to single-tenant.** The per-owner snapshot is discarded. The registry starts with no version, and the meta record goes back to the shape it had before per-owner versions existed.
+
+A snapshot with neither keys nor a version fits either mode and is kept.
+
+Without `--multi-tenant` nothing else changes: one registry version, the full replace, and the `owner` rule above.
+
+<Warning>
+  Upgrading a router that already runs `--multi-tenant`: a full replace or a delete without `?owner=` is refused from this version on. Switch the key-sync service to one replace per owner, send `?owner=` on deletes, and call `POST /admin/api-keys/owners` after each full cycle. A key store written by an earlier version has a single registry version, so the first start of this version discards it (see [Switching modes](#switching-modes-on-the-same-key-store)). Until key-sync's next replace for an owner (its next full cycle at the latest), that owner's keys do not authenticate on the upgraded router. Upgrade routers one at a time so that the others keep serving.
+</Warning>
 
 ## Disable or revoke a dynamic key
 
@@ -757,6 +833,8 @@ To remove the entry, call:
 ```text
 DELETE /admin/api-keys/{id}?version={version}
 ```
+
+On a `--multi-tenant` router, add `&owner={owner}` (see [One version per owner](#one-version-per-owner-multi-tenant)).
 
 Deletion is idempotent.
 
@@ -820,7 +898,7 @@ The persisted registry is a **warm-start cache**, never a second source of truth
 ### What is stored
 
 - one record per key: the SHA-256 key hash and metadata, never the raw bearer key
-- a meta record: schema, registry version, the time of the last write, and the time of the last full replace from key-sync
+- a meta record: schema, registry version, the time of the last write, and the time of the last full replace from key-sync. On a `--multi-tenant` router it also holds each owner's version and the time of its last replace (additive fields: an older router ignores them)
 - every record carries an HMAC-SHA256 keyed by a secret derived (HKDF) from the router-only key-store secret; records that do not verify are rejected. The JWT secret is deliberately not used: every agent holds it
 
 Writes are fsynced, so an acknowledged change — including a revocation — survives a node crash.
@@ -831,13 +909,13 @@ On startup the router:
 
 1. **Never fails startup because of the cache.** Only configuration mistakes stop the router (missing or weak secret, overlapping paths, invalid max age).
 2. **Runs degraded** (memory-only, empty, `hivenet_keystore_degraded == 1`) when the store cannot be opened, read, or reset — a full disk, a damaged database after power loss, wrong permissions. An empty registry denies every key until key-sync pushes, exactly like memory mode.
-3. **Discards the snapshot, rewrites the store, and starts empty** when the meta record fails its integrity check (for example after changing the key-store secret), is corrupt, or has another schema version — including a **newer** one after a release rollback — and when the snapshot is older than `--key-store-max-age` measured from the older of its last write and its last key-sync confirmation, or was never confirmed by a full replace.
+3. **Discards the snapshot, rewrites the store, and starts empty** when the meta record fails its integrity check (for example after changing the key-store secret), is corrupt, or has another schema version — including a **newer** one after a release rollback — when it was written in the other versioning mode (single-tenant or `--multi-tenant`, see [Switching modes](#switching-modes-on-the-same-key-store)), and when the snapshot is older than `--key-store-max-age` measured from the older of its last write and its last key-sync confirmation, or was never confirmed by a full replace. On a `--multi-tenant` router the same bound then applies to each owner's last replace: an owner over it, or never replaced, has its keys dropped and logged (see [Persistence and confirmation per owner](#persistence-and-confirmation-per-owner)).
 4. **Skips individual records** that fail their integrity check, do not decode, fail field validation, are expired, fail the current admission check (the same check `PUT /admin/api-keys/{id}` applies), or duplicate another key's hash. Skipped records are logged, counted in `hivenet_keystore_skipped_entries_total`, and removed.
-5. Marks the restored registry **unconfirmed** until the first `POST /admin/api-keys/replace` from the upstream key-sync service. `GET /admin/api-keys/version` reports `restored` and `confirmed`.
+5. Marks the restored registry **unconfirmed** until the first `POST /admin/api-keys/replace` from the upstream key-sync service; on a `--multi-tenant` router, until every restored owner has been replaced. `GET /admin/api-keys/version` reports `restored` and `confirmed` (and `unconfirmed_owners` on a `--multi-tenant` router).
 
 The max age bounds how long a key revoked upstream while the router was down can keep working: at most `--key-store-max-age` after key-sync last confirmed the full set, and in practice until key-sync's next full push. Single-key pushes do not extend it.
 
-A full replace whose key set equals the stored one rewrites only the meta record, so key-sync's periodic full re-push stays cheap.
+A full replace whose key set equals the stored one rewrites only the meta record, so key-sync's periodic full re-push stays cheap. On a `--multi-tenant` router a replace for one owner writes only that owner's changed keys, with the meta record, in one transaction, and falls back to a full rewrite when the change is too large for one. Every write also rewrites the meta record, which holds every owner's version: its size grows with the number of owners, not keys.
 
 Because the max age is measured from the last full replace, `--key-store-max-age` must be comfortably larger than the upstream key-sync service's full-replace interval (at least twice as large). If key-sync sends a full replace less often than that, or stops sending one when versions already match, every restart discards the snapshot and the warm start never takes effect.
 
@@ -852,7 +930,9 @@ Every admin mutation is applied in memory first, so a revocation takes effect im
 | Log line `Key store DEGRADED` / `hivenet_keystore_degraded == 1` | The router is serving memory-only. Fix the volume behind `--key-store-path` (space, permissions, damaged files; `--reset-key-store` wipes it), then restart |
 | Startup fails with `key store: ... secret` | Provide `HIVENET_ROUTER_KEY_STORE_SECRET` (or `--key-store-secret-file`): at least 32 bytes, different from the JWT secret |
 | `hivenet_keystore_dirty == 1` or rising `hivenet_keystore_persist_errors_total` | Check the volume behind `--key-store-path` (space, permissions, I/O errors). Serving is unaffected; durability resumes on the next successful write |
-| `restored == 1` and `confirmed == 0` for more than 10 minutes | key-sync has not pushed a full snapshot. Check key-sync's connectivity and its drift check against `/admin/api-keys/version` |
+| `restored == 1` and `confirmed == 0` for more than 10 minutes | key-sync has not pushed a full snapshot. Check key-sync's connectivity and its drift check against `/admin/api-keys/version`. On a `--multi-tenant` router, `unconfirmed_owners` counts the restored owners not yet replaced: an owner deleted upstream stays there until `POST /admin/api-keys/owners` removes it |
+| Log line `dropped ... persisted key(s) of owner` | `--multi-tenant`: that owner was not replaced within `--key-store-max-age` before the restart. Expected for an owner deleted upstream; otherwise key-sync's next replace for it restores the keys |
+| Log line `discarded (snapshot was written by a single-tenant router ...)` or `(... by a multi-tenant router ...)` | `--multi-tenant` was turned on or off over an existing store, or the router was upgraded from a version without per-owner versions. Expected once: key-sync's next pushes restore the keys. See [Switching modes](#switching-modes-on-the-same-key-store) |
 | Log line `persisted registry ... discarded` | Expected after downtime longer than `--key-store-max-age`, a key-store secret change, or a release rollback/upgrade across a schema change. key-sync's next push restores the keys |
 | `--reset-disk-db` used | The key store is a separate directory and is not touched |
 

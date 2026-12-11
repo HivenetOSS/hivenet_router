@@ -147,3 +147,10 @@ func normalizeKeyHash(label, h string) (string, error) {
 	}
 	return h, nil
 }
+
+// ValidateOwner reports whether owner is a valid dynamic key owner: the
+// identifier rules every key's owner must pass (see validateOwner). The admin
+// handlers check an owner named in a query or a body with it.
+func ValidateOwner(owner string) error {
+	return validateOwner("owner", "owner", owner)
+}

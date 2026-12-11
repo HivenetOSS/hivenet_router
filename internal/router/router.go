@@ -239,6 +239,17 @@ type Router struct {
 	salter *cachesalt.Salter
 }
 
+// applyKeyVersioning turns on per-owner versions in the dynamic key registry
+// of a multi-tenant router: it receives every tenant's keys, each from its own
+// revision sequence, and one registry-wide version would reject one tenant's
+// writes as stale against another's. Must run before the key store is loaded,
+// so the persisted per-owner versions come back.
+func applyKeyVersioning(cfg *config.Config, keyRegistry *auth.DynamicKeyProvider) {
+	if keyRegistry != nil && cfg.MultiTenant {
+		keyRegistry.SetPerOwnerVersions(true)
+	}
+}
+
 // wireKeyStore wires the optional persistent dynamic key registry
 // (KeyStoreBackend "badger") and validates the backend configuration.
 //
@@ -294,9 +305,16 @@ func wireKeyStore(cfg *config.Config, keyRegistry *auth.DynamicKeyProvider, admi
 		for id, reason := range rep.SkippedReasons {
 			log.Warnf("Key store: skipped persisted key %q: %s", id, reason)
 		}
+		for owner, n := range rep.StaleOwners {
+			log.Warnf("Key store: dropped %d persisted key(s) of owner %q: its last replace from the upstream key-sync service is older than --key-store-max-age %s, or it was never replaced", n, owner, cfg.KeyStoreMaxAge)
+		}
 		switch {
 		case rep.Discarded != "":
-			log.Warnf("Key store: persisted registry at %s discarded (%s) — starting empty, awaiting bootstrap from the upstream key-sync service", cfg.KeyStorePath, rep.Discarded)
+			log.Warnf("Key store: persisted registry at %s discarded (%s) — starting empty; keys come back with the next pushes from the upstream key-sync service", cfg.KeyStorePath, rep.Discarded)
+		case rep.PerOwner && (rep.Owners > 0 || rep.Restored > 0):
+			// Per-owner versions: there is no registry version to report.
+			log.Infof("Key store: restored %d dynamic API key(s) of %d owner(s) from %s (per-owner versions, snapshot age %s, %d skipped) — each owner unconfirmed until the upstream key-sync service replaces it",
+				rep.Restored, rep.Owners, cfg.KeyStorePath, rep.SnapshotAge.Round(time.Second), rep.Skipped)
 		case rep.Version != "" || rep.Restored > 0:
 			log.Infof("Key store: restored %d dynamic API key(s) from %s (registry version %q, snapshot age %s, %d skipped) — unconfirmed until the upstream key-sync service sends a full replace",
 				rep.Restored, cfg.KeyStorePath, rep.Version, rep.SnapshotAge.Round(time.Second), rep.Skipped)
@@ -388,6 +406,7 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := ValidateIsolationProviders(cfg, apiProv, adminProv); err != nil {
 		return nil, err
 	}
+	applyKeyVersioning(cfg, keyRegistry) // before the key store is loaded
 	salter, err := newCacheSalter(cfg)
 	if err != nil {
 		return nil, err
