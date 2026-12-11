@@ -106,6 +106,9 @@ type RequestProcessor struct {
 	lastEvict     map[peer.ID]time.Time
 	// forwardFn performs the actual forward; defaults to forwardToAgent.
 	forwardFn ForwardFunc
+	// onAgentRouted, when set, is called with the model each time a request
+	// is sent to an agent (not to an external provider) (WithOnAgentRouted).
+	onAgentRouted func(model string)
 
 	// prefixKeys key the prefix anchors (prefix-aware routing); prefixScope
 	// returns the scope of a tenant's anchors (nil: one scope for everyone).
@@ -162,6 +165,18 @@ func NewRequestProcessor(
 // Intended for tests.
 func WithPeerCloser(pc PeerCloser) ProcessorOption {
 	return func(p *RequestProcessor) { p.peers = pc }
+}
+
+// WithOnAgentRouted sets fn to be called with the model each time a request
+// is sent to an agent. It must be cheap: it runs on every request.
+func WithOnAgentRouted(fn func(model string)) ProcessorOption {
+	return func(p *RequestProcessor) { p.onAgentRouted = fn }
+}
+
+func (p *RequestProcessor) agentRouted(model string) {
+	if p.onAgentRouted != nil {
+		p.onAgentRouted(model)
+	}
 }
 
 // WithCacheSalter makes every forward attempt salt the body for the tenant
@@ -728,6 +743,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		p.chargePoolingTokens(pending, tokens)
 
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
+		p.agentRouted(model)
 		// Embeddings and rerank: no engine reports a prefix-cache hit, so
 		// nothing is metered as cached input.
 		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, tokens, 0, 0)
@@ -833,6 +849,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		// instead of treating every streaming request as instantly idle.
 		releaseOnReturn = false
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
+		p.agentRouted(model)
 		go p.drainStream(agent, pending, pw, resp, cancel, meter, region, engine, model, rttMs, decrement)
 		chatResp.Body = pr
 		chatResp.ProcessedBy = agent.ID.String()
@@ -896,6 +913,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	}
 
 	p.metrics.RequestRouted(region, engine, model, pending.TenantID)
+	p.agentRouted(model)
 	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens, chatResp.Usage.CachedTokens)
 	p.checkPrefix(agent, pending, rawCached, chatResp.Usage.CachedKnown)
 	decrement()
