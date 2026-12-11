@@ -148,7 +148,7 @@ The top row shows:
 | Primary Routed | Requests served by the primary policy |
 | Fallback Routed | Requests served by local fallback steps |
 | Exhausted → 503 | Requests whose policy chain was exhausted; the panel title is shorthand, because a failed provider fallback can end with another status such as `502` |
-| Provider Fallback | Requests served by an external provider fallback |
+| BYOK Fallback | Requests served by the clients' own provider accounts ([bring your own key](/routing/provider-fallback#bring-your-own-key)), counted by `hivenet_routing_requests_routed_total{region="byok"}` |
 
 The routing panels use cumulative counters rather than rates. Their values represent the current Prometheus series totals, not necessarily activity within the selected Grafana time range.
 

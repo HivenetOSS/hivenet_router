@@ -241,16 +241,16 @@ agent_id
 
 contains the selected agent’s libp2p peer ID.
 
-For external provider fallback, the value may identify the provider instead:
+For a request served by the client's own provider account ([bring your own key](/routing/provider-fallback#bring-your-own-key)), the value identifies the provider instead:
 
 ```text
-provider:openai
+byok:openai
 ```
 
 or:
 
 ```text
-provider:anthropic
+byok:anthropic
 ```
 
 The field remains empty when the request fails before an agent or provider is selected.
@@ -648,7 +648,7 @@ You can also use the promoted label:
 ```logql
 {job="hivenet-router", log_type="audit"}
   | json
-  | agent_id =~ "provider:.*"
+  | agent_id =~ "byok:.*"
 ```
 
 ## Aggregate audit data
