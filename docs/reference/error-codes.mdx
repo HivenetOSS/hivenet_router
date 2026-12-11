@@ -600,12 +600,14 @@ A refusal without `Retry-After` means the budget itself is spent until the UTC r
 
 The backend may complete the request before Hivenet Router knows the actual output-token count.
 
-When the completion, plus any prompt tokens the backend counted beyond the admission estimate, no longer fits:
+After the response, Hivenet Router frees the hold placed at admission and charges the prompt and completion tokens the backend reports. When those tokens no longer fit in the remaining budget:
 
+- the budget is charged what it has left
 - the response body is discarded
 - Hivenet Router returns `429`, naming the organization's budget when that is the one that ran out
-- the prompt-token deduction remains
 - actual usage and the selected agent are preserved in the audit record
+
+Embedding and reranking responses are never discarded for their tokens. The request after the one that spends the budget is refused.
 
 The response includes:
 
