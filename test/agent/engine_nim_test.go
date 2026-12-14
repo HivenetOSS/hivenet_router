@@ -72,11 +72,13 @@ func nimSGLangBackend(t *testing.T, h http.HandlerFunc) (string, *http.Client) {
 	})
 }
 
-// nimProfileOf reports the profile NIMEngine resolved, through the only
-// observable difference in agent-relevant behavior: a dead backend makes the
-// delegated discovery name the engine.
-func nimProfileOf(t *testing.T, e *agent.NIMEngine, cl *http.Client) string {
+// nimProfileOf detects the profile against the fixture, then reports the
+// delegate through the engine-named discovery error from a dead backend.
+func nimProfileOf(t *testing.T, e *agent.NIMEngine, baseURL string, cl *http.Client) string {
 	t.Helper()
+	if err := e.WaitForReady(context.Background(), baseURL, cl); err != nil {
+		t.Fatalf("WaitForReady on profile fixture: %v", err)
+	}
 	_, err := e.DiscoverModels(context.Background(), "http://127.0.0.1:1", cl)
 	if err == nil {
 		t.Fatal("DiscoverModels on a dead backend = nil error, want the engine's error")
@@ -101,13 +103,16 @@ func nimProfileOf(t *testing.T, e *agent.NIMEngine, cl *http.Client) string {
 func TestNIM_ProfileDetection(t *testing.T) {
 	t.Run("version answers, vLLM profile", func(t *testing.T) {
 		var gets []string
-		_, cl := nimVLLMBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		url, cl := nimVLLMBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet {
 				gets = append(gets, r.URL.Path)
 			}
 		})
-		if got := nimProfileOf(t, &agent.NIMEngine{}, cl); got != "vllm" {
+		if got := nimProfileOf(t, &agent.NIMEngine{}, url, cl); got != "vllm" {
 			t.Errorf("profile = %q, want vllm", got)
+		}
+		if !strings.Contains(strings.Join(gets, " "), "/version") {
+			t.Errorf("detection never probed /version on the fixture: %v", gets)
 		}
 		if got := strings.Join(gets, " "); strings.Contains(got, "/server_info") {
 			t.Errorf("detection requested /server_info: %v", gets)
@@ -115,13 +120,16 @@ func TestNIM_ProfileDetection(t *testing.T) {
 	})
 	t.Run("version 404 with an sglang sample, SGLang profile", func(t *testing.T) {
 		var gets []string
-		_, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet {
 				gets = append(gets, r.URL.Path)
 			}
 		})
-		if got := nimProfileOf(t, &agent.NIMEngine{}, cl); got != "sglang" {
+		if got := nimProfileOf(t, &agent.NIMEngine{}, url, cl); got != "sglang" {
 			t.Errorf("profile = %q, want sglang", got)
+		}
+		if !strings.Contains(strings.Join(gets, " "), "/version") {
+			t.Errorf("detection never probed /version on the fixture: %v", gets)
 		}
 		if got := strings.Join(gets, " "); strings.Contains(got, "/server_info") {
 			t.Errorf("detection requested /server_info: %v", gets)
@@ -143,7 +151,7 @@ func TestNIM_ProfileDetection(t *testing.T) {
 		if err := e.WaitForReady(context.Background(), url, cl); err != nil {
 			t.Fatalf("WaitForReady with no detection signal: %v", err)
 		}
-		if got := nimProfileOf(t, e, cl); got != "vllm" {
+		if got := nimProfileOf(t, e, url, cl); got != "vllm" {
 			t.Errorf("profile = %q, want vllm (assumed)", got)
 		}
 	})
@@ -495,8 +503,8 @@ func TestNIM_ScrapeMetrics_MatchesEngineParser(t *testing.T) {
 	})
 }
 
-// TestNIM_ScrapeMetrics_SGLangDecodeSecondsHeld pins that the SGLang
-// profile's decode-seconds counter keeps SGLangEngine's monotonic floor. The
+// TestNIM_ScrapeMetrics_SGLangDecodeSecondsHeld pins that SGLang metrics
+// scraped before WaitForReady still keep the parser's monotonic floor. The
 // figure feeds the router's latency model, so a drop between scrapes —
 // SGLang observes a request's TTFT at its first token but its e2e latency
 // only when it finishes — would distort routing.
@@ -514,9 +522,6 @@ func TestNIM_ScrapeMetrics_SGLangDecodeSecondsHeld(t *testing.T) {
 		}
 	})
 	e := &agent.NIMEngine{}
-	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
-		t.Fatalf("WaitForReady: %v", err)
-	}
 	scrape := func() float64 {
 		t.Helper()
 		m, err := e.ScrapeMetrics(context.Background(), url, cl)

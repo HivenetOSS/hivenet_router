@@ -37,6 +37,10 @@ type NIMEngine struct {
 	backend Engine
 	profile string
 
+	// sglangMetricsBackend preserves the SGLang parser's monotonic counters
+	// even when the metrics poller scrapes before profile resolution.
+	sglangMetricsBackend *SGLangEngine
+
 	// defaultProfileOnce logs the vLLM-profile assumption once, when neither
 	// /version nor the /v1/metrics series identify the profile.
 	defaultProfileOnce sync.Once
@@ -253,17 +257,15 @@ func (e *NIMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClien
 	case strings.HasPrefix(family, "vllm:"):
 		return parseVLLMMetricsBody(bytes.NewReader(body))
 	case strings.HasPrefix(family, "sglang:"):
-		// The delegate's stateful parse is used whenever the profile has
-		// been resolved (WaitForReady precedes the metrics poller); before
-		// that, without delegate state, the decode seconds are the raw
-		// e2e−TTFT sum floored at zero.
+		// Metrics can arrive before profile detection, so keep a dedicated
+		// stateful parser rather than depending on the resolved backend.
 		e.mu.Lock()
-		backend := e.backend
-		e.mu.Unlock()
-		var sg *SGLangEngine
-		if b, ok := backend.(*SGLangEngine); ok {
-			sg = b
+		sg := e.sglangMetricsBackend
+		if sg == nil {
+			sg = &SGLangEngine{}
+			e.sglangMetricsBackend = sg
 		}
+		e.mu.Unlock()
 		return parseSGLangMetrics(bytes.NewReader(body), sg)
 	default:
 		e.unknownMetricsOnce.Do(func() {
