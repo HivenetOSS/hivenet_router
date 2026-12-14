@@ -91,3 +91,88 @@ func TestScrapeEngineMetrics_OverridesRunningFromInFlight(t *testing.T) {
 		t.Errorf("RunningRequests = %v, want the agent's in-flight count 5", bm)
 	}
 }
+
+// TestScrapeEngineMetrics_PrefillCheckWaitsForTraffic: trtllm creates its
+// prefill histogram only after the first request completes, so judging the
+// prefill counters on the startup scrape would log "exposes no prefill
+// counters" about an engine that simply has not served anything yet. The
+// check runs once the scrape carries evidence of completed traffic (a decode
+// total or a TTFT histogram) and is spent exactly once.
+func TestScrapeEngineMetrics_PrefillCheckWaitsForTraffic(t *testing.T) {
+	t.Run("a startup scrape without traffic evidence does not spend the check", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, "trtllm_num_requests_running 1\n")
+		}))
+		defer srv.Close()
+		a := &Agent{
+			cfg:        &config.AgentConfig{BackendURL: srv.URL},
+			httpClient: srv.Client(),
+			engine:     &TRTLLMEngine{},
+		}
+		if !a.scrapeEngineMetrics(&TRTLLMEngine{}) {
+			t.Fatal("scrapeEngineMetrics failed")
+		}
+		if a.prefillCheckLogged.Load() {
+			t.Error("a scrape with no decode total and no TTFT histogram must not spend the prefill check")
+		}
+	})
+
+	t.Run("the check is spent on the first scrape carrying completed traffic", func(t *testing.T) {
+		scrape := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			scrape++
+			if scrape == 1 {
+				io.WriteString(w, "trtllm_num_requests_running 1\n")
+				return
+			}
+			io.WriteString(w, `trtllm_num_requests_running 1
+trtllm_time_to_first_token_seconds_bucket{le="0.5"} 3
+trtllm_time_to_first_token_seconds_sum 1
+trtllm_time_to_first_token_seconds_count 3
+`)
+		}))
+		defer srv.Close()
+		a := &Agent{
+			cfg:        &config.AgentConfig{BackendURL: srv.URL},
+			httpClient: srv.Client(),
+			engine:     &TRTLLMEngine{},
+		}
+		if !a.scrapeEngineMetrics(&TRTLLMEngine{}) {
+			t.Fatal("scrapeEngineMetrics failed")
+		}
+		if a.prefillCheckLogged.Load() {
+			t.Error("the startup scrape must not spend the prefill check")
+		}
+		if !a.scrapeEngineMetrics(&TRTLLMEngine{}) {
+			t.Fatal("scrapeEngineMetrics failed")
+		}
+		if !a.prefillCheckLogged.Load() {
+			t.Error("the scrape carrying a TTFT histogram must spend the prefill check")
+		}
+		// A later scrape carrying the prefill counters must not re-check.
+		if !a.scrapeEngineMetrics(&TRTLLMEngine{}) {
+			t.Fatal("scrapeEngineMetrics failed")
+		}
+		if !a.prefillCheckLogged.Load() {
+			t.Error("the prefill check must stay spent after later scrapes")
+		}
+	})
+
+	t.Run("a decode total also counts as completed traffic", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, "trtllm_generation_tokens_total 10\ntrtllm_time_to_first_token_seconds_count 10\n")
+		}))
+		defer srv.Close()
+		a := &Agent{
+			cfg:        &config.AgentConfig{BackendURL: srv.URL},
+			httpClient: srv.Client(),
+			engine:     &TRTLLMEngine{},
+		}
+		if !a.scrapeEngineMetrics(&TRTLLMEngine{}) {
+			t.Fatal("scrapeEngineMetrics failed")
+		}
+		if !a.prefillCheckLogged.Load() {
+			t.Error("a scrape carrying DecodeTokensTotal must spend the prefill check")
+		}
+	})
+}
