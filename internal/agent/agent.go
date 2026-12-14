@@ -853,6 +853,13 @@ func (a *Agent) scrapeEngineMetrics(provider MetricsProvider) bool {
 		log.Debugf("engine metrics scrape failed: %v", err)
 		return false
 	}
+	if bm == nil {
+		// (nil, nil) is a valid "no data" scrape — the engine exposes a
+		// metrics endpoint whose body carries no series this agent parses
+		// (see MetricsProvider). Nothing to store: any metrics from an
+		// earlier scrape stay, and the scrape still counts as successful.
+		return true
+	}
 	a.engineWindow.apply(bm) // latency figures over the last EngineWindow, not since the engine started
 	a.prefillCheck.Do(func() {
 		if bm.PrefillComputedTokensTotal == nil || bm.PrefillSecondsTotal == nil {

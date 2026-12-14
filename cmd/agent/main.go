@@ -15,7 +15,7 @@
 //   - sglang: SGLang inference server
 //   - llamacpp: llama.cpp inference server (launch with --metrics)
 //   - infinity: Infinity server (embedding + reranking models)
-//   - nim: NVIDIA NIM (vLLM-backed profile)
+//   - nim: NVIDIA NIM (delegates to its vLLM or SGLang profile, detected at startup)
 //   - custom: any OpenAI-compatible server (requires --model and --health-url)
 //
 // Usage:

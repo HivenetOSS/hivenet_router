@@ -208,8 +208,15 @@ func TestCapabilities_Gaps(t *testing.T) {
 		{"llamacpp", "b12277-0a1ef30", nil},
 		{"llamacpp", "b11794-0a1ef30", []string{"/v1/messages"}},
 		{"llamacpp", "", []string{"/v1/messages"}},
-		{"nim", "", both},
-		{"nim", "2.1.7", both},
+		{"nim", "", []string{"/v1/messages"}},
+		// NIM reports its backend engine's version. Chat is isolated for
+		// both profiles from the later threshold (vLLM 0.9.0, SGLang
+		// 0.5.11); /v1/messages is vLLM-only from 0.27.0, so an
+		// SGLang-profile NIM counts as a gap there.
+		{"nim", "0.5.11", []string{"/v1/messages"}},
+		{"nim", "0.9.2", []string{"/v1/messages"}},
+		{"nim", "0.30.0", nil},
+		{"nim", "0.5.10", both},
 		{"ollama", "0.12.0", both},
 		{"custom", "", both},
 	} {

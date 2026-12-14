@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 
@@ -111,7 +112,22 @@ func (e *SGLangEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 		return nil, fmt.Errorf("sglang ScrapeMetrics: /metrics returned HTTP %d", resp.StatusCode)
 	}
 
-	scalars, buckets, _, sums := parsePrometheusTextFull(resp.Body)
+	return parseSGLangMetrics(resp.Body, e)
+}
+
+// parseSGLangMetricsBody parses an SGLang /metrics body without engine state:
+// its DecodeSecondsTotal holds the raw e2e − TTFT sum, floored at zero. The
+// stateful monotonic floor (and the restart detection behind it) lives in
+// parseSGLangMetrics, which SGLangEngine.ScrapeMetrics calls with itself.
+func parseSGLangMetricsBody(r io.Reader) (*domain.BackendMetrics, error) {
+	return parseSGLangMetrics(r, nil)
+}
+
+// parseSGLangMetrics parses the routing-relevant metrics out of an SGLang
+// /metrics body. When e is not nil, the decode-seconds figure is raised to the
+// engine's monotonic floor (see monotonicDecodeSeconds).
+func parseSGLangMetrics(r io.Reader, e *SGLangEngine) (*domain.BackendMetrics, error) {
+	scalars, buckets, _, sums := parsePrometheusTextFull(r)
 
 	m := &domain.BackendMetrics{}
 	// sglang:token_usage is the fraction of the KV/token cache in use (0.0–1.0).
@@ -184,7 +200,15 @@ func (e *SGLangEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 
 	if e2e := metricSum(sums, "sglang:e2e_request_latency_seconds_sum"); e2e != nil {
 		if ttft := metricSum(sums, "sglang:time_to_first_token_seconds_sum"); ttft != nil {
-			m.DecodeSecondsTotal = e.monotonicDecodeSeconds(*e2e-*ttft, metricSum(sums, "sglang:num_requests_total"))
+			if e != nil {
+				m.DecodeSecondsTotal = e.monotonicDecodeSeconds(*e2e-*ttft, metricSum(sums, "sglang:num_requests_total"))
+			} else {
+				raw := *e2e - *ttft
+				if raw < 0 {
+					raw = 0
+				}
+				m.DecodeSecondsTotal = &raw
+			}
 		}
 	}
 	return m, nil

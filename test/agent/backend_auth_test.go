@@ -155,6 +155,9 @@ func (b *keyedBackend) start(t *testing.T) string {
 		switch r.URL.Path {
 		case "/health", "/v1/health/ready":
 			w.WriteHeader(http.StatusOK)
+		case "/version":
+			// NIM's profile probe: only the vLLM profile answers it.
+			_, _ = io.WriteString(w, `{"version":"0.9.2"}`)
 		case "/v1/models":
 			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"org/model-a","object":"model"}]}`)
 		case "/api/tags":
