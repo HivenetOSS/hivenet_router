@@ -79,7 +79,7 @@ curl http://localhost:8000/v1/models \
 The server's OpenAI-compatible chat endpoint is `POST /v1/chat/completions`; requests from the router reach it through the agent.
 
 <Info>
-  Tool calls need a tool parser on the server. Without one, responses carry no `tool_calls` and the raw tool-call text lands in `content`. Configure the parser on trtllm-serve itself; the router and agent do not parse tool calls.
+  Tool calls need a tool parser on the server. Without one, responses carry no `tool_calls` and the raw tool-call text lands in `content`. Configure the parser on trtllm-serve itself with the `--tool_parser` flag; the router and agent do not parse tool calls.
 </Info>
 
 ## Enable the routing metrics
@@ -119,6 +119,8 @@ Do not use TensorRT-LLM's `/metrics` endpoint for these metrics. It reports iter
 
 Decode tokens are derived, not read directly: decode tokens = `trtllm_generation_tokens_total` − `trtllm_time_to_first_token_seconds_count`. Every request contributes exactly one first token, and trtllm-serve skips the decode-time observation when a request produces no token after the first, so subtracting the decode-time count would overstate every single-token answer by one token.
 
+Unlike vLLM's and SGLang's inter-token latency histograms, `trtllm_time_per_output_token_seconds` records one observation per request (the request's mean time per output token) rather than one per generated token, so the TensorRT-LLM ITL average and count are request-weighted.
+
 <Info>
   trtllm-serve refreshes its iteration statistics only when a request completes. On an idle server the last figures stay in place, and under load they can lag roughly five seconds. The agent therefore reports its own in-flight count as `running_requests`; the `kv_cache_utilization` and `waiting_requests` figures from TensorRT-LLM lag the same way and are advisory.
 </Info>
@@ -133,4 +135,4 @@ TensorRT-LLM does not provide a chat-template tokenize endpoint to the agent. Fo
 
 With the router's `--cache-salt` on, chat completions forwarded to a TensorRT-LLM agent carry a per-tenant `cache_salt`, and trtllm-serve namespaces its prefix cache by it. This needs trtllm-serve 1.3.0 or later. The agent reads the version from `GET /version` and reports it; an agent with an older or unknown version counts as not isolated.
 
-TensorRT-LLM serves no Anthropic `/v1/messages` endpoint, so that path is never isolated. For every path left without isolation, the router logs a warning and counts the agent in `hivenet_cache_isolation_gaps`. See [Isolate tenants in the prefix cache](/deploy/agents/vllm#isolate-tenants-in-the-prefix-cache).
+TensorRT-LLM serves Anthropic `/v1/messages`, but ignores `cache_salt` there, so the router treats that path as not isolated. For every path left without isolation, the router logs a warning and counts the agent in `hivenet_cache_isolation_gaps`. See [Isolate tenants in the prefix cache](/deploy/agents/vllm#isolate-tenants-in-the-prefix-cache).
