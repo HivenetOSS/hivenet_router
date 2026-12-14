@@ -46,6 +46,10 @@ func TestRouterNew_RefusedStartKeepsDiskDB(t *testing.T) {
 		"no shared store": func(c *config.Config) { c.SyncStore = "" },
 		"short salt":      func(c *config.Config) { c.CacheSaltSecret = "short" },
 		"no API auth":     func(c *config.Config) { c.AuthConfigFile = noAPIAuth },
+		"admin TLS certificate that does not load": func(c *config.Config) {
+			c.AdminAddr, c.AdminTLSCertFile, c.AdminTLSKeyFile = "127.0.0.1:0", filepath.Join(t.TempDir(), "missing.crt"), filepath.Join(t.TempDir(), "missing.key")
+		},
+		"admin TLS key without certificate": func(c *config.Config) { c.AdminAddr, c.AdminTLSKeyFile = "127.0.0.1:0", "k" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := multiTenantConfig(t)

@@ -106,17 +106,30 @@ func ValidateIsolationProviders(cfg *config.Config, apiProv, adminProv auth.Prov
 
 // IsolationWarnings returns what a multi-tenant router allows but should not
 // run with: a Valkey reached over the network without TLS, which sends the
-// password and every tenant's counters in clear. router.New logs them.
+// password and every tenant's counters in clear, and an admin API reached
+// over the network without TLS, which sends the admin token in clear.
+// router.New logs them.
 func IsolationWarnings(cfg *config.Config) []string {
+	var out []string
+	if w := valkeyTLSWarning(cfg); w != "" {
+		out = append(out, w)
+	}
+	if w := adminTLSWarning(cfg); w != "" {
+		out = append(out, w)
+	}
+	return out
+}
+
+func valkeyTLSWarning(cfg *config.Config) string {
 	if !cfg.MultiTenant || cfg.SyncStore != "valkey" || cfg.SyncValkeyTLS {
-		return nil
+		return ""
 	}
 	for _, addr := range strings.Split(cfg.SyncValkeyAddrs, ",") {
 		if addr = strings.TrimSpace(addr); addr != "" && !isLoopbackAddr(addr) {
-			return []string{fmt.Sprintf("--multi-tenant with Valkey at %s without --sync-valkey-tls: the Valkey password and every tenant's usage cross the network in clear", addr)}
+			return fmt.Sprintf("--multi-tenant with Valkey at %s without --sync-valkey-tls: the Valkey password and every tenant's usage cross the network in clear", addr)
 		}
 	}
-	return nil
+	return ""
 }
 
 // isLoopbackAddr reports whether a host:port names this host.
