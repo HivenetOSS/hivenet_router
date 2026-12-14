@@ -106,14 +106,13 @@ var LLMPaths = []string{"/v1/chat/completions", "/v1/messages"}
 //     Its embeddings and rerank never reuse the prompt cache.
 //
 //   - NIM ships vLLM-backed and SGLang-backed profiles, but the router sees
-//     only engine name "nim" and engine version, not the profile. Each row
-//     therefore uses the stricter profile's version floor; the salt is still
-//     applied below that floor, but the path is reported as a gap. Chat uses
-//     vLLM's 0.9.0 floor (SGLang isolates it from 0.5.11); /v1/messages uses
-//     vLLM's 0.27.0 floor, and the SGLang profile drops the salt there (its
-//     current 0.5.x version reports a gap); pooling uses vLLM's 0.16.0 floor
-//     while the SGLang profile has no salt on those paths. A missing engine
-//     version is also a gap for every NIM path.
+//     only engine name "nim" and engine version, not the profile. The vLLM
+//     profile reports its real vLLM version, so the rows below carry vLLM's
+//     version floors; the SGLang profile reports NO version through the NIM
+//     proxy (/server_info is not exposed), so an unknown version never meets
+//     any floor and every path is counted as a gap — conservative, no
+//     over-claim. The salt is still applied on every row, whatever the
+//     version.
 //
 // Ollama and custom backends document neither; supporting an engine is a
 // line here.
@@ -128,9 +127,10 @@ func DefaultCapabilities() Capabilities {
 		"sglang": {
 			"/v1/chat/completions": {Action: Salt, Since: "0.5.11"},
 		},
-		// NIM: both profiles' thresholds (see the bullet above) — the router
-		// cannot tell the profiles apart, so each row must be correct for
-		// either.
+		// NIM: the vLLM profile's floors (see the bullet above) — the vLLM
+		// profile reports its real version and meets them when it is new
+		// enough, while the SGLang profile reports no version through the
+		// proxy, so its agents are gaps on every path.
 		"nim": {
 			"/v1/chat/completions": {Action: Salt, Since: "0.9.0"},
 			"/v1/messages":         {Action: Salt, Since: "0.27.0"},
