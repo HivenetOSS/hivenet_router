@@ -8,7 +8,7 @@ Connect a self-hosted NVIDIA NIM deployment to Hivenet Router by running an agen
 
 The agent uses NIM's OpenAI-compatible API to discover the model and forward chat-completion requests. Hosted `build.nvidia.com` is not an agent backend.
 
-A NIM container runs one of two backend profiles: vLLM or SGLang. At startup the agent sends the container `GET /version`, which only the vLLM profile answers, and otherwise `GET /server_info`, which only the SGLang profile answers; it then serves the deployment as that engine's agent does. Both profiles report routing metrics.
+A NIM container runs one of two backend profiles: vLLM or SGLang. Through the NIM proxy, `GET /version` answers only on the vLLM profile (the SGLang process serves it inside the container, not through the proxy), so when `/version` does not answer the agent identifies the profile from the first `vllm:`- or `sglang:`-prefixed series on `GET /v1/metrics`, and assumes the vLLM profile when neither signal is present. It then serves the deployment as that engine's agent does. Both profiles report routing metrics.
 
 ## Before you start
 
@@ -54,16 +54,17 @@ The NIM agent uses these endpoints:
 
 | Request | Purpose |
 | --- | --- |
-| `GET /version` | Detect the vLLM profile and read the engine version (only that profile answers) |
-| `GET /server_info` | Detect the SGLang profile and read the engine version (only that profile answers) |
+| `GET /version` | Detect the vLLM profile (only that profile answers) and read its engine version |
 | `GET /v1/health/ready` | Check that NIM is ready |
 | `GET /v1/models` | Discover available models |
 | `GET /v1/version` | Read the NIM release; logged, never used as the engine version |
-| `GET /v1/metrics` | Scrape Prometheus metrics for routing |
+| `GET /v1/metrics` | Detect the profile and scrape Prometheus metrics for routing |
+
+The proxy does not expose the engines' own endpoints (`/server_info`, `/metrics`, the SGLang profile's `/v1/tokenize`): the agent never probes them.
 
 ## Routing metrics
 
-NIM exposes its backend engine's Prometheus series through `/v1/metrics`: `vllm:` series on the vLLM profile, `sglang:` series on the SGLang profile. The agent parses the body with the matching engine's parser, so both the vLLM and the SGLang profile report the full routing metrics — KV cache, queue depth, time to first token, prefill and decode counters. A metrics body in neither family (an unrecognized profile) reports no routing metrics. Missing metrics do not prevent request forwarding.
+NIM exposes its backend engine's Prometheus series through `/v1/metrics`: `vllm:` series on the vLLM profile, `sglang:` series on the SGLang profile. The agent scans every sample of the body — a real exposition opens with `python_gc_*` and `go_*` series, so the first engine series sits dozens of lines down — for the first `vllm:`- or `sglang:`-prefixed name, then parses the body with the matching engine's parser. Both profiles therefore report the full routing metrics — KV cache, queue depth, time to first token, prefill and decode counters. A metrics body in neither family (an unrecognized profile) reports no routing metrics. Missing metrics do not prevent request forwarding.
 
 ## Backend authentication
 
@@ -77,7 +78,11 @@ This key is for requests from the agent to the backend. NGC pull keys are used t
 
 ## Prefix-cache isolation
 
-NIM isolates the prefix cache per tenant with its engine's `cache_salt` field: requests with different salts share no cached prefix (verified on the vLLM profile). Start the router with `--cache-salt` to have Hivenet Router set the tenant's salt itself. The router counts chat completions as isolated only when the reported engine version meets that profile's floor: vLLM 0.9.0 or later, or SGLang 0.5.11 or later. Below the floor, or when no engine version is reported, the router still applies the salt but reports a gap because the backend may ignore it. On the SGLang profile the router also counts `/v1/messages` as a gap because that endpoint drops the salt; the gap is logged at registration and counted in `hivenet_cache_isolation_gaps`. See [Isolate tenants in the prefix cache](/deploy/agents/vllm#isolate-tenants-in-the-prefix-cache).
+NIM isolates the prefix cache per tenant with its engine's `cache_salt` field: requests with different salts share no cached prefix (verified on the vLLM profile). Start the router with `--cache-salt` to have Hivenet Router set the tenant's salt itself.
+
+The router sees only the engine name `nim` and one engine version, so the version floors are the vLLM profile's: chat completions count as isolated from vLLM 0.9.0, `/v1/messages` from 0.27.0, and the embeddings and rerank paths from 0.16.0. The vLLM profile reports its real vLLM version (from `GET /version`), so a new-enough deployment counts as isolated.
+
+The SGLang profile reports no engine version through the NIM proxy, so the router counts its cache-salt isolation as unknown: an unknown version never meets a floor, so every path is reported as a gap. Below any floor, or when no engine version is reported, the router still applies the salt but reports a gap because the backend may ignore it; the gap is logged at registration and counted in `hivenet_cache_isolation_gaps`. See [Isolate tenants in the prefix cache](/deploy/agents/vllm#isolate-tenants-in-the-prefix-cache).
 
 ## Verify the connection
 
