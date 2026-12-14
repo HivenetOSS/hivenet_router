@@ -111,7 +111,7 @@ func (e *SGLangEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 		return nil, fmt.Errorf("sglang ScrapeMetrics: /metrics returned HTTP %d", resp.StatusCode)
 	}
 
-	scalars, buckets, _, sums := parsePrometheusTextFull(resp.Body)
+	scalars, buckets, _, sums, _ := parsePrometheusTextFull(resp.Body)
 
 	m := &domain.BackendMetrics{}
 	// sglang:token_usage is the fraction of the KV/token cache in use (0.0–1.0).

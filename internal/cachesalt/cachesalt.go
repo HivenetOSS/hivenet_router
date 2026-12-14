@@ -116,11 +116,13 @@ func DefaultCapabilities() Capabilities {
 		"sglang": {
 			"/v1/chat/completions": {Action: Salt, Since: "0.5.11"},
 		},
-		// TensorRT-LLM takes cache_salt only at the low-level generation API;
-		// whether its OpenAI /v1/chat/completions schema forwards it is
-		// unverified, so no isolation until the Tier 3 spike proves one
-		// (rnd/engine-expansion/PRD.md §9).
-		"trtllm": {},
+		// trtllm-serve accepts cache_salt on chat completions from 1.3.0 and
+		// isolates its prefix cache by it (same prompt under one salt reuses,
+		// across salts it does not). It serves no Anthropic /v1/messages
+		// endpoint, so that path stays a gap.
+		"trtllm": {
+			"/v1/chat/completions": {Action: Salt, Since: "1.3.0"},
+		},
 		"llamacpp": {
 			"/v1/chat/completions": {Action: NoCache},
 			"/v1/messages":         {Action: NoCacheExtraParams, Since: "b11795"},

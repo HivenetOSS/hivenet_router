@@ -853,6 +853,15 @@ func (a *Agent) scrapeEngineMetrics(provider MetricsProvider) bool {
 		log.Debugf("engine metrics scrape failed: %v", err)
 		return false
 	}
+	// Engines that cannot track in-flight work in their own gauges (see
+	// agentInFlightEngine) report the agent's count here, before the window
+	// applies the scrape: busy detection and the policy admission budget then
+	// read a fresh value instead of a gauge that refreshes only when a
+	// request completes.
+	if _, ok := provider.(agentInFlightEngine); ok && bm != nil {
+		n := float64(a.inFlight.Load())
+		bm.RunningRequests = &n
+	}
 	a.engineWindow.apply(bm) // latency figures over the last EngineWindow, not since the engine started
 	a.prefillCheck.Do(func() {
 		if bm.PrefillComputedTokensTotal == nil || bm.PrefillSecondsTotal == nil {

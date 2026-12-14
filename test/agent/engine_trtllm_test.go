@@ -162,6 +162,17 @@ trtllm_time_to_first_token_seconds_count 10
 trtllm_generation_tokens_total 800
 trtllm_request_decode_time_seconds_count 7
 trtllm_request_decode_time_seconds_sum 40
+trtllm_time_per_output_token_seconds_bucket{le="0.02"} 30
+trtllm_time_per_output_token_seconds_bucket{le="0.05"} 55
+trtllm_time_per_output_token_seconds_bucket{le="+Inf"} 60
+trtllm_time_per_output_token_seconds_sum 1.2
+trtllm_time_per_output_token_seconds_count 60
+trtllm_request_prefill_time_seconds_sum 12
+trtllm_request_prefill_time_seconds_count 8
+trtllm_prompt_tokens_total 4000
+trtllm_prompt_cached_tokens_total 1000
+trtllm_request_success_total{finished_reason="stop"} 6
+trtllm_request_success_total{finished_reason="length"} 2
 `
 	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		io.WriteString(w, metricsText)
@@ -175,20 +186,27 @@ trtllm_request_decode_time_seconds_sum 40
 		got  *float64
 		want float64
 	}{
-		"KVCacheUtilization": {metrics.KVCacheUtilization, 0.25},
-		"KVCapacityTokens":   {metrics.KVCapacityTokens, 3200},
-		"RunningRequests":    {metrics.RunningRequests, 3},
-		"WaitingRequests":    {metrics.WaitingRequests, 1},
-		"AvgTTFTSeconds":     {metrics.AvgTTFTSeconds, 0.3},
-		"P90TTFTSeconds":     {metrics.P90TTFTSeconds, 1.0},
-		"DecodeTokensTotal":  {metrics.DecodeTokensTotal, 793},
-		"DecodeSecondsTotal": {metrics.DecodeSecondsTotal, 40},
+		"KVCacheUtilization":         {metrics.KVCacheUtilization, 0.25},
+		"KVCapacityTokens":           {metrics.KVCapacityTokens, 3200},
+		"RunningRequests":            {metrics.RunningRequests, 3},
+		"WaitingRequests":            {metrics.WaitingRequests, 1},
+		"AvgTTFTSeconds":             {metrics.AvgTTFTSeconds, 0.3},
+		"P90TTFTSeconds":             {metrics.P90TTFTSeconds, 1.0},
+		"AvgITLSeconds":              {metrics.AvgITLSeconds, 0.02},
+		"DecodeTokensTotal":          {metrics.DecodeTokensTotal, 790},
+		"DecodeSecondsTotal":         {metrics.DecodeSecondsTotal, 40},
+		"PrefillSecondsTotal":        {metrics.PrefillSecondsTotal, 12},
+		"PrefillRequestsTotal":       {metrics.PrefillRequestsTotal, 8},
+		"PrefillComputedTokensTotal": {metrics.PrefillComputedTokensTotal, 3000},
 	} {
 		if gotWant.got == nil {
 			t.Errorf("%s is nil, want %v", name, gotWant.want)
 		} else if *gotWant.got != gotWant.want {
 			t.Errorf("%s = %v, want %v", name, *gotWant.got, gotWant.want)
 		}
+	}
+	if metrics.P90ITLSeconds == nil {
+		t.Error("P90ITLSeconds is nil, want the per-output-token quantile")
 	}
 	if metrics.TTFTHistogram == nil {
 		t.Fatal("TTFTHistogram is nil, want the reported histogram")
@@ -199,11 +217,40 @@ trtllm_request_decode_time_seconds_sum 40
 	if len(metrics.TTFTHistogram.Buckets) != 2 || metrics.TTFTHistogram.Buckets[0].Le != 0.5 || metrics.TTFTHistogram.Buckets[0].Count != 5 || metrics.TTFTHistogram.Buckets[1].Le != 1 || metrics.TTFTHistogram.Buckets[1].Count != 9 {
 		t.Errorf("TTFTHistogram buckets = %+v, want [{Le:0.5 Count:5} {Le:1 Count:9}]", metrics.TTFTHistogram.Buckets)
 	}
-	if metrics.ITLHistogram != nil || metrics.AvgITLSeconds != nil || metrics.P90ITLSeconds != nil || metrics.PreemptionsTotal != nil {
-		t.Errorf("unsupported ITL/preemption metrics must stay nil: %+v", metrics)
+	if metrics.ITLHistogram == nil {
+		t.Fatal("ITLHistogram is nil, want the per-output-token histogram")
 	}
-	if metrics.PrefillComputedTokensTotal != nil || metrics.PrefillSecondsTotal != nil || metrics.PrefillRequestsTotal != nil {
-		t.Errorf("unsupported prefill metrics must stay nil: %+v", metrics)
+	if metrics.ITLHistogram.Sum != 1.2 || metrics.ITLHistogram.Count != 60 {
+		t.Errorf("ITLHistogram sum/count = %v/%d, want 1.2/60", metrics.ITLHistogram.Sum, metrics.ITLHistogram.Count)
+	}
+	if len(metrics.FinishReasonCounts) != 2 || metrics.FinishReasonCounts["stop"] != 6 || metrics.FinishReasonCounts["length"] != 2 {
+		t.Errorf("FinishReasonCounts = %v, want stop 6 and length 2", metrics.FinishReasonCounts)
+	}
+	if metrics.PreemptionsTotal != nil {
+		t.Errorf("unsupported preemption metric must stay nil: %+v", metrics)
+	}
+}
+
+// TestTRTLLM_ScrapeMetrics_SingleTokenAnswers: trtllm skips the decode-time
+// observation when a request produces nothing after the first token, so the
+// decode-token figure must come from the TTFT count (one first token per
+// request), not the decode-time count — ten single-token requests generate
+// ten tokens, zero of them decode tokens.
+func TestTRTLLM_ScrapeMetrics_SingleTokenAnswers(t *testing.T) {
+	e := &agent.TRTLLMEngine{}
+	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `trtllm_generation_tokens_total 10
+trtllm_time_to_first_token_seconds_count 10
+trtllm_request_decode_time_seconds_count 0
+`)
+	})
+
+	metrics, err := e.ScrapeMetrics(context.Background(), url, client)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if metrics.DecodeTokensTotal == nil || *metrics.DecodeTokensTotal != 0 {
+		t.Errorf("DecodeTokensTotal = %v, want 0 for max_tokens: 1 answers", metrics.DecodeTokensTotal)
 	}
 }
 
@@ -288,8 +335,8 @@ func TestTRTLLM_ScrapeMetrics_DecodeTokensTotalRequiresBothCounters(t *testing.T
 		name    string
 		metrics string
 	}{
-		{name: "missing generation total", metrics: "trtllm_request_decode_time_seconds_count 7\n"},
-		{name: "missing decode request count", metrics: "trtllm_generation_tokens_total 800\n"},
+		{name: "missing generation total", metrics: "trtllm_time_to_first_token_seconds_count 7\n"},
+		{name: "missing first-token count", metrics: "trtllm_generation_tokens_total 800\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := &agent.TRTLLMEngine{}
@@ -311,7 +358,7 @@ func TestTRTLLM_ScrapeMetrics_DecodeTokensTotalRequiresBothCounters(t *testing.T
 func TestTRTLLM_ScrapeMetrics_DecodeTokensTotalClampsAtZero(t *testing.T) {
 	e := &agent.TRTLLMEngine{}
 	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
-		io.WriteString(w, "trtllm_generation_tokens_total 3\ntrtllm_request_decode_time_seconds_count 5\n")
+		io.WriteString(w, "trtllm_generation_tokens_total 3\ntrtllm_time_to_first_token_seconds_count 5\n")
 	})
 
 	metrics, err := e.ScrapeMetrics(context.Background(), url, client)
@@ -320,6 +367,32 @@ func TestTRTLLM_ScrapeMetrics_DecodeTokensTotalClampsAtZero(t *testing.T) {
 	}
 	if metrics.DecodeTokensTotal == nil || *metrics.DecodeTokensTotal != 0 {
 		t.Errorf("DecodeTokensTotal = %v, want 0", metrics.DecodeTokensTotal)
+	}
+}
+
+// TestTRTLLM_ScrapeMetrics_MultiRankKV: an attention-data-parallel server
+// reports one KV series per rank; capacity is the sum over the ranks and
+// utilization the max (the binding rank is the busiest one).
+func TestTRTLLM_ScrapeMetrics_MultiRankKV(t *testing.T) {
+	e := &agent.TRTLLMEngine{}
+	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `trtllm_kv_cache_utilization{dp_rank="0"} 0.2
+trtllm_kv_cache_utilization{dp_rank="1"} 0.9
+trtllm_kv_cache_max_blocks{dp_rank="0"} 100
+trtllm_kv_cache_max_blocks{dp_rank="1"} 100
+trtllm_kv_cache_tokens_per_block 32
+`)
+	})
+
+	metrics, err := e.ScrapeMetrics(context.Background(), url, client)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if metrics.KVCacheUtilization == nil || *metrics.KVCacheUtilization != 0.9 {
+		t.Errorf("KVCacheUtilization = %v, want 0.9 (max across ranks)", metrics.KVCacheUtilization)
+	}
+	if metrics.KVCapacityTokens == nil || *metrics.KVCapacityTokens != 6400 {
+		t.Errorf("KVCapacityTokens = %v, want 6400 (sum across ranks)", metrics.KVCapacityTokens)
 	}
 }
 
