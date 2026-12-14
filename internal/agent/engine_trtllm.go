@@ -16,17 +16,23 @@ import (
 // TRTLLMEngine implements Engine for TensorRT-LLM inference servers
 // (trtllm-serve 1.3.0 or newer).
 //
-// Routing metrics come from the /prometheus/metrics endpoint, which only
-// carries the queue and KV gauges when the server runs with BOTH
-// return_perf_metrics: true and enable_iter_perf_stats: true: in 1.3.0 the
-// trtllm_num_requests_* and trtllm_kv_cache_* series are set by the
-// iteration-stats loop, which runs only when enable_iter_perf_stats is on
-// (default false). Its own /metrics endpoint exposes iteration statistics
+// Routing metrics come from the /prometheus/metrics endpoint. In 1.3.0 the
+// endpoint itself is served only when return_perf_metrics is true (it
+// returns 404 otherwise), and it only carries the queue and KV gauges when
+// the server runs with BOTH return_perf_metrics: true and
+// enable_iter_perf_stats: true: the trtllm_num_requests_* and
+// trtllm_kv_cache_* series are set by the iteration-stats loop, which runs
+// only when enable_iter_perf_stats is on (default false). Its own /metrics
+// endpoint exposes iteration statistics
 // cleared on read and is never polled. It exposes no chat-template tokenize
 // endpoint.
 type TRTLLMEngine struct {
 	metricsWarningOnce sync.Once
 	metricsWarned      bool // set together with metricsWarningOnce; read by tests
+	// finishReasonSeedOnce seeds the known finish reasons at 0 on the first
+	// scrape that carries no trtllm_request_success_total series (see
+	// ScrapeMetrics).
+	finishReasonSeedOnce sync.Once
 }
 
 func (e *TRTLLMEngine) Name() string { return "trtllm" }
@@ -116,9 +122,10 @@ func (e *TRTLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 	if resp.StatusCode != http.StatusOK {
 		err = fmt.Errorf("trtllm ScrapeMetrics: /prometheus/metrics returned HTTP %d", resp.StatusCode)
 		if resp.StatusCode == http.StatusNotFound {
-			// A 404 means the metrics endpoint itself is missing — an older
-			// trtllm-serve or a build without the Prometheus exporter. Warn
-			// once; transport errors above must not spend this warning.
+			// A 404 means the endpoint itself is not served: on trtllm-serve
+			// 1.3.0, /prometheus/metrics exists only when return_perf_metrics
+			// is enabled — a config problem, not an older build. Warn once;
+			// transport errors above must not spend this warning.
 			e.warnMetricsUnavailable(err)
 		}
 		return nil, err
@@ -141,13 +148,17 @@ func (e *TRTLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 	// Agent.scrapeEngineMetrics (see agentInFlightEngine); both trtllm figures
 	// refresh only when a request completes, so they lag and stay advisory.
 	m.RunningRequests = metricVal(scalars, "trtllm_num_requests_running")
-	m.WaitingRequests = metricVal(scalars, "trtllm_num_requests_waiting")
+	// Waiting and decode time are summed across every reported series like the
+	// KV figures: a data-parallel deployment exposes one series per rank, and
+	// the first-occurrence scalar map would count a single rank's share.
+	m.WaitingRequests = metricSum(sums, "trtllm_num_requests_waiting")
 
 	const ttftName = "trtllm_time_to_first_token_seconds"
+	ttftPts := mergeBucketVariants(buckets[ttftName])
 	m.AvgTTFTSeconds = histogramAvg(sums, ttftName+"_sum", ttftName+"_count")
-	m.P90TTFTSeconds = histogramQuantile(buckets[ttftName], 0.9)
+	m.P90TTFTSeconds = histogramQuantile(ttftPts, 0.9)
 	m.TTFTHistogram = bucketsToSnapshot(
-		buckets[ttftName],
+		ttftPts,
 		metricSum(sums, ttftName+"_sum"),
 		metricSum(sums, ttftName+"_count"),
 	)
@@ -166,14 +177,23 @@ func (e *TRTLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 			m.DecodeTokensTotal = &decodeTokens
 		}
 	}
-	m.DecodeSecondsTotal = metricVal(scalars, "trtllm_request_decode_time_seconds_sum")
+	m.DecodeSecondsTotal = metricSum(sums, "trtllm_request_decode_time_seconds_sum")
 
-	// Inter-token latency: trtllm's per-output-token time.
+	// Inter-token latency: trtllm's per-output-token time. Unlike vLLM's and
+	// SGLang's inter_token_latency_seconds, which observe one sample per
+	// generated token, trtllm_time_per_output_token_seconds gets one
+	// observation per request — that request's mean time per output token
+	// (measured on 1.3.0: 5 observations for 95 decode tokens). The histogram's
+	// _count therefore counts requests and its average is request-weighted,
+	// so a fleet quantile computed across engines mixes two different
+	// distributions. The figures are shipped as-is; changing the semantics
+	// silently would skew comparisons the other way.
 	const itlName = "trtllm_time_per_output_token_seconds"
+	itlPts := mergeBucketVariants(buckets[itlName])
 	m.AvgITLSeconds = histogramAvg(sums, itlName+"_sum", itlName+"_count")
-	m.P90ITLSeconds = histogramQuantile(buckets[itlName], 0.9)
+	m.P90ITLSeconds = histogramQuantile(itlPts, 0.9)
 	m.ITLHistogram = bucketsToSnapshot(
-		buckets[itlName],
+		itlPts,
 		metricSum(sums, itlName+"_sum"),
 		metricSum(sums, itlName+"_count"),
 	)
@@ -196,8 +216,20 @@ func (e *TRTLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 
 	// Finish-reason breakdown: parsePrometheusTextFull captures
 	// trtllm_request_success_total{finished_reason=...} like vLLM's.
+	//
+	// trtllm creates the series only after the first request completes, so a
+	// freshly started server scrapes with no finish-reason map at all. Seed
+	// the known reasons at 0 once — on the first scrape without the series —
+	// so the router's engineFinishReasonTracker records a 0/0 baseline
+	// instead of taking the engine's first non-empty map as its baseline,
+	// which would drop every request counted before that scrape (measured
+	// live: router 68 vs engine 76).
 	if len(finishReasons) > 0 {
 		m.FinishReasonCounts = finishReasons
+	} else {
+		e.finishReasonSeedOnce.Do(func() {
+			m.FinishReasonCounts = map[string]uint64{"stop": 0, "length": 0}
+		})
 	}
 
 	// A successful scrape (HTTP 200, parsed metrics) that carries neither KV
@@ -215,7 +247,7 @@ func (e *TRTLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 func (e *TRTLLMEngine) warnMetricsUnavailable(err error) {
 	e.metricsWarningOnce.Do(func() {
 		e.metricsWarned = true
-		log.Warnf("TensorRT-LLM: the agent cannot read routing metrics (trtllm-serve 1.3.0+ required): %v", err)
+		log.Warnf("TensorRT-LLM: the agent cannot read routing metrics: set return_perf_metrics: true and enable_iter_perf_stats: true in the trtllm-serve config (trtllm-serve 1.3.0 or later): %v", err)
 	})
 }
 

@@ -372,7 +372,9 @@ func TestTRTLLM_ScrapeMetrics_DecodeTokensTotalClampsAtZero(t *testing.T) {
 
 // TestTRTLLM_ScrapeMetrics_MultiRankKV: an attention-data-parallel server
 // reports one KV series per rank; capacity is the sum over the ranks and
-// utilization the max (the binding rank is the busiest one).
+// utilization the max (the binding rank is the busiest one). Waiting and
+// decode-time reads are summed over the ranks too — the first-occurrence
+// scalar map would count one rank's share only.
 func TestTRTLLM_ScrapeMetrics_MultiRankKV(t *testing.T) {
 	e := &agent.TRTLLMEngine{}
 	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -381,6 +383,10 @@ trtllm_kv_cache_utilization{dp_rank="1"} 0.9
 trtllm_kv_cache_max_blocks{dp_rank="0"} 100
 trtllm_kv_cache_max_blocks{dp_rank="1"} 100
 trtllm_kv_cache_tokens_per_block 32
+trtllm_num_requests_waiting{dp_rank="0"} 2
+trtllm_num_requests_waiting{dp_rank="1"} 3
+trtllm_request_decode_time_seconds_sum{dp_rank="0"} 10
+trtllm_request_decode_time_seconds_sum{dp_rank="1"} 15
 `)
 	})
 
@@ -393,6 +399,12 @@ trtllm_kv_cache_tokens_per_block 32
 	}
 	if metrics.KVCapacityTokens == nil || *metrics.KVCapacityTokens != 6400 {
 		t.Errorf("KVCapacityTokens = %v, want 6400 (sum across ranks)", metrics.KVCapacityTokens)
+	}
+	if metrics.WaitingRequests == nil || *metrics.WaitingRequests != 5 {
+		t.Errorf("WaitingRequests = %v, want 5 (sum across ranks)", metrics.WaitingRequests)
+	}
+	if metrics.DecodeSecondsTotal == nil || *metrics.DecodeSecondsTotal != 25 {
+		t.Errorf("DecodeSecondsTotal = %v, want 25 (sum across ranks)", metrics.DecodeSecondsTotal)
 	}
 }
 
@@ -421,5 +433,51 @@ func TestTRTLLM_ScrapeMetrics_Non200(t *testing.T) {
 
 	if _, err := e.ScrapeMetrics(context.Background(), url, client); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Errorf("ScrapeMetrics error = %v, want error mentioning HTTP 404", err)
+	}
+}
+
+// TestTRTLLM_ScrapeMetrics_SeedsFinishReasons: trtllm creates
+// trtllm_request_success_total{finished_reason} only after the first request
+// completes, so the router's finish-reason tracker would otherwise take the
+// engine's first non-empty map as its baseline and drop every request counted
+// up to that scrape (live: router 68 vs engine 76). The first scrape without
+// the series seeds the known reasons at 0, so the tracker's baseline is 0/0
+// and the first real counts arrive as a delta. Scrapes without the series
+// after the first send nothing, so they cannot fake a counter reset.
+func TestTRTLLM_ScrapeMetrics_SeedsFinishReasons(t *testing.T) {
+	e := &agent.TRTLLMEngine{}
+	scrape := 0
+	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		scrape++
+		switch scrape {
+		case 1, 2:
+			io.WriteString(w, "trtllm_num_requests_running 1\n")
+		default:
+			io.WriteString(w, "trtllm_request_success_total{finished_reason=\"stop\"} 6\ntrtllm_request_success_total{finished_reason=\"length\"} 2\n")
+		}
+	})
+
+	first, err := e.ScrapeMetrics(context.Background(), url, client)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if len(first.FinishReasonCounts) != 2 || first.FinishReasonCounts["stop"] != 0 || first.FinishReasonCounts["length"] != 0 {
+		t.Errorf("first-scrape FinishReasonCounts = %v, want stop 0 and length 0", first.FinishReasonCounts)
+	}
+
+	second, err := e.ScrapeMetrics(context.Background(), url, client)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if second.FinishReasonCounts != nil {
+		t.Errorf("second scrape without the series = %v, want no map (seeding must not fake a counter reset)", second.FinishReasonCounts)
+	}
+
+	third, err := e.ScrapeMetrics(context.Background(), url, client)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if len(third.FinishReasonCounts) != 2 || third.FinishReasonCounts["stop"] != 6 || third.FinishReasonCounts["length"] != 2 {
+		t.Errorf("third-scrape FinishReasonCounts = %v, want stop 6 and length 2", third.FinishReasonCounts)
 	}
 }
