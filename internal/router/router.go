@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hivenet_router/internal/shared"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/api"
 	"hivenet_router/internal/auth"
+	"hivenet_router/internal/billing"
 	"hivenet_router/internal/cachesalt"
 	"hivenet_router/internal/config"
 	"hivenet_router/internal/domain"
@@ -211,6 +213,8 @@ type Router struct {
 	// shared publishes and applies limit usage across the routers of this
 	// site (nil unless --sync-store=valkey).
 	shared *shared.Store
+	// billing is the billing service client (nil = billing off).
+	billing *billing.Gate
 	// credits share the occupancy budgets (B2 global, B4 per key) across the
 	// routers of the site (nil unless --sync-store=valkey).
 	credits []*shared.Credits
@@ -600,6 +604,10 @@ func New(cfg *config.Config) (*Router, error) {
 		store.Close() //nolint:errcheck
 		return nil, err
 	}
+	if err := r.setupBilling(); err != nil {
+		store.Close() //nolint:errcheck
+		return nil, err
+	}
 	// Refresh tenant quota gauges whenever the dynamic key registry changes,
 	// so the Grafana $tenant_id variable picks up newly-pushed keys without
 	// waiting for the first request from each tenant.
@@ -871,6 +879,13 @@ func (r *Router) Close() error {
 		r.shared.Close()
 	}
 
+	// No request can reach an agent any more: give running requests a short
+	// grace to finish with their exact counts, close the rest as interrupted
+	// (not billed), drain the usage once; what is not acked stays in the spool.
+	if r.billing != nil {
+		r.billing.Close()
+	}
+
 	// 5. Flush the semantic decision log (nil-safe). The HTTP server is still
 	//    serving here; DecisionLog.Write is safe after Close and drops the record.
 	if err := r.decisionLog.Close(); err != nil {
@@ -988,6 +1003,9 @@ func (r *Router) startHTTPServer() {
 		RequireModelAllowlist: r.cfg.RequireModelAllowlist,
 		HideAgentIdentity:     r.cfg.HideAgentIdentity,
 	})
+	if r.billing != nil {
+		handlers.SetBilling(r.billing)
+	}
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
 	r.apiServer.Store(server)
 	if err := server.Start(); err != nil {
@@ -2348,6 +2366,55 @@ func (r *Router) healthMonitor(ctx context.Context) {
 			log.Infof("Active agents: %d", r.agents.Count())
 		}
 	}
+}
+
+// setupBilling connects the router to the billing service when
+// BillingMode is central-gate (internal/billing). Off otherwise.
+func (r *Router) setupBilling() error {
+	cfg := r.cfg
+	if cfg.BillingMode != config.BillingModeCentralGate {
+		return nil
+	}
+	id := cfg.RouterID
+	if id == "" {
+		h, err := os.Hostname()
+		if err != nil || h == "" {
+			return errors.New("billing needs --router-id (the hostname is not available)")
+		}
+		id = h
+	}
+	site := cfg.BillingSite
+	if site == "" {
+		site = cfg.SyncSite
+	}
+	if cfg.BillingInsecure {
+		log.Warn("Billing: HIVENET_ROUTER_BILLING_INSECURE is set: http:// service URLs accepted (tests only)")
+	}
+	if cfg.BillingTokenFile == "" {
+		if !cfg.BillingInsecure {
+			return errors.New("billing needs HIVENET_ROUTER_BILLING_TOKEN_FILE (the router's credential for the billing service); set HIVENET_ROUTER_BILLING_INSECURE only for tests")
+		}
+		log.Warn("Billing: no HIVENET_ROUTER_BILLING_TOKEN_FILE: calls to the billing service carry no credential")
+	}
+	g, err := billing.New(billing.Config{
+		URLs:          cfg.BillingURLs,
+		RouterID:      id,
+		Site:          site,
+		TokenFile:     cfg.BillingTokenFile,
+		CAFile:        cfg.BillingCAFile,
+		AllowInsecure: cfg.BillingInsecure,
+		SpoolDir:      cfg.BillingSpoolDir,
+		TTLAllowed:    cfg.BillingTTL,
+		StaleCeiling:  cfg.BillingStaleCeiling,
+	})
+	if err != nil {
+		return err
+	}
+	r.metrics.Register(g.Collectors()...)
+	g.Start()
+	r.billing = g
+	log.Infof("Billing on: %d service URL(s), router %s, spool %q", len(cfg.BillingURLs), id, cfg.BillingSpoolDir)
+	return nil
 }
 
 // setupShared connects the rate and daily limiters to the other routers of
