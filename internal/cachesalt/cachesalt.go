@@ -118,8 +118,9 @@ func DefaultCapabilities() Capabilities {
 		},
 		// trtllm-serve accepts cache_salt on chat completions from 1.3.0 and
 		// isolates its prefix cache by it (same prompt under one salt reuses,
-		// across salts it does not). It serves no Anthropic /v1/messages
-		// endpoint, so that path stays a gap.
+		// across salts it does not). It also serves Anthropic /v1/messages
+		// (1.3.0 answers 200, directly and through the router), but ignores
+		// cache_salt there, so that path stays a gap.
 		"trtllm": {
 			"/v1/chat/completions": {Action: Salt, Since: "1.3.0"},
 		},
