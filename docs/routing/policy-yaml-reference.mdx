@@ -117,7 +117,7 @@ effective token budget = floor(HIVENET_ROUTER_ADMIT_FRACTION
 effective request backstop = max_inflight × healthy_replicas
 ```
 
-When `admit_budget_tokens` is `0`, the token budget is `floor(HIVENET_ROUTER_ADMIT_FRACTION × summed KV capacity of the healthy replicas)`. vLLM and SGLang agents report KV capacity; set `HIVENET_ROUTER_ADMIT_FROM_ENGINE_KV=false` to ignore it. Other engines do not report it. A model with no token budget and no `max_inflight` gets `HIVENET_ROUTER_DEFAULT_MAX_INFLIGHT_PER_REPLICA` (default `8`) requests in flight per healthy replica; `0` disables that default.
+When `admit_budget_tokens` is `0`, the token budget is `floor(HIVENET_ROUTER_ADMIT_FRACTION × summed KV capacity of the healthy replicas)`. vLLM, SGLang, and TensorRT-LLM agents report KV capacity; set `HIVENET_ROUTER_ADMIT_FROM_ENGINE_KV=false` to ignore it. Other engines do not report it. A model with no token budget and no `max_inflight` gets `HIVENET_ROUTER_DEFAULT_MAX_INFLIGHT_PER_REPLICA` (default `8`) requests in flight per healthy replica; `0` disables that default.
 
 With several routers sharing `--sync-store=valkey`, each router admits against occupancy credits held from a site-wide pool. Credits are redistributed as demand changes; normal admission does not divide the budget statically by the number of live routers. If the store is unreachable, each router uses only the credits it already holds, capped at its share, and obtains no more until the store responds. See [Occupancy credits](/deploy/multiple-routers#occupancy-credits) and [store-outage behavior](/deploy/multiple-routers#when-the-store-is-unreachable).
 
