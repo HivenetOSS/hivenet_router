@@ -2,18 +2,22 @@
 // SPDX-FileCopyrightText: Copyright 2026 Hive Computing Services SA
 
 // Package agent_test — NIMEngine tests against an httptest backend. NIMEngine
-// detects the profile (vLLM: /version, SGLang: /server_info) and delegates to
-// that engine, so the tests pin the detection, the delegation and the NIM
-// paths (/v1/health/ready, /v1/metrics, /v1/version).
+// detects the profile from the signals the NIM proxy serves — GET /version
+// answers only on the vLLM profile, otherwise the engine-prefixed series on
+// /v1/metrics name it (the proxy 404s /server_info on every profile) — and
+// delegates to that engine, so the tests pin the detection, the delegation
+// and the NIM paths (/v1/health/ready, /v1/metrics, /v1/version).
 package agent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -41,20 +45,106 @@ func nimVLLMBackend(t *testing.T, h http.HandlerFunc) (string, *http.Client) {
 	})
 }
 
-// nimSGLangBackend serves a NIM container backed by the SGLang profile:
-// /version is a 404 and /server_info answers.
+// nimSGLangBackend serves a NIM container backed by the SGLang profile, as
+// the proxy actually behaves: /version is a 404, /v1/metrics carries sglang:
+// series (the detection signal), and /server_info is not exposed. The probe
+// requests are passed to h first (the /version one through a throwaway
+// recorder) so request trackers see them.
 func nimSGLangBackend(t *testing.T, h http.HandlerFunc) (string, *http.Client) {
 	t.Helper()
 	return vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if h != nil && r.URL.Path == "/version" {
+			h(httptest.NewRecorder(), r)
+		}
 		switch r.URL.Path {
 		case "/version":
 			http.NotFound(w, r)
-		case "/server_info":
-			io.WriteString(w, `{"version":"0.5.11"}`) //nolint:errcheck
+		case "/v1/metrics":
+			if h != nil {
+				h(w, r)
+			}
+			io.WriteString(w, nimSGLangMetricsFixture) //nolint:errcheck
 		default:
 			if h != nil {
 				h(w, r)
 			}
+		}
+	})
+}
+
+// nimProfileOf reports the profile NIMEngine resolved, through the only
+// observable difference in agent-relevant behavior: a dead backend makes the
+// delegated discovery name the engine.
+func nimProfileOf(t *testing.T, e *agent.NIMEngine, cl *http.Client) string {
+	t.Helper()
+	_, err := e.DiscoverModels(context.Background(), "http://127.0.0.1:1", cl)
+	if err == nil {
+		t.Fatal("DiscoverModels on a dead backend = nil error, want the engine's error")
+	}
+	switch {
+	case strings.Contains(err.Error(), "SGLang"):
+		return "sglang"
+	case strings.Contains(err.Error(), "vLLM"):
+		return "vllm"
+	default:
+		t.Fatalf("DiscoverModels on a dead backend = %v, want an engine-named error", err)
+		return ""
+	}
+}
+
+// TestNIM_ProfileDetection pins profile detection against the signals the NIM
+// proxy actually serves (verified on NIM 2.1.7): GET /version answers with a
+// version only on the vLLM profile; otherwise the first engine-prefixed
+// sample on /v1/metrics names the profile; with neither signal the vLLM
+// profile is assumed and logged once. /server_info is never used — the proxy
+// 404s it on every profile, so probing it would loop the agent forever.
+func TestNIM_ProfileDetection(t *testing.T) {
+	t.Run("version answers, vLLM profile", func(t *testing.T) {
+		var gets []string
+		_, cl := nimVLLMBackend(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				gets = append(gets, r.URL.Path)
+			}
+		})
+		if got := nimProfileOf(t, &agent.NIMEngine{}, cl); got != "vllm" {
+			t.Errorf("profile = %q, want vllm", got)
+		}
+		if got := strings.Join(gets, " "); strings.Contains(got, "/server_info") {
+			t.Errorf("detection requested /server_info: %v", gets)
+		}
+	})
+	t.Run("version 404 with an sglang sample, SGLang profile", func(t *testing.T) {
+		var gets []string
+		_, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				gets = append(gets, r.URL.Path)
+			}
+		})
+		if got := nimProfileOf(t, &agent.NIMEngine{}, cl); got != "sglang" {
+			t.Errorf("profile = %q, want sglang", got)
+		}
+		if got := strings.Join(gets, " "); strings.Contains(got, "/server_info") {
+			t.Errorf("detection requested /server_info: %v", gets)
+		}
+		if got := strings.Join(gets, " "); !strings.Contains(got, "/v1/metrics") {
+			t.Errorf("detection never scanned /v1/metrics: %v", gets)
+		}
+	})
+	t.Run("no signal, vLLM assumed", func(t *testing.T) {
+		url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/metrics" {
+				io.WriteString(w, "# HELP python_gc_objects_collected_total GC\npython_gc_objects_collected_total{generation=\"0\"} 1\ngo_goroutines 42\n") //nolint:errcheck
+			} else if r.URL.Path != "/v1/health/ready" {
+				http.NotFound(w, r)
+			}
+		})
+		e := &agent.NIMEngine{}
+		// Detection does not fail: the agent registers as the vLLM profile.
+		if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+			t.Fatalf("WaitForReady with no detection signal: %v", err)
+		}
+		if got := nimProfileOf(t, e, cl); got != "vllm" {
+			t.Errorf("profile = %q, want vllm (assumed)", got)
 		}
 	})
 }
@@ -72,7 +162,7 @@ func TestNIM_NameReadyAndDiscovery(t *testing.T) {
 		case "/v1/health/ready":
 			w.WriteHeader(http.StatusOK)
 		case "/v1/models":
-			io.WriteString(w, `{"data":[{"id":"nvidia/model-a"},{"id":"nvidia/model-b"}]}`)
+			io.WriteString(w, `{"data":[{"id":"nvidia/model-a"},{"id":"nvidia/model-b"}]}`) //nolint:errcheck
 		}
 	})
 
@@ -125,8 +215,9 @@ func TestNIM_NameReadyAndDiscovery(t *testing.T) {
 	}
 }
 
-// TestNIM_WaitForReady_SGLangProfile pins that a container serving
-// /server_info (and no /version) is detected as the SGLang profile.
+// TestNIM_WaitForReady_SGLangProfile pins that a container whose proxy serves
+// no /version but sglang: series on /v1/metrics is detected as the SGLang
+// profile.
 func TestNIM_WaitForReady_SGLangProfile(t *testing.T) {
 	e := &agent.NIMEngine{}
 	url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
@@ -144,30 +235,16 @@ func TestNIM_WaitForReady_SGLangProfile(t *testing.T) {
 	}
 }
 
-// TestNIM_WaitForReady_UnknownProfile pins the clear error when neither
-// profile probe identifies the backend.
-func TestNIM_WaitForReady_UnknownProfile(t *testing.T) {
-	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/health/ready" {
-			w.WriteHeader(http.StatusOK)
-		} else {
-			http.NotFound(w, r)
-		}
-	})
-	err := (&agent.NIMEngine{}).WaitForReady(context.Background(), url, cl)
-	if err == nil || !strings.Contains(err.Error(), "cannot identify the NIM profile") {
-		t.Errorf("WaitForReady = %v, want a cannot-identify-the-profile error", err)
-	}
-}
-
 // TestNIM_EngineVersion pins that the engine version comes from the engine
 // endpoint, not the NIM release: the router's cache-salt gates compare
-// against engine versions. The NIM release is only logged.
+// against engine versions. The NIM release is only logged. The SGLang profile
+// reports no engine version through the NIM proxy (/server_info is not
+// exposed): an unknown version, without error.
 func TestNIM_EngineVersion(t *testing.T) {
 	t.Run("vllm profile", func(t *testing.T) {
 		url, cl := nimVLLMBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/version" {
-				io.WriteString(w, `{"release":"2.1.7","openapi_spec":"..."}`)
+				io.WriteString(w, `{"release":"2.1.7","openapi_spec":"..."}`) //nolint:errcheck
 			}
 		})
 		got, err := (&agent.NIMEngine{}).EngineVersion(context.Background(), url, cl)
@@ -178,26 +255,74 @@ func TestNIM_EngineVersion(t *testing.T) {
 			t.Errorf("EngineVersion() = %q, want the vLLM version 0.9.2, not the NIM release 2.1.7", got)
 		}
 	})
-	t.Run("sglang profile", func(t *testing.T) {
-		url, cl := nimSGLangBackend(t, nil)
+	t.Run("sglang profile reports none", func(t *testing.T) {
+		var gets []string
+		url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				gets = append(gets, r.URL.Path)
+			}
+		})
 		got, err := (&agent.NIMEngine{}).EngineVersion(context.Background(), url, cl)
 		if err != nil {
 			t.Fatalf("EngineVersion: %v", err)
 		}
-		if got != "0.5.11" {
-			t.Errorf("EngineVersion() = %q, want the SGLang version 0.5.11", got)
+		if got != "" {
+			t.Errorf("EngineVersion() = %q, want an unknown (empty) version — the proxy exposes no /server_info", got)
+		}
+		if joined := strings.Join(gets, " "); strings.Contains(joined, "/server_info") {
+			t.Errorf("EngineVersion requested /server_info: %v", gets)
 		}
 	})
 }
 
-// nimVLLMMetricsFixture mirrors the canned vLLM /metrics payload from
-// engine_vllm_test.go so the NIM scrape can assert the same parsed values.
-const nimVLLMMetricsFixture = `# HELP vllm:kv_cache_usage_perc KV cache
-vllm:cache_config_info{model="m",kv_cache_size_tokens="3200"} 1
-vllm:kv_cache_usage_perc 0.42
+// nimVLLMMetricsFixture reproduces the ordering a real vLLM /v1/metrics body
+// has (verified on NIM 2.1.7): leading # HELP/# TYPE comments, python_gc_*
+// and go_* series first, the first vllm: sample only around line 39.
+const nimVLLMMetricsFixture = `# HELP python_gc_objects_collected_total Objects collected during GC
+# TYPE python_gc_objects_collected_total counter
+python_gc_objects_collected_total{generation="0"} 226
+python_gc_objects_collected_total{generation="1"} 41
+python_gc_objects_collected_total{generation="2"} 8
+# HELP python_gc_uncollectable_objects Objects uncollectable during GC
+# TYPE python_gc_uncollectable_objects counter
+python_gc_uncollectable_objects{generation="0"} 0
+python_gc_uncollectable_objects{generation="1"} 3
+python_gc_uncollectable_objects{generation="2"} 0
+# HELP go_goroutines Number of goroutines
+# TYPE go_goroutines gauge
+go_goroutines 128
+# HELP go_info Information about the Go environment
+# TYPE go_info gauge
+go_info{version="go1.24.1"} 1
+# HELP go_threads Number of OS threads created
+# TYPE go_threads gauge
+go_threads 31
+# HELP go_gc_duration_seconds A summary of the pause duration of garbage collection cycles
+# TYPE go_gc_duration_seconds summary
+go_gc_duration_seconds{quantile="0"} 0
+go_gc_duration_seconds{quantile="0.25"} 0
+go_gc_duration_seconds{quantile="0.5"} 0
+go_gc_duration_seconds{quantile="0.75"} 0
+go_gc_duration_seconds{quantile="1"} 0
+go_gc_duration_seconds_sum 3.45
+go_gc_duration_seconds_count 200
+# HELP python_info Python platform information
+# TYPE python_info gauge
+python_info{implementation="CPython",major="3",minor="12",patchlevel="3"} 1
+# HELP process_start_time_seconds Start time of the process
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1.735e+09
+# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use
+go_memstats_alloc_bytes 1.5e+09
+# HELP vllm:num_requests_running Number of requests currently running
+# TYPE vllm:num_requests_running gauge
 vllm:num_requests_running 3
 vllm:num_requests_waiting 1
+vllm:kv_cache_usage_perc 0.42
 vllm:num_preemptions_total 7
+vllm:cache_config_info{model_name="meta/llama-3.1-8b-instruct",kv_cache_size_tokens="3200"} 1
+# HELP vllm:time_to_first_token_seconds Time to first token
+# TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_bucket{le="0.1"} 0
 vllm:time_to_first_token_seconds_bucket{le="0.5"} 5
 vllm:time_to_first_token_seconds_bucket{le="1.0"} 10
@@ -206,9 +331,25 @@ vllm:time_to_first_token_seconds_sum 3.0
 vllm:time_to_first_token_seconds_count 10
 `
 
-// nimSGLangMetricsFixture carries the is_streaming-variant TTFT histogram
-// from engine_sglang_test.go: merged, le=0.5→3, le=1.0→7, sum 4.2, count 7.
-const nimSGLangMetricsFixture = `sglang:token_usage 0.5
+// nimSGLangMetricsFixture reproduces the same real ordering for the SGLang
+// profile (comments, python_gc_*, go_* first), with the is_streaming-variant
+// TTFT histogram from engine_sglang_test.go: merged, le=0.5→3, le=1.0→7, sum
+// 4.2, count 7; decode tokens 800−7 and decode seconds 9.8−4.2 = 5.6.
+const nimSGLangMetricsFixture = `# HELP python_gc_objects_collected_total Objects collected during GC
+# TYPE python_gc_objects_collected_total counter
+python_gc_objects_collected_total{generation="0"} 226
+# HELP go_goroutines Number of goroutines
+# TYPE go_goroutines gauge
+go_goroutines 96
+# HELP go_threads Number of OS threads created
+# TYPE go_threads gauge
+go_threads 24
+# HELP process_resident_memory_bytes Resident memory size
+# TYPE process_resident_memory_bytes gauge
+process_resident_memory_bytes 4.5e+09
+# HELP sglang:token_usage The fraction of the KV/token cache in use
+# TYPE sglang:token_usage gauge
+sglang:token_usage 0.5
 sglang:max_total_num_tokens 100000
 sglang:num_running_reqs 3
 sglang:num_queue_reqs 1
@@ -222,6 +363,8 @@ sglang:time_to_first_token_seconds_sum{is_streaming="true"} 2.4
 sglang:time_to_first_token_seconds_sum{is_streaming="false"} 1.8
 sglang:time_to_first_token_seconds_count{is_streaming="true"} 4
 sglang:time_to_first_token_seconds_count{is_streaming="false"} 3
+sglang:e2e_request_latency_seconds_sum{is_streaming="true"} 6.2
+sglang:e2e_request_latency_seconds_sum{is_streaming="false"} 3.6
 sglang:generation_tokens_total{is_streaming="true"} 500
 sglang:generation_tokens_total{is_streaming="false"} 300
 sglang:num_requests_total{is_streaming="true"} 4
@@ -229,12 +372,14 @@ sglang:num_requests_total{is_streaming="false"} 3
 `
 
 // TestNIM_ScrapeMetrics_VLLMProfile pins that a NIM container backed by the
-// vLLM profile yields the same BackendMetrics as the vLLM engine itself:
-// the scrape hits /v1/metrics and delegates to the vLLM parser.
+// vLLM profile yields the same BackendMetrics as the vLLM engine itself: the
+// scrape hits /v1/metrics and delegates to the vLLM parser. The fixture has
+// the real body ordering — the first vllm: sample sits behind python_gc_* and
+// go_* series, around line 39.
 func TestNIM_ScrapeMetrics_VLLMProfile(t *testing.T) {
 	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/metrics" {
-			io.WriteString(w, nimVLLMMetricsFixture)
+			io.WriteString(w, nimVLLMMetricsFixture) //nolint:errcheck
 		}
 	})
 
@@ -271,11 +416,11 @@ func TestNIM_ScrapeMetrics_VLLMProfile(t *testing.T) {
 
 // TestNIM_ScrapeMetrics_SGLangProfile pins that the SGLang profile's metrics
 // are parsed too, with the is_streaming variants merged like the SGLang
-// engine does.
+// engine does, despite the real body ordering (python_gc_* and go_* first).
 func TestNIM_ScrapeMetrics_SGLangProfile(t *testing.T) {
 	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/metrics" {
-			io.WriteString(w, nimSGLangMetricsFixture)
+			io.WriteString(w, nimSGLangMetricsFixture) //nolint:errcheck
 		}
 	})
 
@@ -294,6 +439,7 @@ func TestNIM_ScrapeMetrics_SGLangProfile(t *testing.T) {
 		}
 	}
 	assertF("KVCacheUtilization", m.KVCacheUtilization, 0.5)
+	assertF("KVCapacityTokens", m.KVCapacityTokens, 100000)
 	assertF("RunningRequests", m.RunningRequests, 3)
 	assertF("WaitingRequests", m.WaitingRequests, 1)
 	// Merged TTFT average = (2.4+1.8)/(4+3) = 0.6.
@@ -305,6 +451,93 @@ func TestNIM_ScrapeMetrics_SGLangProfile(t *testing.T) {
 	if m.DecodeTokensTotal == nil || *m.DecodeTokensTotal != 793 {
 		t.Errorf("DecodeTokensTotal = %v, want 793", m.DecodeTokensTotal)
 	}
+	// Decode seconds = e2e (9.8) − TTFT (4.2).
+	if m.DecodeSecondsTotal == nil || *m.DecodeSecondsTotal != 5.6 {
+		t.Errorf("DecodeSecondsTotal = %v, want 5.6", m.DecodeSecondsTotal)
+	}
+}
+
+// TestNIM_ScrapeMetrics_MatchesEngineParser pins usage equality: for the same
+// metrics body, the NIM scrape's BackendMetrics equals the delegate engine's
+// own parse, so NIM's figures are the figures the engine would report.
+func TestNIM_ScrapeMetrics_MatchesEngineParser(t *testing.T) {
+	t.Run("vllm profile", func(t *testing.T) {
+		url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, nimVLLMMetricsFixture) //nolint:errcheck
+		})
+		nim, err := (&agent.NIMEngine{}).ScrapeMetrics(context.Background(), url, cl)
+		if err != nil {
+			t.Fatalf("NIM ScrapeMetrics: %v", err)
+		}
+		eng, err := (&agent.VLLMEngine{}).ScrapeMetrics(context.Background(), url, cl)
+		if err != nil {
+			t.Fatalf("vLLM ScrapeMetrics: %v", err)
+		}
+		if !reflect.DeepEqual(nim, eng) {
+			t.Errorf("NIM parse != vLLM parse:\nnim  = %+v\nvllm = %+v", nim, eng)
+		}
+	})
+	t.Run("sglang profile", func(t *testing.T) {
+		url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, nimSGLangMetricsFixture) //nolint:errcheck
+		})
+		nim, err := (&agent.NIMEngine{}).ScrapeMetrics(context.Background(), url, cl)
+		if err != nil {
+			t.Fatalf("NIM ScrapeMetrics: %v", err)
+		}
+		eng, err := (&agent.SGLangEngine{}).ScrapeMetrics(context.Background(), url, cl)
+		if err != nil {
+			t.Fatalf("SGLang ScrapeMetrics: %v", err)
+		}
+		if !reflect.DeepEqual(nim, eng) {
+			t.Errorf("NIM parse != SGLang parse:\nnim    = %+v\nsglang = %+v", nim, eng)
+		}
+	})
+}
+
+// TestNIM_ScrapeMetrics_SGLangDecodeSecondsHeld pins that the SGLang
+// profile's decode-seconds counter keeps SGLangEngine's monotonic floor. The
+// figure feeds the router's latency model, so a drop between scrapes —
+// SGLang observes a request's TTFT at its first token but its e2e latency
+// only when it finishes — would distort routing.
+func TestNIM_ScrapeMetrics_SGLangDecodeSecondsHeld(t *testing.T) {
+	body := "sglang:generation_tokens_total 1000\n" +
+		"sglang:num_requests_total 10\n" +
+		"sglang:e2e_request_latency_seconds_sum 20\n" +
+		"sglang:time_to_first_token_seconds_sum 1\n"
+	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			http.NotFound(w, r)
+		case "/v1/metrics":
+			io.WriteString(w, body) //nolint:errcheck
+		}
+	})
+	e := &agent.NIMEngine{}
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady: %v", err)
+	}
+	scrape := func() float64 {
+		t.Helper()
+		m, err := e.ScrapeMetrics(context.Background(), url, cl)
+		if err != nil || m == nil || m.DecodeSecondsTotal == nil {
+			t.Fatalf("ScrapeMetrics: m=%v err=%v", m, err)
+		}
+		return *m.DecodeSecondsTotal
+	}
+
+	if got := scrape(); got != 19 {
+		t.Fatalf("first scrape = %v, want 19", got)
+	}
+	// A request reached its first token (TTFT +0.8), none finished: raw
+	// 20 − 1.8 = 18.2, held at 19 by the delegate's floor.
+	body = "sglang:generation_tokens_total 1000\n" +
+		"sglang:num_requests_total 10\n" +
+		"sglang:e2e_request_latency_seconds_sum 20\n" +
+		"sglang:time_to_first_token_seconds_sum 1.8\n"
+	if got := scrape(); got != 19 {
+		t.Errorf("after a first token = %v, want 19 (held, not 18.2)", got)
+	}
 }
 
 // TestNIM_ScrapeMetrics_UnknownProfile pins the no-data fallback: when the
@@ -313,7 +546,7 @@ func TestNIM_ScrapeMetrics_SGLangProfile(t *testing.T) {
 func TestNIM_ScrapeMetrics_UnknownProfile(t *testing.T) {
 	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/metrics" {
-			io.WriteString(w, "some_other_engine:requests 1\n")
+			io.WriteString(w, "some_other_engine:requests 1\n") //nolint:errcheck
 		}
 	})
 
@@ -331,7 +564,7 @@ func TestNIM_ScrapeMetrics_UnknownProfile(t *testing.T) {
 func TestNIM_ScrapeMetrics_CommentDoesNotDetectProfile(t *testing.T) {
 	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/metrics" {
-			io.WriteString(w, "# HELP something vllm:note example\n# TYPE something gauge\nsomething 1\n")
+			io.WriteString(w, "# HELP something vllm:note example\n# TYPE something gauge\nsomething 1\n") //nolint:errcheck
 		}
 	})
 
@@ -353,7 +586,7 @@ func TestNIM_ScrapeMetrics_RequestsNIMPath(t *testing.T) {
 		if r.Method == http.MethodGet {
 			gets = append(gets, r.URL.Path)
 		}
-		io.WriteString(w, nimVLLMMetricsFixture)
+		io.WriteString(w, nimVLLMMetricsFixture) //nolint:errcheck
 	})
 
 	if _, err := (&agent.NIMEngine{}).ScrapeMetrics(context.Background(), url, cl); err != nil {
@@ -377,6 +610,71 @@ func TestNIM_ScrapeMetrics_RequestsNIMPath(t *testing.T) {
 	}
 }
 
+// TestNIM_Tokenize_SGLangProfileProxyPath pins that the SGLang profile's
+// tokenization reaches the path the NIM proxy serves. The proxy 404s SGLang's
+// /v1/tokenize; its /tokenize takes messages and applies the chat template.
+// The handler records what it was asked and answers the way the real proxy
+// does.
+func TestNIM_Tokenize_SGLangProfileProxyPath(t *testing.T) {
+	e := &agent.NIMEngine{}
+	var posts []string
+	var sawV1Tokenize bool
+	url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			return
+		}
+		if r.URL.Path == "/v1/tokenize" {
+			sawV1Tokenize = true
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path != "/tokenize" {
+			return
+		}
+		posts = append(posts, r.URL.Path)
+		var req struct {
+			Model    string              `json:"model"`
+			Messages []map[string]string `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) == 0 {
+			http.Error(w, `{"error":"messages required"}`, http.StatusBadRequest)
+			return
+		}
+		// Chat template applied: one message renders two tokens, and each
+		// further message adds three (the message's own tokens plus the
+		// opening token the probe looks for).
+		switch len(req.Messages) {
+		case 1:
+			io.WriteString(w, `{"tokens":[5,6]}`) //nolint:errcheck
+		default:
+			io.WriteString(w, `{"tokens":[5,6,5,7,5,8]}`) //nolint:errcheck
+		}
+	})
+
+	// The profile resolves through the same backend (no /version), then the
+	// tokenization POSTs land on /tokenize.
+	toks, err := e.TokenizeChat(context.Background(), url, cl, "m", []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("TokenizeChat: %v", err)
+	}
+	if len(toks) != 2 || toks[0] != 5 || toks[1] != 6 {
+		t.Errorf("TokenizeChat = %v, want [5 6]", toks)
+	}
+	start, err := e.MessageStartToken(context.Background(), url, cl, "m")
+	if err != nil {
+		t.Fatalf("MessageStartToken: %v", err)
+	}
+	if start != 5 {
+		t.Errorf("MessageStartToken = %d, want 5", start)
+	}
+	if sawV1Tokenize {
+		t.Error("a tokenize request reached /v1/tokenize, which the NIM proxy 404s")
+	}
+	if len(posts) != 2 {
+		t.Errorf("POST /tokenize count = %d, want 2 (TokenizeChat, MessageStartToken)", len(posts))
+	}
+}
+
 // TestNIM_ForwardChat delegates to the backend and surfaces its BackendError.
 func TestNIM_ForwardChat(t *testing.T) {
 	e := &agent.NIMEngine{}
@@ -384,7 +682,7 @@ func TestNIM_ForwardChat(t *testing.T) {
 	url, cl := nimVLLMBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/chat/completions" {
 			w.Header().Set("X-Backend", "nim")
-			io.WriteString(w, `{"id":"c1","object":"chat.completion"}`)
+			io.WriteString(w, `{"id":"c1","object":"chat.completion"}`) //nolint:errcheck
 		}
 	})
 	body, hdr, err := e.ForwardChat(context.Background(), url, cl, "m", req)
@@ -397,7 +695,7 @@ func TestNIM_ForwardChat(t *testing.T) {
 
 	url, cl = nimVLLMBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		io.WriteString(w, `{"error":"bad request"}`)
+		io.WriteString(w, `{"error":"bad request"}`) //nolint:errcheck
 	})
 	_, _, err = e.ForwardChat(context.Background(), url, cl, "m", req)
 	var be *agent.BackendError

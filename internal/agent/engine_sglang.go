@@ -37,6 +37,18 @@ type SGLangEngine struct {
 	// num_requests_total means the engine restarted, and the floor is reset.
 	decodeSecondsFloor float64
 	decodeRequestsSeen float64
+	// tokenizePath is the endpoint that applies the chat template to
+	// messages. SGLang serves /v1/tokenize; a NIM container's proxy 404s it
+	// and serves /tokenize instead, so the NIM SGLang profile overrides it.
+	tokenizePath string
+}
+
+// tokenizeEndpoint is the URL path of SGLang's tokenize call for messages.
+func (e *SGLangEngine) tokenizeEndpoint() string {
+	if e.tokenizePath != "" {
+		return e.tokenizePath
+	}
+	return "/v1/tokenize"
 }
 
 func (e *SGLangEngine) Name() string { return "sglang" }
@@ -115,17 +127,10 @@ func (e *SGLangEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 	return parseSGLangMetrics(resp.Body, e)
 }
 
-// parseSGLangMetricsBody parses an SGLang /metrics body without engine state:
-// its DecodeSecondsTotal holds the raw e2e − TTFT sum, floored at zero. The
-// stateful monotonic floor (and the restart detection behind it) lives in
-// parseSGLangMetrics, which SGLangEngine.ScrapeMetrics calls with itself.
-func parseSGLangMetricsBody(r io.Reader) (*domain.BackendMetrics, error) {
-	return parseSGLangMetrics(r, nil)
-}
-
 // parseSGLangMetrics parses the routing-relevant metrics out of an SGLang
 // /metrics body. When e is not nil, the decode-seconds figure is raised to the
-// engine's monotonic floor (see monotonicDecodeSeconds).
+// engine's monotonic floor (see monotonicDecodeSeconds); with nil e the figure
+// is the raw e2e − TTFT sum, floored at zero.
 func parseSGLangMetrics(r io.Reader, e *SGLangEngine) (*domain.BackendMetrics, error) {
 	scalars, buckets, _, sums := parsePrometheusTextFull(r)
 
@@ -257,15 +262,16 @@ func (e *SGLangEngine) Warm(ctx context.Context, baseURL string, httpClient *htt
 	return warmChat(ctx, baseURL, httpClient, model)
 }
 
-// MessageStartToken implements messageStartProber with SGLang's /v1/tokenize
-// (which applies the chat template to messages).
+// MessageStartToken implements messageStartProber with SGLang's tokenize
+// endpoint (which applies the chat template to messages) — see tokenizeEndpoint.
 func (e *SGLangEngine) MessageStartToken(ctx context.Context, baseURL string, httpClient *http.Client, model string) (int, error) {
 	return probeMessageStart(func(msgs []map[string]string) ([]int, error) {
-		return postTokens(ctx, httpClient, baseURL+"/v1/tokenize", map[string]any{"model": model, "messages": msgs})
+		return postTokens(ctx, httpClient, baseURL+e.tokenizeEndpoint(), map[string]any{"model": model, "messages": msgs})
 	})
 }
 
-// TokenizeChat implements chatTokenizer through SGLang's /v1/tokenize.
+// TokenizeChat implements chatTokenizer through SGLang's tokenize endpoint —
+// see tokenizeEndpoint.
 func (e *SGLangEngine) TokenizeChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, body []byte) ([]int, error) {
-	return tokenizeChatBody(ctx, httpClient, baseURL+"/v1/tokenize", model, body)
+	return tokenizeChatBody(ctx, httpClient, baseURL+e.tokenizeEndpoint(), model, body)
 }
