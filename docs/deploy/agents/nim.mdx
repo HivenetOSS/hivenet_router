@@ -1,6 +1,6 @@
 ---
 title: "NVIDIA NIM agent"
-description: "Connect a self-hosted NVIDIA NIM deployment to Hivenet Router using the vLLM backend profile."
+description: "Connect a self-hosted NVIDIA NIM deployment to Hivenet Router. The agent detects the container's vLLM or SGLang profile and reports full routing metrics for either."
 sidebarTitle: "NIM"
 ---
 
@@ -8,20 +8,19 @@ Connect a self-hosted NVIDIA NIM deployment to Hivenet Router by running an agen
 
 The agent uses NIM's OpenAI-compatible API to discover the model and forward chat-completion requests. Hosted `build.nvidia.com` is not an agent backend.
 
-<Warning>
-  Use a self-hosted NIM container with the vLLM backend profile for routing metrics. Other NIM profiles can run without routing metrics; the agent remains Tier 1 on those profiles.
-</Warning>
+A NIM container runs one of two backend profiles: vLLM or SGLang. At startup the agent sends the container `GET /version`, which only the vLLM profile answers, and otherwise `GET /server_info`, which only the SGLang profile answers; it then serves the deployment as that engine's agent does. Both profiles report routing metrics.
 
 ## Before you start
 
 You need:
 
 - a running Hivenet Router instance
-- a self-hosted NIM container started from an NGC image for your model
-- the NIM vLLM backend profile; when a model offers multiple profiles, set `NIM_MODEL_PROFILE` to the vLLM profile
+- a self-hosted NIM container started from an NGC image for your model, on the vLLM or SGLang backend profile
 - network access between the agent, NIM, and router
 - the Hivenet Router agent binary or Docker image
 - the same JWT secret used by the router
+
+NIM public images from version 2.0.10 on can be pulled without an NGC key only with a versioned tag; `:latest` returns unauthorized. Production use of NIM is governed by NVIDIA's own [license terms](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/); check that your deployment complies.
 
 The example below assumes the agent can reach NIM at `http://localhost:8000`. Use the backend address reachable from the agent if NIM runs elsewhere.
 
@@ -38,10 +37,16 @@ The example below assumes the agent can reach NIM at `http://localhost:8000`. Us
 The agent waits for NIM's readiness endpoint, then discovers the model from `/v1/models`. Use `--model` to set the model explicitly instead of relying on discovery:
 
 ```bash
---model meta-llama/Llama-3.1-8B-Instruct
+--model meta/llama-3.1-8b-instruct
 ```
 
 The model registered by the agent must match the model name clients send to Hivenet Router.
+
+<Warning>
+  `--model` skips discovery: the name goes straight to NIM with every request, and a name the container does not serve gets a 404 from NIM.
+</Warning>
+
+Model-free NIMs serve no model list; set `NIM_MODEL_PATH` and `NIM_SERVED_MODEL_NAME` on the container so it serves a model name, and pass that name with `--model`.
 
 ## Backend endpoints
 
@@ -49,14 +54,16 @@ The NIM agent uses these endpoints:
 
 | Request | Purpose |
 | --- | --- |
+| `GET /version` | Detect the vLLM profile and read the engine version (only that profile answers) |
+| `GET /server_info` | Detect the SGLang profile and read the engine version (only that profile answers) |
 | `GET /v1/health/ready` | Check that NIM is ready |
 | `GET /v1/models` | Discover available models |
-| `GET /v1/version` | Read the `release` field as the engine version |
+| `GET /v1/version` | Read the NIM release; logged, never used as the engine version |
 | `GET /v1/metrics` | Scrape Prometheus metrics for routing |
 
 ## Routing metrics
 
-For the vLLM-backed profile, NIM exposes `vllm:` series through `/v1/metrics`, which the agent parses as vLLM routing metrics. Another profile may expose metrics at the endpoint but, without `vllm:` series, the agent reports no routing metrics and remains Tier 1. Missing metrics do not prevent request forwarding.
+NIM exposes its backend engine's Prometheus series through `/v1/metrics`: `vllm:` series on the vLLM profile, `sglang:` series on the SGLang profile. The agent parses the body with the matching engine's parser, so both the vLLM and the SGLang profile report the full routing metrics — KV cache, queue depth, time to first token, prefill and decode counters. A metrics body in neither family (an unrecognized profile) reports no routing metrics. Missing metrics do not prevent request forwarding.
 
 ## Backend authentication
 
@@ -70,7 +77,7 @@ This key is for requests from the agent to the backend. NGC pull keys are used t
 
 ## Prefix-cache isolation
 
-NIM does not provide per-tenant prefix-cache isolation through this integration. On a router started with `--cache-salt`, NIM is registered as an isolation gap. The router warns at registration and counts the gap in `hivenet_cache_isolation_gaps`.
+NIM isolates the prefix cache per tenant with its engine's `cache_salt` field: requests with different salts share no cached prefix (verified on the vLLM profile). Start the router with `--cache-salt` to have Hivenet Router set the tenant's salt itself; on chat completions the agent then registers without a gap. On the SGLang profile the router still counts `/v1/messages` as a gap, because the SGLang messages endpoint drops the salt; the gap is logged at registration and counted in `hivenet_cache_isolation_gaps`. See [Isolate tenants in the prefix cache](/deploy/agents/vllm#isolate-tenants-in-the-prefix-cache).
 
 ## Verify the connection
 
