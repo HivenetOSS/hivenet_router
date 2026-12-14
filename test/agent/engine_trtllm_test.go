@@ -396,6 +396,23 @@ trtllm_kv_cache_tokens_per_block 32
 	}
 }
 
+func TestTRTLLM_ScrapeMetrics_ZeroKVUtilization(t *testing.T) {
+	e := &agent.TRTLLMEngine{}
+	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `trtllm_kv_cache_utilization 0
+trtllm_num_requests_running 0
+`)
+	})
+
+	metrics, err := e.ScrapeMetrics(context.Background(), url, client)
+	if err != nil {
+		t.Fatalf("ScrapeMetrics: %v", err)
+	}
+	if metrics.KVCacheUtilization == nil || *metrics.KVCacheUtilization != 0 {
+		t.Errorf("KVCacheUtilization = %v, want a non-nil pointer to 0", metrics.KVCacheUtilization)
+	}
+}
+
 func TestTRTLLM_ScrapeMetrics_Non200(t *testing.T) {
 	e := &agent.TRTLLMEngine{}
 	url, client := trtllmBackend(t, func(w http.ResponseWriter, _ *http.Request) {

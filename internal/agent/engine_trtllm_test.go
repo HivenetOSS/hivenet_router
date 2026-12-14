@@ -77,7 +77,11 @@ func TestScrapeEngineMetrics_OverridesRunningFromInFlight(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	a := &Agent{cfg: &config.AgentConfig{BackendURL: srv.URL}, httpClient: srv.Client()}
+	a := &Agent{
+		cfg:        &config.AgentConfig{BackendURL: srv.URL},
+		httpClient: srv.Client(),
+		engine:     &TRTLLMEngine{},
+	}
 	a.inFlight.Store(5)
 	if !a.scrapeEngineMetrics(&TRTLLMEngine{}) {
 		t.Fatal("scrapeEngineMetrics failed")

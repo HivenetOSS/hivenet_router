@@ -355,7 +355,7 @@ func parsePrometheusTextFull(r io.Reader) (
 			scalars[name] = v
 		}
 		sums[name] += v
-		if v > maxima[name] {
+		if cur, ok := maxima[name]; !ok || v > cur {
 			maxima[name] = v
 		}
 		// A few series are read by one label value; sums gets them under
