@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -442,7 +443,7 @@ func TestNIM_ScrapeMetrics_SGLangProfile(t *testing.T) {
 	assertF := func(name string, got *float64, want float64) {
 		if got == nil {
 			t.Errorf("%s is nil", name)
-		} else if *got != want {
+		} else if math.Abs(*got-want) > 1e-9 {
 			t.Errorf("%s = %v, want %v", name, *got, want)
 		}
 	}
@@ -452,7 +453,7 @@ func TestNIM_ScrapeMetrics_SGLangProfile(t *testing.T) {
 	assertF("WaitingRequests", m.WaitingRequests, 1)
 	// Merged TTFT average = (2.4+1.8)/(4+3) = 0.6.
 	assertF("AvgTTFTSeconds", m.AvgTTFTSeconds, 0.6)
-	if m.TTFTHistogram == nil || m.TTFTHistogram.Count != 7 || m.TTFTHistogram.Sum != 4.2 {
+	if m.TTFTHistogram == nil || m.TTFTHistogram.Count != 7 || math.Abs(m.TTFTHistogram.Sum-4.2) > 1e-9 {
 		t.Errorf("TTFTHistogram = %+v, want sum 4.2 count 7", m.TTFTHistogram)
 	}
 	// Decode tokens = 800 − 7.
@@ -460,7 +461,7 @@ func TestNIM_ScrapeMetrics_SGLangProfile(t *testing.T) {
 		t.Errorf("DecodeTokensTotal = %v, want 793", m.DecodeTokensTotal)
 	}
 	// Decode seconds = e2e (9.8) − TTFT (4.2).
-	if m.DecodeSecondsTotal == nil || *m.DecodeSecondsTotal != 5.6 {
+	if m.DecodeSecondsTotal == nil || math.Abs(*m.DecodeSecondsTotal-5.6) > 1e-9 {
 		t.Errorf("DecodeSecondsTotal = %v, want 5.6", m.DecodeSecondsTotal)
 	}
 }
@@ -675,8 +676,10 @@ func TestNIM_Tokenize_SGLangProfileProxyPath(t *testing.T) {
 	if sawV1Tokenize {
 		t.Error("a tokenize request reached /v1/tokenize, which the NIM proxy 404s")
 	}
-	if len(posts) != 2 {
-		t.Errorf("POST /tokenize count = %d, want 2 (TokenizeChat, MessageStartToken)", len(posts))
+	// TokenizeChat posts once; MessageStartToken renders one and three
+	// messages, so it posts twice.
+	if len(posts) != 3 {
+		t.Errorf("POST /tokenize count = %d, want 3 (TokenizeChat plus two MessageStart probes)", len(posts))
 	}
 }
 
