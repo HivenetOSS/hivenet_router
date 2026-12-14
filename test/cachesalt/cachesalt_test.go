@@ -208,20 +208,59 @@ func TestCapabilities_Gaps(t *testing.T) {
 		{"llamacpp", "b12277-0a1ef30", nil},
 		{"llamacpp", "b11794-0a1ef30", []string{"/v1/messages"}},
 		{"llamacpp", "", []string{"/v1/messages"}},
-		{"nim", "", []string{"/v1/messages"}},
-		// NIM reports its backend engine's version. Chat is isolated for
-		// both profiles from the later threshold (vLLM 0.9.0, SGLang
-		// 0.5.11); /v1/messages is vLLM-only from 0.27.0, so an
-		// SGLang-profile NIM counts as a gap there.
-		{"nim", "0.5.11", []string{"/v1/messages"}},
+		// NIM uses the stricter version floor because the router cannot see
+		// whether the engine is vLLM or SGLang. Missing and pre-floor versions
+		// are gaps; /v1/messages reaches its vLLM floor only at 0.27.0.
+		{"nim", "", both},
+		{"nim", "0.5.11", both},
+		{"nim", "0.8.5", both},
+		{"nim", "0.9.0", []string{"/v1/messages"}},
 		{"nim", "0.9.2", []string{"/v1/messages"}},
+		{"nim", "0.27.0", nil},
 		{"nim", "0.30.0", nil},
+		{"nim", "1.2.0", nil},
 		{"nim", "0.5.10", both},
+		{"nim", "garbage", both},
 		{"ollama", "0.12.0", both},
 		{"custom", "", both},
 	} {
 		if got := caps.Gaps(tc.engine, tc.version); strings.Join(got, ",") != strings.Join(tc.want, ",") {
 			t.Errorf("Gaps(%q, %q) = %v, want %v", tc.engine, tc.version, got, tc.want)
+		}
+	}
+
+	// A vLLM-profile NIM at 0.8.5 still gets a chat gap: the router must not
+	// count SGLang's lower 0.5.11 floor as proof that vLLM honors the salt.
+	if got := caps.Gaps("nim", "0.8.5"); len(got) == 0 || got[0] != "/v1/chat/completions" {
+		t.Errorf("vLLM 0.8.5 NIM gaps = %v, want /v1/chat/completions", got)
+	}
+
+	// NIM's pooling salt is only counted from vLLM's 0.16.0 floor. The router
+	// also requires a reported version for these paths.
+	for _, tc := range []struct {
+		version  string
+		isolated bool
+	}{
+		{"", false},
+		{"0.5.11", false},
+		{"0.8.5", false},
+		{"0.9.0", false},
+		{"0.15.9", false},
+		{"0.16.0", true},
+		{"0.30.0", true},
+		{"1.2.0", true},
+	} {
+		for _, path := range []string{"/v1/embeddings", "/v1/rerank"} {
+			support := caps["nim"][path]
+			if support.Action != cachesalt.Salt {
+				t.Errorf("NIM %s Action = %v, want Salt", path, support.Action)
+			}
+			if support.UnknownMeets {
+				t.Errorf("NIM %s UnknownMeets = true, want false", path)
+			}
+			if got := cachesalt.AtLeast(tc.version, support.Since); got != tc.isolated {
+				t.Errorf("NIM %s version %q isolated = %v, want %v", path, tc.version, got, tc.isolated)
+			}
 		}
 	}
 }

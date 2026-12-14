@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -26,6 +27,11 @@ func nimVLLMBackend(t *testing.T, h http.HandlerFunc) (string, *http.Client) {
 	t.Helper()
 	return vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/version" {
+			if h != nil {
+				// Expose the probe to request trackers without letting them override
+				// this helper's fixed version response.
+				h(httptest.NewRecorder(), r)
+			}
 			io.WriteString(w, `{"version":"0.9.2"}`) //nolint:errcheck
 			return
 		}
@@ -108,12 +114,9 @@ func TestNIM_NameReadyAndDiscovery(t *testing.T) {
 
 	// A not-ready NIM fails the readiness check, not the profile detection.
 	url, cl = nimVLLMBackend(t, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/version":
-			io.WriteString(w, `{"version":"0.9.2"}`)
-		case "/v1/health/ready":
+		if r.URL.Path == "/v1/health/ready" {
 			w.WriteHeader(http.StatusServiceUnavailable)
-		default:
+		} else {
 			w.WriteHeader(http.StatusOK)
 		}
 	})

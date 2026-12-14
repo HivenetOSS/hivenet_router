@@ -166,6 +166,7 @@ func (e *NIMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClien
 	case strings.HasPrefix(prefix, "vllm:"):
 		return parseVLLMMetricsBody(bytes.NewReader(body))
 	case strings.HasPrefix(prefix, "sglang:"):
+		// NIM has no SGLangEngine state: decode seconds are raw e2e−TTFT, floored at zero.
 		return parseSGLangMetricsBody(bytes.NewReader(body))
 	default:
 		e.unknownMetricsOnce.Do(func() {
