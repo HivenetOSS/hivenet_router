@@ -5,6 +5,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -19,7 +20,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
+	"hivenet_router/internal/diskkv"
+
 	"golang.org/x/crypto/hkdf"
 )
 
@@ -146,7 +148,7 @@ var errRecordIntegrity = errors.New("integrity check failed")
 // SyncWrites, so every acknowledged write (revocations included) survives a
 // node crash or power loss.
 type BadgerKeyStore struct {
-	db     *badger.DB
+	kv     diskkv.Store
 	macKey []byte
 	// sealKey encrypts the credentials inside a record (AES-256-GCM).
 	sealKey []byte
@@ -174,8 +176,19 @@ func DeriveKeyStoreMACKey(secret []byte) ([]byte, error) {
 // already exists. secret is the router-only key-store secret (the MAC key is
 // derived from it; see DeriveKeyStoreMACKey).
 func OpenBadgerKeyStore(path string, secret []byte) (*BadgerKeyStore, error) {
-	macKey, err := DeriveKeyStoreMACKey(secret)
-	if err != nil {
+	return OpenBadgerKeyStoreVia(path, secret, func(p string) (diskkv.Store, error) {
+		return diskkv.OpenLocal(diskkv.LocalOptions{Path: p, SyncWrites: true})
+	})
+}
+
+// OpenBadgerKeyStoreVia is OpenBadgerKeyStore with the database opened by
+// open, which must return a store with synchronous writes (acknowledged
+// revocations have to survive a crash). The router passes an opener that runs
+// the database in a helper process, so a stalled volume cannot stall the
+// router. The key store owns the returned store and closes it in Close.
+func OpenBadgerKeyStoreVia(path string, secret []byte, open func(path string) (diskkv.Store, error)) (*BadgerKeyStore, error) {
+	// Reject a bad secret before touching the disk.
+	if _, err := DeriveKeyStoreMACKey(secret); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(path, 0o700); err != nil {
@@ -184,20 +197,37 @@ func OpenBadgerKeyStore(path string, secret []byte) (*BadgerKeyStore, error) {
 	if err := os.Chmod(path, 0o700); err != nil {
 		return nil, fmt.Errorf("key store: chmod %s: %w", path, err)
 	}
-	db, err := badger.Open(badger.DefaultOptions(path).WithLogger(nil).WithSyncWrites(true))
+	kv, err := open(path)
 	if err != nil {
 		return nil, fmt.Errorf("key store: open %s: %w", path, err)
 	}
+	ks, err := OpenBadgerKeyStoreWithDisk(kv, secret)
+	if err != nil {
+		kv.Close() //nolint:errcheck
+		return nil, err
+	}
+	return ks, nil
+}
+
+// OpenBadgerKeyStoreWithDisk builds the key store on kv, which must be opened
+// with synchronous writes (acknowledged revocations have to survive a crash).
+// The key store owns kv and closes it in Close. The router passes a
+// diskkv.Remote so the database runs in a helper process and a stalled volume
+// cannot stall the router.
+func OpenBadgerKeyStoreWithDisk(kv diskkv.Store, secret []byte) (*BadgerKeyStore, error) {
+	macKey, err := DeriveKeyStoreMACKey(secret)
+	if err != nil {
+		return nil, err
+	}
 	sealKey := make([]byte, 32)
 	if _, err := io.ReadFull(hkdf.New(sha256.New, secret, []byte(keyStoreHMACSalt), []byte(keyStoreSealInfo)), sealKey); err != nil {
-		db.Close() //nolint:errcheck
 		return nil, fmt.Errorf("key store: derive seal key: %w", err)
 	}
-	return &BadgerKeyStore{db: db, macKey: macKey, sealKey: sealKey}, nil
+	return &BadgerKeyStore{kv: kv, macKey: macKey, sealKey: sealKey}, nil
 }
 
 // Close implements KeyStore.
-func (b *BadgerKeyStore) Close() error { return b.db.Close() }
+func (b *BadgerKeyStore) Close() error { return b.kv.Close() }
 
 func genPrefix(gen uint64) string { return fmt.Sprintf("%s%016x:key:", keyStoreGenPrefix, gen) }
 
@@ -270,19 +300,16 @@ func (b *BadgerKeyStore) Load() (*PersistedRegistry, error) {
 		orphans  [][]byte
 		metaRead bool
 	)
-	err := b.db.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(keyStoreMetaKey))
-		if errors.Is(err, badger.ErrKeyNotFound) {
+	ctx := context.Background()
+	err := func() error {
+		val, err := b.kv.Get(ctx, []byte(keyStoreMetaKey))
+		if errors.Is(err, diskkv.ErrNotFound) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("key store: read meta: %w", err)
 		}
 		metaRead = true
-		val, err := item.ValueCopy(nil)
-		if err != nil {
-			return fmt.Errorf("key store: read meta: %w", err)
-		}
 		// Nothing in an unusable meta record is trusted, its generation
 		// included. Restart the counter: the next write clears the
 		// generation it targets, and records in any other generation can
@@ -311,20 +338,18 @@ func (b *BadgerKeyStore) Load() (*PersistedRegistry, error) {
 		out = &PersistedRegistry{Version: meta.Version, SavedAt: meta.SavedAt, ConfirmedAt: meta.ConfirmedAt}
 
 		live := []byte(genPrefix(meta.Gen))
-		it := txn.NewIterator(badger.IteratorOptions{PrefetchValues: true, PrefetchSize: 256, Prefix: []byte(keyStoreGenPrefix)})
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			k := it.Item().KeyCopy(nil)
+		records, err := b.kv.Scan(ctx, []byte(keyStoreGenPrefix), false)
+		if err != nil {
+			return fmt.Errorf("key store: read records: %w", err)
+		}
+		for _, rec := range records {
+			k, v := rec.Key, rec.Value
 			if !bytes.HasPrefix(k, live) {
 				orphans = append(orphans, k)
 				continue
 			}
 			id := string(k[len(live):])
 			pk := PersistedKey{ID: id}
-			v, err := it.Item().ValueCopy(nil)
-			if err != nil {
-				return fmt.Errorf("key store: read key %q: %w", id, err)
-			}
 			payload, err := b.open(k, v)
 			if err != nil {
 				pk.Err = err
@@ -352,7 +377,7 @@ func (b *BadgerKeyStore) Load() (*PersistedRegistry, error) {
 			out.Keys = append(out.Keys, pk)
 		}
 		return nil
-	})
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -388,12 +413,7 @@ func (b *BadgerKeyStore) Upsert(version string, e DynamicKeyEntry, savedAt time.
 	if err != nil {
 		return err
 	}
-	if err := b.db.Update(func(txn *badger.Txn) error {
-		if err := txn.Set(k, v); err != nil {
-			return err
-		}
-		return txn.Set([]byte(keyStoreMetaKey), mv)
-	}); err != nil {
+	if err := b.kv.Apply(context.Background(), []diskkv.Op{{Key: k, Value: v}, {Key: []byte(keyStoreMetaKey), Value: mv}}, true); err != nil {
 		return fmt.Errorf("key store: write key %q: %w", e.ID, err)
 	}
 	return nil
@@ -411,12 +431,7 @@ func (b *BadgerKeyStore) Delete(version, id string, savedAt time.Time) error {
 	if err != nil {
 		return err
 	}
-	if err := b.db.Update(func(txn *badger.Txn) error {
-		if err := txn.Delete(recordKey(b.gen, id)); err != nil {
-			return err
-		}
-		return txn.Set([]byte(keyStoreMetaKey), mv)
-	}); err != nil {
+	if err := b.kv.Apply(context.Background(), []diskkv.Op{{Key: recordKey(b.gen, id), Delete: true}, {Key: []byte(keyStoreMetaKey), Value: mv}}, true); err != nil {
 		return fmt.Errorf("key store: delete key %q: %w", id, err)
 	}
 	return nil
@@ -462,7 +477,7 @@ func (b *BadgerKeyStore) Touch(version string, savedAt, confirmedAt time.Time) e
 	if err != nil {
 		return err
 	}
-	if err := b.db.Update(func(txn *badger.Txn) error { return txn.Set([]byte(keyStoreMetaKey), mv) }); err != nil {
+	if err := b.kv.Apply(context.Background(), []diskkv.Op{{Key: []byte(keyStoreMetaKey), Value: mv}}, true); err != nil {
 		return fmt.Errorf("key store: write meta: %w", err)
 	}
 	b.confirmedAt = conf
@@ -486,19 +501,15 @@ func (b *BadgerKeyStore) writeGenerationLocked(version string, entries []Dynamic
 	// 1. Write the new generation. WriteBatch splits into as many
 	//    transactions as needed, so a large registry cannot hit ErrTxnTooBig.
 	//    Until step 2 commits these records are invisible to Load (orphans).
-	wb := b.db.NewWriteBatch()
+	ops := make([]diskkv.Op, 0, len(entries))
 	for _, e := range entries {
 		k, v, err := b.sealEntry(newGen, e)
 		if err != nil {
-			wb.Cancel()
 			return err
 		}
-		if err := wb.Set(k, v); err != nil {
-			wb.Cancel()
-			return fmt.Errorf("key store: write generation %d: %w", newGen, err)
-		}
+		ops = append(ops, diskkv.Op{Key: k, Value: v})
 	}
-	if err := wb.Flush(); err != nil {
+	if err := b.kv.Apply(context.Background(), ops, false); err != nil {
 		return fmt.Errorf("key store: write generation %d: %w", newGen, err)
 	}
 
@@ -507,9 +518,7 @@ func (b *BadgerKeyStore) writeGenerationLocked(version string, entries []Dynamic
 	if err != nil {
 		return err
 	}
-	if err := b.db.Update(func(txn *badger.Txn) error {
-		return txn.Set([]byte(keyStoreMetaKey), mv)
-	}); err != nil {
+	if err := b.kv.Apply(context.Background(), []diskkv.Op{{Key: []byte(keyStoreMetaKey), Value: mv}}, true); err != nil {
 		return fmt.Errorf("key store: commit generation %d: %w", newGen, err)
 	}
 	b.gen, b.confirmedAt = newGen, conf
@@ -540,16 +549,13 @@ func (b *BadgerKeyStore) DeleteRecords(ids []string) error {
 }
 
 func (b *BadgerKeyStore) deletePrefix(prefix []byte) error {
-	var keys [][]byte
-	if err := b.db.View(func(txn *badger.Txn) error {
-		it := txn.NewIterator(badger.IteratorOptions{Prefix: prefix})
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			keys = append(keys, it.Item().KeyCopy(nil))
-		}
-		return nil
-	}); err != nil {
+	records, err := b.kv.Scan(context.Background(), prefix, true)
+	if err != nil {
 		return err
+	}
+	keys := make([][]byte, 0, len(records))
+	for _, rec := range records {
+		keys = append(keys, rec.Key)
 	}
 	return b.deleteKeys(keys)
 }
@@ -558,14 +564,11 @@ func (b *BadgerKeyStore) deleteKeys(keys [][]byte) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	wb := b.db.NewWriteBatch()
+	ops := make([]diskkv.Op, 0, len(keys))
 	for _, k := range keys {
-		if err := wb.Delete(k); err != nil {
-			wb.Cancel()
-			return err
-		}
+		ops = append(ops, diskkv.Op{Key: k, Delete: true})
 	}
-	return wb.Flush()
+	return b.kv.Apply(context.Background(), ops, false)
 }
 
 // entryToWire maps a registry entry to its explicit on-disk shape.

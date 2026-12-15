@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"hivenet_router/internal/diskkv"
 	"hivenet_router/internal/domain"
 
 	badger "github.com/dgraph-io/badger/v4"
@@ -35,11 +36,13 @@ const (
 // BadgerStorage implements RoutingStorage using two BadgerDB instances:
 //   - memDB:  WithInMemory(true), holds metadata / universal / enginePunctual keys.
 //     Lost on router restart — acceptable, agents re-register.
-//   - diskDB: persistent on disk, holds universalHistory keys.
-//     Survives restarts so SRTT history is never cold-started.
+//   - disk: persistent on disk, holds universalHistory and quota keys.
+//     Survives restarts so SRTT history is never cold-started. It is a
+//     diskkv.Store: in production the BadgerDB runs in a helper process so a
+//     stalled volume cannot stall the router (see package diskkv).
 type BadgerStorage struct {
-	memDB  *badger.DB
-	diskDB *badger.DB
+	memDB *badger.DB
+	disk  diskkv.Store
 
 	// TTL applied to every diskDB write. Zero means no expiry.
 	diskTTL time.Duration
@@ -73,37 +76,45 @@ type DiskDBStats struct {
 	LSMSizeBytes     int64 `json:"lsm_size_bytes"`
 	VLogSizeBytes    int64 `json:"vlog_size_bytes"`
 	EntryTTLDays     int   `json:"entry_ttl_days"` // 0 means no expiry
+	// State is "up", "degraded" (the volume is stalled; writes fail fast),
+	// "down" (the storage helper is restarting) or "inline" (in-process).
+	State string `json:"state"`
 }
 
-// NewBadgerStorage opens both BadgerDB instances.
+// NewBadgerStorage opens both BadgerDB instances in this process. It is meant
+// for tests and tools; the router uses NewBadgerStorageWithDisk with a Remote
+// store so the on-disk database lives in a helper process.
 // diskDBPath is the directory for the persistent (universalHistory) database.
 // diskTTL is applied to every diskDB write; pass 0 to disable expiry.
 func NewBadgerStorage(diskDBPath string, diskTTL time.Duration) (*BadgerStorage, error) {
+	disk, err := diskkv.OpenLocal(diskkv.LocalOptions{Path: diskDBPath})
+	if err != nil {
+		return nil, fmt.Errorf("open disk BadgerDB at %s: %w", diskDBPath, err)
+	}
+	st, err := NewBadgerStorageWithDisk(disk, diskTTL)
+	if err != nil {
+		disk.Close() //nolint:errcheck
+		return nil, err
+	}
+	return st, nil
+}
+
+// NewBadgerStorageWithDisk opens the in-memory BadgerDB and uses disk as the
+// persistent store. The storage owns disk and closes it in Close.
+// diskTTL is applied to every disk write; pass 0 to disable expiry.
+func NewBadgerStorageWithDisk(disk diskkv.Store, diskTTL time.Duration) (*BadgerStorage, error) {
 	memOpts := badger.DefaultOptions("").WithInMemory(true).WithLogger(nil)
 	memDB, err := badger.Open(memOpts)
 	if err != nil {
 		return nil, fmt.Errorf("open in-memory BadgerDB: %w", err)
 	}
-
-	diskOpts := badger.DefaultOptions(diskDBPath).WithLogger(nil)
-	diskDB, err := badger.Open(diskOpts)
-	if err != nil {
-		memDB.Close() //nolint:errcheck
-		return nil, fmt.Errorf("open disk BadgerDB at %s: %w", diskDBPath, err)
-	}
-
-	return &BadgerStorage{memDB: memDB, diskDB: diskDB, diskTTL: diskTTL}, nil
+	return &BadgerStorage{memDB: memDB, disk: disk, diskTTL: diskTTL}, nil
 }
 
 // SetDiskEntry writes a key-value pair to diskDB, applying the configured TTL when non-zero.
 // All Ticket 4 writes to diskDB should go through this helper.
 func (s *BadgerStorage) SetDiskEntry(key, val []byte) error {
-	return s.diskDB.Update(func(txn *badger.Txn) error {
-		if s.diskTTL > 0 {
-			return txn.SetEntry(badger.NewEntry(key, val).WithTTL(s.diskTTL))
-		}
-		return txn.Set(key, val)
-	})
+	return s.disk.Apply(context.Background(), []diskkv.Op{{Key: key, Value: val, TTL: s.diskTTL}}, true)
 }
 
 // RegisterAgent writes an AgentRegistration under metadata:{peerID} in memDB.
@@ -239,20 +250,18 @@ func (s *BadgerStorage) DeleteUniversalPunctual(peerID peer.ID) error {
 // Returns (nil, nil) if no entry exists yet (first time this agent is seen).
 func (s *BadgerStorage) GetUniversalHistory(peerID peer.ID) (*domain.AgentUniversalHistory, error) {
 	key := []byte(PrefixUnivHistory + peerID.String())
-	var h domain.AgentUniversalHistory
-	err := s.diskDB.View(func(txn *badger.Txn) error {
-		item, err := txn.Get(key)
-		if err != nil {
-			return err
-		}
-		return item.Value(func(val []byte) error {
-			return json.Unmarshal(val, &h)
-		})
-	})
-	if err == badger.ErrKeyNotFound {
+	val, err := s.disk.Get(context.Background(), key)
+	if errors.Is(err, diskkv.ErrNotFound) {
 		return nil, nil
 	}
-	return &h, err
+	if err != nil {
+		return nil, err
+	}
+	var h domain.AgentUniversalHistory
+	if err := json.Unmarshal(val, &h); err != nil {
+		return nil, err
+	}
+	return &h, nil
 }
 
 // SetUniversalHistory writes lifetime counters for peerID to diskDB.
@@ -362,24 +371,17 @@ func (s *BadgerStorage) DeleteEnginePunctual(peerID peer.ID) error {
 // Returns (0, nil) if the key does not exist yet (first use of the day).
 // Key format: "quotaTPD:{bucket}:{dayIndex}" (see auth.badgerTPDKey)
 func (s *BadgerStorage) GetTokensUsed(key string) (int64, error) {
-	var count int64
-	err := s.diskDB.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(key))
-		if err == badger.ErrKeyNotFound {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		return item.Value(func(val []byte) error {
-			if len(val) != 8 {
-				return fmt.Errorf("invalid token count value: expected 8 bytes, got %d", len(val))
-			}
-			count = int64(binary.BigEndian.Uint64(val))
-			return nil
-		})
-	})
-	return count, err
+	val, err := s.disk.Get(context.Background(), []byte(key))
+	if errors.Is(err, diskkv.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if len(val) != 8 {
+		return 0, fmt.Errorf("invalid token count value: expected 8 bytes, got %d", len(val))
+	}
+	return int64(binary.BigEndian.Uint64(val)), nil
 }
 
 // SetTokensUsed writes the daily token count for the given key to diskDB with
@@ -392,13 +394,7 @@ func (s *BadgerStorage) SetTokensUsed(key string, count int64, ttl time.Duration
 	}
 	val := make([]byte, 8)
 	binary.BigEndian.PutUint64(val, uint64(count))
-	return s.diskDB.Update(func(txn *badger.Txn) error {
-		entry := badger.NewEntry([]byte(key), val)
-		if ttl > 0 {
-			entry = entry.WithTTL(ttl)
-		}
-		return txn.SetEntry(entry)
-	})
+	return s.disk.Apply(context.Background(), []diskkv.Op{{Key: []byte(key), Value: val, TTL: ttl}}, true)
 }
 
 // ResetUniversalHistory deletes every universalHistory: key from diskDB, clearing
@@ -406,12 +402,12 @@ func (s *BadgerStorage) SetTokensUsed(key string, count int64, ttl time.Duration
 // Only the universalHistory: prefix is removed — quotaTPD: (billing) and all memDB
 // keys are left intact.
 func (s *BadgerStorage) ResetUniversalHistory() error {
-	return s.diskDB.DropPrefix([]byte(PrefixUnivHistory))
+	return s.disk.DropPrefix(context.Background(), []byte(PrefixUnivHistory))
 }
 
 // Close shuts down both BadgerDB instances. Both are attempted even if the first fails.
 func (s *BadgerStorage) Close() error {
-	return errors.Join(s.memDB.Close(), s.diskDB.Close())
+	return errors.Join(s.memDB.Close(), s.disk.Close())
 }
 
 // StartGC starts a background goroutine that runs BadgerDB value-log GC on diskDB
@@ -432,11 +428,12 @@ func (s *BadgerStorage) StartGC(ctx context.Context, interval time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				err := s.diskDB.RunValueLogGC(0.5)
-				if err == badger.ErrDBClosed {
+				err := s.disk.RunGC(ctx, 0.5)
+				if errors.Is(err, diskkv.ErrClosed) {
 					return // DB shut down — exit cleanly
 				}
-				// ErrNoRewrite means nothing to reclaim — not an error worth logging
+				// ErrNoRewrite means nothing to reclaim, and ErrUnavailable
+				// means the volume is stalled — neither is worth logging here.
 				s.gcMu.Lock()
 				s.lastGCAt = time.Now()
 				s.gcMu.Unlock()
@@ -455,8 +452,8 @@ func (s *BadgerStorage) Stats() BadgerStats {
 	st.MemDB.EngPunctualCount, _ = s.countKeys(s.memDB, PrefixEngPunctual)
 	st.MemDB.HardwareSnapshotCount, _ = s.countKeys(s.memDB, PrefixHardwareSnapshot)
 
-	st.DiskDB.UnivHistoryCount, _ = s.countKeys(s.diskDB, PrefixUnivHistory)
-	lsm, vlog := s.diskDB.Size()
+	st.DiskDB.UnivHistoryCount, _ = s.disk.Count(context.Background(), []byte(PrefixUnivHistory))
+	lsm, vlog, _ := s.disk.Size(context.Background())
 	st.DiskDB.LSMSizeBytes = lsm
 	st.DiskDB.VLogSizeBytes = vlog
 	if s.diskTTL > 0 {
@@ -464,6 +461,11 @@ func (s *BadgerStorage) Stats() BadgerStats {
 		// Any fractional days are truncated (e.g. 29.5d -> 29d); this matches the
 		// current configuration, which only allows integer day values.
 		st.DiskDB.EntryTTLDays = int(s.diskTTL / (24 * time.Hour))
+	}
+
+	st.DiskDB.State = "inline"
+	if r, ok := s.disk.(interface{ Status() diskkv.State }); ok {
+		st.DiskDB.State = string(r.Status())
 	}
 
 	s.gcMu.Lock()
