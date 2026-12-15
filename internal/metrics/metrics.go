@@ -120,6 +120,16 @@ type RouterMetrics struct {
 	// tenantOutputTokens counts lifetime completion tokens per tenant.
 	tenantOutputTokens *prometheus.CounterVec
 
+	// tenantCachedInputTokens counts lifetime prompt tokens the engine
+	// reported serving from its prefix cache per tenant (a subset of
+	// tenantInputTokens).
+	tenantCachedInputTokens *prometheus.CounterVec
+
+	// cachedInputClamped counts responses whose engine-reported cached prompt
+	// tokens exceeded the prompt (or were negative) and were bounded to it.
+	// Labels: model.
+	cachedInputClamped *prometheus.CounterVec
+
 	// tenantRequestSuccess counts successfully served requests per tenant.
 	tenantRequestSuccess *prometheus.CounterVec
 
@@ -485,6 +495,20 @@ func NewRouterMetrics() *RouterMetrics {
 				Help: "Lifetime completion tokens per tenant, API key, and deployment.",
 			},
 			[]string{"tenant_id", "key_id", "deployment_id", "model"},
+		),
+		tenantCachedInputTokens: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "hivenet_tenant_cached_input_tokens_total",
+				Help: "Lifetime prompt tokens the engine reported serving from its prefix cache, per tenant, API key, and deployment (a subset of hivenet_tenant_input_tokens_total).",
+			},
+			[]string{"tenant_id", "key_id", "deployment_id", "model"},
+		),
+		cachedInputClamped: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "hivenet_cached_input_clamped_total",
+				Help: "Responses whose engine-reported cached prompt tokens were out of range (above the prompt tokens, or negative) and were bounded to the prompt.",
+			},
+			[]string{"model"},
 		),
 		tenantRequestSuccess: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
@@ -1065,6 +1089,8 @@ func NewRouterMetrics() *RouterMetrics {
 		// Tenant billing metrics
 		m.tenantInputTokens,
 		m.tenantOutputTokens,
+		m.tenantCachedInputTokens,
+		m.cachedInputClamped,
 		m.tenantRequestSuccess,
 		m.tenantRequestFailed,
 		m.tenantRateLimited,
@@ -1323,10 +1349,14 @@ func (m *RouterMetrics) PrimeTenantCounters(tenantID, keyID, deploymentID, model
 	m.tenantRequestFailed.With(labels).Add(0)
 	m.tenantInputTokens.With(labels).Add(0)
 	m.tenantOutputTokens.With(labels).Add(0)
+	m.tenantCachedInputTokens.With(labels).Add(0)
 }
 
-// TenantRequestSucceeded increments the tenant success counter and adds token counts.
-func (m *RouterMetrics) TenantRequestSucceeded(tenantID, keyID, deploymentID, model string, inputTokens, outputTokens int) {
+// TenantRequestSucceeded increments the tenant success counter and adds token
+// counts. cachedInputTokens is the part of inputTokens the engine reported
+// serving from its prefix cache (0 when it reported none); the caller bounds
+// it to inputTokens.
+func (m *RouterMetrics) TenantRequestSucceeded(tenantID, keyID, deploymentID, model string, inputTokens, outputTokens, cachedInputTokens int) {
 	labels := prometheus.Labels{"tenant_id": tenantID, "key_id": keyID, "deployment_id": deploymentID, "model": model}
 	m.tenantRequestSuccess.With(labels).Inc()
 	if inputTokens > 0 {
@@ -1335,6 +1365,15 @@ func (m *RouterMetrics) TenantRequestSucceeded(tenantID, keyID, deploymentID, mo
 	if outputTokens > 0 {
 		m.tenantOutputTokens.With(labels).Add(float64(outputTokens))
 	}
+	if cachedInputTokens > 0 {
+		m.tenantCachedInputTokens.With(labels).Add(float64(cachedInputTokens))
+	}
+}
+
+// CachedInputClamped counts a response whose engine-reported cached prompt
+// tokens were out of range and were bounded to the prompt tokens.
+func (m *RouterMetrics) CachedInputClamped(model string) {
+	m.cachedInputClamped.With(prometheus.Labels{"model": model}).Inc()
 }
 
 // TenantRequestFailed increments the tenant failure counter.

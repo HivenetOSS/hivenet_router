@@ -45,7 +45,8 @@ func TestRouterMetrics_EmitMethodsNoPanic(t *testing.T) {
 
 	// Per-tenant accounting: usage, quota/TPD limits, rate/token limiting.
 	m.PrimeTenantCounters(tenant, keyID, deploy, model)
-	m.TenantRequestSucceeded(tenant, keyID, deploy, model, 10, 20)
+	m.TenantRequestSucceeded(tenant, keyID, deploy, model, 10, 20, 4)
+	m.CachedInputClamped(model)
 	m.TenantRequestFailed(tenant, keyID, deploy, model)
 	m.TenantRateLimited(tenant, keyID)
 	m.TenantSetQuotaLimit(tenant, 100)
