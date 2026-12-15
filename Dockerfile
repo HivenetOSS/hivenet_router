@@ -18,8 +18,12 @@ RUN apk --no-cache add git && OUT=/licenses ./scripts/collect-licenses.sh ./cmd/
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
 FROM alpine:3.22
 
-# ca-certificates required for TLS connections (gRPC, libp2p)
-RUN apk --no-cache add ca-certificates
+# Refresh base packages so the runtime image picks up security fixes that land
+# in the Alpine repo after the alpine:3.22 manifest was published (for example
+# openssl 3.5.9-r2 for CVE-2026-124709), then install the CA bundle for TLS
+# (gRPC, libp2p).
+RUN apk --no-cache upgrade \
+ && apk --no-cache add ca-certificates
 
 WORKDIR /app
 COPY --from=builder /hivenet-router .

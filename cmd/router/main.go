@@ -43,6 +43,9 @@ func main() {
 		return
 	}
 
+	// Setup routes go-log and the stdlib log through bounded, non-blocking
+	// writers: a stalled container log drain drops (and counts) lines instead
+	// of blocking a request goroutine.
 	logger.Setup(nil)
 
 	// Load configuration: env vars first (via LoadFromEnv), then CLI flags override below.
@@ -446,6 +449,9 @@ func main() {
 	r, err := router.New(cfg)
 	if err != nil {
 		log.Errorf("Failed to create router: %v", err)
+		// Flush the bounded log writers: os.Exit skips them, and the error
+		// line would otherwise be lost.
+		logger.Close()
 		os.Exit(1)
 	}
 
@@ -458,8 +464,23 @@ func main() {
 	go func() {
 		<-sigChan
 		log.Info("Received shutdown signal...")
+		// Report not-ready immediately so a load balancer stops routing here.
+		// Pair this with a preStop sleep (and terminationGracePeriodSeconds >=
+		// 45s) so the endpoint update propagates before the listener closes.
+		api.SetDraining()
+		// Stop accepting requests next and wait for in-flight ones to finish:
+		// their deferred audit write must land before SyncAuditLog closes the
+		// writer. The grace is short on purpose — long-lived SSE streams would
+		// otherwise hold shutdown until the request timeout; after it, the
+		// remaining connections are force-closed and their handlers still run
+		// the deferred audit write.
+		const httpShutdownGrace = 5 * time.Second
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
+		r.ShutdownHTTP(shutdownCtx)
+		cancel()
 		r.Close()
 		api.SyncAuditLog()
+		logger.Close()
 		os.Exit(0)
 	}()
 
@@ -472,6 +493,9 @@ func main() {
 	// 6. Blocks forever with select{}
 	if err := r.Start(); err != nil {
 		log.Errorf("Router error: %v", err)
+		// Flush the bounded log writers: os.Exit skips them, and the error
+		// line would otherwise be lost.
+		logger.Close()
 		os.Exit(1)
 	}
 }

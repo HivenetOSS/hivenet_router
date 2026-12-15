@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hivenet_router/internal/shared"
 	"net/http"
@@ -16,19 +17,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/api"
 	"hivenet_router/internal/auth"
+	"hivenet_router/internal/billing"
 	"hivenet_router/internal/cachesalt"
 	"hivenet_router/internal/config"
 	"hivenet_router/internal/domain"
+	boundedlog "hivenet_router/internal/logging"
 	"hivenet_router/internal/metrics"
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/prefixindex"
-	"hivenet_router/internal/provider"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/semantic"
 	"hivenet_router/internal/storage"
@@ -164,8 +167,10 @@ type Router struct {
 	enginePunctual *metrics.EnginePunctualStore
 	// registrationNotifier broadcasts settled agent-registration deltas to
 	// every live SSE subscriber on /admin/registration-stream.
-	// Fired from handleAgentRegister, the libp2p DisconnectedF notifier, and
-	// the heartbeat-timeout reaper.
+	// Fired from handleAgentRegister, the libp2p DisconnectedF notifier, the
+	// heartbeat handler (recovery "registered" and backend-unhealthy
+	// "unregistered"), the health monitor's missed-heartbeat transition, and
+	// the reaper's removal at RemoveAfter.
 	registrationNotifier *RegistrationNotifier
 
 	// Request queue
@@ -180,12 +185,12 @@ type Router struct {
 	// mark a disconnected agent healthy again.
 	connHealthMu sync.Mutex
 
-	// providers maps engine name to the configured closed-source provider.
-	// Built once at startup from cfg.Providers; read-only after that.
-	providers map[string]provider.Provider
-
 	// processorCancel stops the request processor goroutine on shutdown.
 	processorCancel context.CancelFunc
+
+	// apiServer is the HTTP server. It is stored atomically because the
+	// startHTTPServer goroutine writes it and the shutdown goroutine reads it.
+	apiServer atomic.Pointer[api.Server]
 
 	// policyDirHashes holds the sha256 of each file last loaded from cfg.PolicyModelDir.
 	// Written once at startup and then only inside the single watchPolicyReload goroutine,
@@ -208,6 +213,8 @@ type Router struct {
 	// shared publishes and applies limit usage across the routers of this
 	// site (nil unless --sync-store=valkey).
 	shared *shared.Store
+	// billing is the billing service client (nil = billing off).
+	billing *billing.Gate
 	// credits share the occupancy budgets (B2 global, B4 per key) across the
 	// routers of the site (nil unless --sync-store=valkey).
 	credits []*shared.Credits
@@ -232,6 +239,9 @@ type Router struct {
 	// (internal/wake); nil when redirect is disabled, since the sibling map
 	// says which models may be held.
 	wake *wake.Holder
+	// demandFeed publishes every change of the pending demand
+	// (GET /admin/demand-stream); nil when hold at zero is disabled.
+	demandFeed *wake.Feed
 	// salter salts forwarded bodies per tenant; nil when --cache-salt is off.
 	salter *cachesalt.Salter
 }
@@ -419,6 +429,9 @@ func New(cfg *config.Config) (*Router, error) {
 	registrationNotifier := NewRegistrationNotifier()
 	requestQueue := make(chan *domain.PendingRequest, cfg.QueueSize)
 	routerMetrics := metrics.NewRouterMetrics()
+	// Export the bounded log writers' drop/error/readiness counters
+	// (including the audit readiness used as an admission gate).
+	routerMetrics.Register(boundedlog.NewCollector())
 	counters := metrics.NewUniversalCounterStore(store, routerMetrics)
 	hardwareStore := metrics.NewHardwareStore(store, routerMetrics)
 	enginePunctualStore := metrics.NewEnginePunctualStore(store, routerMetrics)
@@ -571,9 +584,9 @@ func New(cfg *config.Config) (*Router, error) {
 		keyAdmission: admission.NewController(1.0, 0),
 		keyRegistry:  keyRegistry,
 		redirect:     rd,
-		wake:         newWakeHolder(cfg, rd, agents, routerMetrics),
 		salter:       salter,
 	}
+	r.wake, r.demandFeed = newWakeHolder(cfg, rd, agents, routerMetrics)
 	// Over-budget requests wait in a per-model queue (--admission-queue-depth,
 	// by default --queue-depth) for room before a 429: half the request timeout
 	// at most, so an admitted request keeps at least the other half to run
@@ -591,6 +604,10 @@ func New(cfg *config.Config) (*Router, error) {
 		routerMetrics.SetCacheIsolation(false, nil)
 	}
 	if err := r.setupShared(); err != nil {
+		store.Close() //nolint:errcheck
+		return nil, err
+	}
+	if err := r.setupBilling(); err != nil {
 		store.Close() //nolint:errcheck
 		return nil, err
 	}
@@ -736,38 +753,20 @@ func (r *Router) Start() error {
 
 	log.Infof("libp2p address: %s", p2p.GetP2PAddress(r.p2pHost))
 
-	// Build closed-source provider map from config (keyed by engine name).
-	r.providers = make(map[string]provider.Provider, len(r.cfg.Providers))
-	for _, pc := range r.cfg.Providers {
-		prov, err := provider.New(provider.Config{Name: pc.Name, APIKey: pc.APIKey, BaseURL: r.cfg.ProviderBaseURLs[pc.Name], Metrics: r.metrics})
-		if err != nil {
-			return fmt.Errorf("provider: %w", err)
-		}
-		r.providers[pc.Name] = prov
-		log.Warnf("Provider API key loaded: %s — deprecated: the operator's provider keys and fallback_provider will be removed; give clients an external_fallback (their own provider key) on their API key instead", pc.Name)
-	}
-
-	// Fail fast: if the global policy declares a fallback_provider, the API key must be present.
-	if err := r.validateProviderPolicy(r.executor.GetPolicy()); err != nil {
-		return err
-	}
-	// Same check for every named policy.
-	for name, np := range r.executor.GetNamedPolicies() {
-		if err := r.validateProviderPolicy(np); err != nil {
-			return fmt.Errorf("named policy %q: %w", name, err)
-		}
-	}
-
-	// Log the effective fallback provider declared by the active policy.
-	if fp := r.executor.GetPolicy().FallbackProvider; fp != nil {
-		log.Infof("Provider fallback active: %s (model: %s)", fp.Engine, fp.Model)
-	} else {
-		log.Info("Provider fallback: not configured in policy")
+	// The router-wide provider keys served the removed fallback_provider:
+	// a client's external fallback is its own provider account (BYOK).
+	for _, env := range r.cfg.IgnoredProviderKeyEnvs {
+		log.Warnf("%s is set but ignored: the operator's provider fallback (fallback_provider) was removed; give each client's API key an external_fallback (bring your own key) instead", env)
 	}
 
 	// Create request processor now that httpHost is ready
-	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.providers, r.rateLimiter,
+	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
+		WithOnAgentRouted(func(model string) {
+			if r.demandFeed != nil {
+				r.demandFeed.MarkRouted(model)
+			}
+		}),
 		WithPrefixKeys(prefixKeys(r.cfg, r.salter)),
 		WithPrefixScope(prefixScope(r.salter)),
 		WithProviderBaseURLs(r.cfg.ProviderBaseURLs),
@@ -818,9 +817,12 @@ func (r *Router) Start() error {
 	r.metrics.ServeMetrics(r.cfg.MetricsPort, r.cfg.MetricsBearerToken)
 	r.keysChanged()
 	go r.startGRPCServer()
-	go r.healthMonitor()
+	go r.healthMonitor(processorCtx)
 	go r.processor.Start(processorCtx)
 	go r.runPrefixIndex(processorCtx)
+	if r.demandFeed != nil {
+		go r.demandFeed.Run(processorCtx)
+	}
 	go r.startHTTPServer()
 
 	go func() {
@@ -888,10 +890,24 @@ func (r *Router) Close() error {
 		r.shared.Close()
 	}
 
+	// No request can reach an agent any more: give running requests a short
+	// grace to finish with their exact counts, close the rest as interrupted
+	// (not billed), drain the usage once; what is not acked stays in the spool.
+	if r.billing != nil {
+		r.billing.Close()
+	}
+
 	// 5. Flush the semantic decision log (nil-safe). The HTTP server is still
 	//    serving here; DecisionLog.Write is safe after Close and drops the record.
 	if err := r.decisionLog.Close(); err != nil {
 		log.Warnf("closing semantic decision log: %v", err)
+	}
+
+	// 5b. Stop the HTTP server's bounded access-log drain goroutine. The HTTP
+	// server itself is stopped by the process exiting; closing the writer
+	// here stops its goroutine and flushes what it can.
+	if s := r.apiServer.Load(); s != nil {
+		s.Close()
 	}
 
 	// 6. Close the dynamic key store (nil-safe; stops its background retry).
@@ -920,6 +936,15 @@ func (r *Router) startGRPCServer() {
 	}
 }
 
+// ShutdownHTTP stops the HTTP server and waits (bounded by ctx) for in-flight
+// requests to finish, so every served request writes its audit line before
+// SyncAuditLog closes the audit writer. Safe to call before the server exists.
+func (r *Router) ShutdownHTTP(ctx context.Context) {
+	if s := r.apiServer.Load(); s != nil {
+		_ = s.Shutdown(ctx)
+	}
+}
+
 // startHTTPServer initializes and runs the Gin HTTP API server.
 func (r *Router) startHTTPServer() {
 	// Guard the reset callback: pass nil when no counter store is configured so the
@@ -937,7 +962,6 @@ func (r *Router) startHTTPServer() {
 		r.requestQueue,
 		r.cfg.RequestTimeout,
 		r.executor,
-		r.validateProviderPolicy,
 		r.metrics.PolicyReload,
 		r.rateLimiter,
 		func(mc api.MetricContext) {
@@ -985,38 +1009,20 @@ func (r *Router) startHTTPServer() {
 	handlers.SetDefaultMaxInflight(r.cfg.DefaultMaxInflightPerReplica)
 	if r.wake != nil { // nil = hold at zero disabled
 		handlers.SetWake(r.wake, api.WakeConfig{Budget: r.cfg.WakeHoldBudget, KeepAlive: r.cfg.WakeKeepAlive})
+		handlers.SetDemandFeed(r)
 	}
 	handlers.SetIsolation(api.Isolation{
 		RequireModelAllowlist: r.cfg.RequireModelAllowlist,
 		HideAgentIdentity:     r.cfg.HideAgentIdentity,
 	})
+	if r.billing != nil {
+		handlers.SetBilling(r.billing)
+	}
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
+	r.apiServer.Store(server)
 	if err := server.Start(); err != nil {
 		log.Errorf("HTTP server error: %v", err)
 	}
-}
-
-// validateProviderPolicy checks that if the policy declares a fallback_provider,
-// the corresponding provider is configured (API key is set). This is called both
-// at startup and on SIGHUP policy reload to catch mismatches early.
-func (r *Router) validateProviderPolicy(p *policy.Policy) error {
-	if fp := p.FallbackProvider; fp != nil {
-		if !provider.IsSupported(fp.Engine) {
-			return fmt.Errorf("policy declares fallback_provider engine %q: unknown engine — supported: openai, anthropic", fp.Engine)
-		}
-		if _, ok := r.providers[fp.Engine]; !ok {
-			engine := strings.ToLower(fp.Engine)
-			switch engine {
-			case "openai":
-				return fmt.Errorf("policy declares fallback_provider engine %q but no API key is configured — set HIVENET_ROUTER_OPENAI_API_KEY", fp.Engine)
-			case "anthropic":
-				return fmt.Errorf("policy declares fallback_provider engine %q but no API key is configured — set HIVENET_ROUTER_ANTHROPIC_API_KEY", fp.Engine)
-			default:
-				return fmt.Errorf("policy declares fallback_provider engine %q but this engine is not supported; supported engines: openai, anthropic", fp.Engine)
-			}
-		}
-	}
-	return nil
 }
 
 // limiterIdleTTL is how long an occupancy state must sit empty before the GC
@@ -1101,9 +1107,6 @@ func (r *Router) watchPolicyReload() {
 			p, err := policy.Load(r.cfg.PolicyFile)
 			if err != nil {
 				log.Errorf("SIGHUP: policy reload failed (%v) — keeping previous policy active", err)
-				r.metrics.PolicyReload("sighup", "error")
-			} else if err := r.validateProviderPolicy(p); err != nil {
-				log.Errorf("SIGHUP: policy reload rejected (%v) — keeping previous policy active", err)
 				r.metrics.PolicyReload("sighup", "error")
 			} else if err := r.checkAdmissionAgainstKeys([]*policy.Policy{p}); err != nil {
 				log.Errorf("SIGHUP: policy reload rejected (%v) — keeping previous policy active", err)
@@ -1346,13 +1349,18 @@ func newRedirector(cfg *config.Config, apiProv auth.Provider, m *metrics.RouterM
 	return rd, nil
 }
 
+// demandFeedInterval is how often the demand feed rechecks the demand on its
+// own, to catch changes nothing notifies (an agent turning unhealthy, a model
+// leaving the sibling map).
+const demandFeedInterval = time.Second
+
 // newWakeHolder returns the holder for requests to models scaled to zero
-// here, or nil when cross-site redirect is disabled. It publishes the
-// pending demand of every model the sibling map lets this site hold, 0
-// when none of its requests is held.
-func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentRegistry, m *metrics.RouterMetrics) *wake.Holder {
+// here and the feed of its demand, or nils when cross-site redirect is
+// disabled. Both publish the pending demand of every model the sibling map
+// lets this site hold, 0 when none of its requests is held.
+func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentRegistry, m *metrics.RouterMetrics) (*wake.Holder, *wake.Feed) {
 	if rd == nil {
-		return nil
+		return nil, nil
 	}
 	limits := wake.Limits{PerModel: cfg.WakeHoldMax, PerCaller: cfg.WakeHoldMaxPerKey, Total: cfg.WakeHoldMaxTotal}
 	// Only requests for the shared pool are held (dedicated replicas never
@@ -1372,7 +1380,7 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 			log.Debugf("hold at zero: a hold limit is reached for %s; answered 503 model_waking", model)
 		}
 	})
-	m.RegisterPendingDemand(func() map[string]int {
+	pending := func() map[string]int {
 		demand := holder.Demand()
 		for _, model := range rd.Map.WakeableModels(rd.Self) {
 			if _, ok := demand[model]; !ok {
@@ -1380,8 +1388,22 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 			}
 		}
 		return demand
-	})
-	return holder
+	}
+	m.RegisterPendingDemand(pending)
+	feed := wake.NewFeed(func() map[string]wake.DemandEntry {
+		out := make(map[string]wake.DemandEntry)
+		for model, n := range pending() {
+			out[model] = wake.DemandEntry{Pending: n, Active: sharedHealthy(model)}
+		}
+		return out
+	}, demandFeedInterval)
+	holder.SetOnChange(func(string) { feed.Notify() })
+	return holder, feed
+}
+
+// SubscribeDemand implements api.DemandFeed.
+func (r *Router) SubscribeDemand() ([]wake.DemandEntry, <-chan wake.DemandEntry, func()) {
+	return r.demandFeed.Subscribe()
 }
 
 // reloadPolicyModelDir reloads all per-model policy files from cfg.PolicyModelDir.
@@ -1434,13 +1456,8 @@ func (r *Router) reloadPolicyModelDir() {
 		_, prevHadDefault = r.policyDirHashes["_default.yml"]
 	}
 	if snap.Global != nil {
-		if err := r.validateProviderPolicy(snap.Global); err != nil {
-			log.Errorf("SIGHUP: _default.yaml validation failed (%v) — keeping previous global policy", err)
-			reloadOK = false
-		} else {
-			r.executor.SetPolicy(snap.Global)
-			log.Infof("SIGHUP: global policy reloaded from %s/_default.yaml", r.cfg.PolicyModelDir)
-		}
+		r.executor.SetPolicy(snap.Global)
+		log.Infof("SIGHUP: global policy reloaded from %s/_default.yaml", r.cfg.PolicyModelDir)
 	} else if prevHadDefault {
 		// _default.yaml was deleted — revert all models to the built-in default.
 		r.executor.SetPolicy(policy.Default())
@@ -1519,11 +1536,6 @@ func (r *Router) reloadPolicyModelDir() {
 			}
 		}
 
-		if err := r.validateProviderPolicy(np); err != nil {
-			log.Errorf("SIGHUP: named policy %q validation failed (%v) — skipping", stem, err)
-			reloadOK = false
-			continue
-		}
 		valid[stem] = np
 	}
 
@@ -1883,6 +1895,7 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 		r.executor.BroadcastCapacity(domain.PoolKey(metadata.Model, metadata.ReservedFor))
 		if r.wake != nil && metadata.ReservedFor == domain.SharedPool {
 			r.wake.Wake(metadata.Model) // held requests are the shared pool's only
+			r.demandFeed.Notify()
 		}
 	}
 
@@ -1967,13 +1980,49 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 	wasHealthy := a.IsHealthy()
 	prevBackendHealthy := a.SetBackendHealthy(payload.BackendHealthy)
 	a.SetHealthy(payload.BackendHealthy)
+	// Publish the registration event for the transition while still holding
+	// connHealthMu so it cannot overtake an "unregistered" from the
+	// healthMonitor or the disconnect handler (both publish under the same
+	// lock). Without this ordering, a heartbeat landing between the
+	// healthMonitor's flip and its publish would mark the agent healthy and
+	// publish "registered" first, then the late "unregistered" would leave a
+	// serving replica marked lost.
+	if r.registrationNotifier != nil {
+		switch {
+		case payload.BackendHealthy && !wasHealthy:
+			// A stalled agent resuming on the same connection (or a reconnect
+			// that heartbeats on the old session) produces no "registered"
+			// otherwise, so a watcher that stamped the replica lost stays
+			// wrong until the next snapshot. Payload matches /register's.
+			r.registrationNotifier.Publish(domain.RegistrationEvent{
+				EventType:    domain.RegistrationRegistered,
+				DeploymentID: a.Metadata.DeploymentID,
+				ReplicaID:    a.Metadata.ReplicaID,
+				AgentID:      peerIDStr,
+				Timestamp:    time.Now().UTC(),
+			})
+		case !payload.BackendHealthy && prevBackendHealthy:
+			// Symmetric to the recovery "registered": a backend going
+			// unhealthy takes the agent out of the routing pool, so tell the
+			// watcher now instead of leaving it to the snapshot. The
+			// watcher's debounce collapses this with the healthMonitor's
+			// later missed-heartbeat event.
+			r.registrationNotifier.Publish(domain.RegistrationEvent{
+				EventType:    domain.RegistrationUnregistered,
+				DeploymentID: a.Metadata.DeploymentID,
+				ReplicaID:    a.Metadata.ReplicaID,
+				AgentID:      peerIDStr,
+				Timestamp:    time.Now().UTC(),
+			})
+		}
+	}
 	if err := r.storage.UpdateAgentStatus(session.PeerID, payload.BackendHealthy, time.Now()); err != nil {
 		log.Warnf("handleAgentHeartbeat: storage update failed for %s: %v", peerIDStr, err)
 	}
 	r.metrics.AgentHealthUpdated(peerIDStr, region, engine, model, capacity, organization, machine, payload.BackendHealthy)
-	// Only the health change above is ordered with a disconnect; the rest
-	// runs outside the lock, so heartbeats of different agents and
-	// disconnects do not wait for each other.
+	// Only the health change and its registration event are ordered with a
+	// disconnect; the rest runs outside the lock, so heartbeats of different
+	// agents and disconnects do not wait for each other.
 	r.connHealthMu.Unlock()
 
 	if payload.BackendHealthy {
@@ -1984,6 +2033,7 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 			r.executor.BroadcastCapacity(domain.PoolKey(model, session.Metadata.ReservedFor))
 			if r.wake != nil && session.Metadata.ReservedFor == domain.SharedPool {
 				r.wake.Wake(model) // held requests are the shared pool's only
+				r.demandFeed.Notify()
 			}
 		}
 	} else if prevBackendHealthy {
@@ -2060,7 +2110,10 @@ func (r *Router) agentDisconnected(peerID peer.ID) {
 		}
 		log.Infof("Agent %s disconnected — out of the routing pool until it reconnects", peerID.String()[:8])
 	}
-	r.connHealthMu.Unlock()
+	// Publish under connHealthMu, like the heartbeat's "registered": otherwise
+	// a heartbeat on a new connection could publish "registered" between the
+	// flip above and this publish, and this late "unregistered" would leave a
+	// connected agent marked lost.
 	if r.registrationNotifier != nil {
 		r.registrationNotifier.Publish(domain.RegistrationEvent{
 			EventType:    domain.RegistrationUnregistered,
@@ -2070,6 +2123,7 @@ func (r *Router) agentDisconnected(peerID peer.ID) {
 			Timestamp:    time.Now().UTC(),
 		})
 	}
+	r.connHealthMu.Unlock()
 }
 
 // installAgent puts a newly registered agent in the registry and reports
@@ -2183,49 +2237,109 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 }
 
 // healthMonitor periodically checks agent heartbeat timestamps and removes dead agents.
-func (r *Router) healthMonitor() {
+func (r *Router) healthMonitor(ctx context.Context) {
 	ticker := time.NewTicker(r.cfg.HealthCheckInterval)
 	defer ticker.Stop()
 
 	log.Infof("Health monitor started (check every %v, unhealthy after %v, remove after %v)",
 		r.cfg.HealthCheckInterval, r.cfg.UnhealthyAfter, r.cfg.RemoveAfter)
 
-	for range ticker.C {
+	var lastTick time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		now := time.Now()
 		var toRemove []peer.ID
 
-		// Read-only pass: mark unhealthy and collect dead agents.
-		// Unregister must NOT be called here — ForEach holds RLock and
-		// Unregister acquires write Lock, which deadlocks the same goroutine
-		// and causes Go's RWMutex to block all subsequent readers too.
-		r.agents.ForEach(func(id peer.ID, agent *domain.Agent) {
-			lastSeen := func() time.Time {
-				agent.RLock()
-				defer agent.RUnlock()
-				return agent.LastSeen
-			}()
+		// Read-only pass: mark unhealthy and collect dead agents. Unregister must
+		// NOT be called here — the removal runs after this pass.
+		//
+		// The registry is snapshotted first: the flip, its event and the status
+		// write happen under connHealthMu (so they cannot race a heartbeat's
+		// recovery "registered"), and holding the registry's RLock while waiting
+		// for connHealthMu would invert the lock order with installAgent, which
+		// takes connHealthMu and then the registry write lock.
+		//
+		// A router-side stall (GC, CPU starvation) leaves a long gap between
+		// ticks, so the first tick after it resumes can run before the queued
+		// heartbeats are handled: every agent then looks stale and the whole
+		// fleet would flap to lost. Skip the whole pass on a late tick — do
+		// not even flip: flipping would consume the healthy→unhealthy
+		// transition without publishing, and later ticks would never publish
+		// either. The next on-time tick flips and publishes.
+		late := !lastTick.IsZero() && now.Sub(lastTick) > 2*r.cfg.HealthCheckInterval
+		lastTick = now
+		for _, agent := range r.agents.List() {
+			if late {
+				continue
+			}
+			id := agent.ID
 
-			if time.Since(lastSeen) > r.cfg.UnhealthyAfter {
-				// Only count and log on the healthy→unhealthy transition.
-				if agent.IsHealthy() {
-					log.Warnf("Agent %s missed heartbeat, marking unhealthy", id.String()[:8])
-					r.counters.RecordAgentFailure(id)
-				}
-				agent.SetHealthy(false)
-				if err := r.storage.UpdateAgentStatus(id, false, lastSeen); err != nil {
-					log.Warnf("healthMonitor: storage update failed for %s: %v", id, err)
-				}
-				r.metrics.AgentHealthUpdated(
-					id.String(), agent.Metadata.Region, agent.Metadata.Engine, agent.Metadata.Model,
-					strconv.Itoa(agent.Metadata.Capacity), agent.Metadata.Organization, agent.Metadata.Machine, false,
-				)
-
-				if time.Since(lastSeen) > r.cfg.RemoveAfter {
-					toRemove = append(toRemove, id)
+			r.connHealthMu.Lock()
+			// The snapshot above was taken without the registry lock. A
+			// re-registration of the same peer replaces its *Agent (and holds
+			// connHealthMu while doing so), so acting on the stale pointer would
+			// flip and publish for an agent that already registered again. Skip
+			// when the registry no longer holds this pointer; the fresh agent has
+			// a fresh LastSeen and is handled on a later tick.
+			if r.agents.Get(id) != agent {
+				r.connHealthMu.Unlock()
+				continue
+			}
+			// Flip to unhealthy atomically and re-check LastSeen under the
+			// agent's own lock: a heartbeat may have refreshed LastSeen (and
+			// re-marked the agent healthy) after the snapshot was taken. Acting
+			// on the stale snapshot would clobber that heartbeat and publish an
+			// "unregistered" for a live agent. MarkUnhealthyIfStale reports
+			// stale=false in that case, so we leave the agent alone.
+			stale, wasHealthy, lastSeen := agent.MarkUnhealthyIfStale(r.cfg.UnhealthyAfter)
+			if !stale {
+				r.connHealthMu.Unlock()
+				continue
+			}
+			// Only count and log on the healthy→unhealthy transition.
+			if wasHealthy {
+				log.Warnf("Agent %s missed heartbeat, marking unhealthy", id.String()[:8])
+				r.counters.RecordAgentFailure(id)
+				// Fan out the "unregistered" event on the healthy→unhealthy
+				// transition: this is the silent-disconnect case (node crash,
+				// half-open TCP) where the libp2p disconnect notifier never
+				// fires. Without this, the watcher would only learn from the
+				// next 30s snapshot tick or the reaper's later removal, and
+				// the replica would keep billing while nothing can serve it.
+				// Same event shape as the disconnect handler's and the
+				// reaper's; the watcher's debounce collapses the duplicates
+				// a clean disconnect produces when several emitters fire.
+				if r.registrationNotifier != nil {
+					r.registrationNotifier.Publish(domain.RegistrationEvent{
+						EventType:    domain.RegistrationUnregistered,
+						DeploymentID: agent.Metadata.DeploymentID,
+						ReplicaID:    agent.Metadata.ReplicaID,
+						AgentID:      id.String(),
+						Timestamp:    time.Now().UTC(),
+					})
 				}
 			}
-		})
+			if err := r.storage.UpdateAgentStatus(id, false, lastSeen); err != nil {
+				log.Warnf("healthMonitor: storage update failed for %s: %v", id, err)
+			}
+			r.metrics.AgentHealthUpdated(
+				id.String(), agent.Metadata.Region, agent.Metadata.Engine, agent.Metadata.Model,
+				strconv.Itoa(agent.Metadata.Capacity), agent.Metadata.Organization, agent.Metadata.Machine, false,
+			)
+			r.connHealthMu.Unlock()
 
-		// Write pass: remove dead agents after ForEach has released RLock.
+			if time.Since(lastSeen) > r.cfg.RemoveAfter {
+				toRemove = append(toRemove, id)
+			}
+		}
+
+		// Write pass: remove dead agents after the read-only pass released the
+		// per-agent lock and connHealthMu.
 		// RecordDisconnect (called per agent below) already flushes that agent's
 		// counters to diskDB individually — no need to FlushAll here.
 		for _, id := range toRemove {
@@ -2267,13 +2381,15 @@ func (r *Router) healthMonitor() {
 			// metadata. Likely duplicates the libp2p Notifier (which fires on
 			// connection drop ~15-30s earlier); the watcher's debounce
 			// collapses near-duplicates.
-			r.registrationNotifier.Publish(domain.RegistrationEvent{
-				EventType:    domain.RegistrationUnregistered,
-				DeploymentID: agent.Metadata.DeploymentID,
-				ReplicaID:    agent.Metadata.ReplicaID,
-				AgentID:      id.String(),
-				Timestamp:    time.Now().UTC(),
-			})
+			if r.registrationNotifier != nil {
+				r.registrationNotifier.Publish(domain.RegistrationEvent{
+					EventType:    domain.RegistrationUnregistered,
+					DeploymentID: agent.Metadata.DeploymentID,
+					ReplicaID:    agent.Metadata.ReplicaID,
+					AgentID:      id.String(),
+					Timestamp:    time.Now().UTC(),
+				})
+			}
 			r.prefixIndex.RemoveAgent(id)
 			r.kvCursors.forget(id)
 			r.prefixLimits.forget(id)
@@ -2283,6 +2399,55 @@ func (r *Router) healthMonitor() {
 			log.Infof("Active agents: %d", r.agents.Count())
 		}
 	}
+}
+
+// setupBilling connects the router to the billing service when
+// BillingMode is central-gate (internal/billing). Off otherwise.
+func (r *Router) setupBilling() error {
+	cfg := r.cfg
+	if cfg.BillingMode != config.BillingModeCentralGate {
+		return nil
+	}
+	id := cfg.RouterID
+	if id == "" {
+		h, err := os.Hostname()
+		if err != nil || h == "" {
+			return errors.New("billing needs --router-id (the hostname is not available)")
+		}
+		id = h
+	}
+	site := cfg.BillingSite
+	if site == "" {
+		site = cfg.SyncSite
+	}
+	if cfg.BillingInsecure {
+		log.Warn("Billing: HIVENET_ROUTER_BILLING_INSECURE is set: http:// service URLs accepted (tests only)")
+	}
+	if cfg.BillingTokenFile == "" {
+		if !cfg.BillingInsecure {
+			return errors.New("billing needs HIVENET_ROUTER_BILLING_TOKEN_FILE (the router's credential for the billing service); set HIVENET_ROUTER_BILLING_INSECURE only for tests")
+		}
+		log.Warn("Billing: no HIVENET_ROUTER_BILLING_TOKEN_FILE: calls to the billing service carry no credential")
+	}
+	g, err := billing.New(billing.Config{
+		URLs:          cfg.BillingURLs,
+		RouterID:      id,
+		Site:          site,
+		TokenFile:     cfg.BillingTokenFile,
+		CAFile:        cfg.BillingCAFile,
+		AllowInsecure: cfg.BillingInsecure,
+		SpoolDir:      cfg.BillingSpoolDir,
+		TTLAllowed:    cfg.BillingTTL,
+		StaleCeiling:  cfg.BillingStaleCeiling,
+	})
+	if err != nil {
+		return err
+	}
+	r.metrics.Register(g.Collectors()...)
+	g.Start()
+	r.billing = g
+	log.Infof("Billing on: %d service URL(s), router %s, spool %q", len(cfg.BillingURLs), id, cfg.BillingSpoolDir)
+	return nil
 }
 
 // setupShared connects the rate and daily limiters to the other routers of

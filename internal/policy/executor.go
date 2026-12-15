@@ -416,13 +416,12 @@ func (e *Executor) NewSessionWithStrategy(model, strategy, capability string) *S
 	}
 
 	return &Session{
-		model:            model,
-		capability:       capability,
-		steps:            steps,
-		stepFailed:       make(map[peer.ID]struct{}),
-		executor:         e,
-		fallbackProvider: pol.FallbackProvider,
-		lastReason:       ErrAllStepsExhausted,
+		model:      model,
+		capability: capability,
+		steps:      steps,
+		stepFailed: make(map[peer.ID]struct{}),
+		executor:   e,
+		lastReason: ErrAllStepsExhausted,
 	}
 }
 
@@ -473,14 +472,13 @@ type stepExhaustDiag struct {
 // Session is a stateful per-request cursor over the policy steps.
 // It is NOT safe for concurrent use — each request must have its own Session.
 type Session struct {
-	model            string
-	capability       string // "llm", "embedding", or "reranker" — filters agent selection
-	steps            []resolvedStep
-	stepIdx          int
-	stepTries        int
-	stepFailed       map[peer.ID]struct{} // agents that failed a forward in the current step
-	executor         *Executor
-	fallbackProvider *FallbackProvider // snapshotted from policy at session creation
+	model      string
+	capability string // "llm", "embedding", or "reranker" — filters agent selection
+	steps      []resolvedStep
+	stepIdx    int
+	stepTries  int
+	stepFailed map[peer.ID]struct{} // agents that failed a forward in the current step
+	executor   *Executor
 	// lastReason records the most recent explanation for why buildCandidates returned
 	// zero candidates. It is set at routing time (not post-hoc) so the error code
 	// reflects the actual state seen during selection — avoiding the stale-snapshot
@@ -757,12 +755,6 @@ func (s *Session) StepMaxTries() int {
 		return s.steps[s.stepIdx].maxTries
 	}
 	return 0
-}
-
-// FallbackProvider returns the policy's last-resort provider configuration,
-// or nil if none was declared. It is snapshotted at session creation time.
-func (s *Session) FallbackProvider() *FallbackProvider {
-	return s.fallbackProvider
 }
 
 // buildCandidates applies the three filter layers for the given step and

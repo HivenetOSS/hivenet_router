@@ -5,6 +5,7 @@ package policy
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -140,7 +141,6 @@ func LoadBytes(data []byte) (*Policy, error) {
 		return nil, err
 	}
 	warnCapacityGate(&p)
-	warnFallbackProvider(&p)
 	return &p, nil
 }
 
@@ -166,16 +166,14 @@ func LoadModelDocBytes(data []byte) (*Policy, error) {
 		return nil, err
 	}
 	warnCapacityGate(&p)
-	warnFallbackProvider(&p)
 	return &p, nil
 }
 
-// warnFallbackProvider warns that fallback_provider is deprecated.
-func warnFallbackProvider(p *Policy) {
-	if p.FallbackProvider != nil {
-		log.Warnf("policy: fallback_provider is deprecated and will be removed: it sends any client's requests to the operator's provider account; give clients an external_fallback (their own provider key) on their API key instead")
-	}
-}
+// ErrFallbackProviderRemoved rejects a policy that still declares the removed
+// fallback_provider: it sent every client's requests to the operator's provider
+// account. Bring your own key replaced it: an API key's external_fallback is
+// the client's own provider account, which the client pays directly.
+var ErrFallbackProviderRemoved = errors.New("policy: fallback_provider was removed: give each client's API key an external_fallback (bring your own key) instead; see docs/routing/provider-fallback")
 
 // warnCapacityGate warns when a policy gates on capacity_utilization: agents
 // registered over the network declare no capacity, so for them the gate has
@@ -198,6 +196,9 @@ func warnCapacityGate(p *Policy) {
 // found. It also normalises and validates the admission-control fields (mode,
 // per-request caps, shed_if), mutating p to fill in the mode default.
 func Validate(p *Policy) error {
+	if p.RemovedFallbackProvider != nil {
+		return ErrFallbackProviderRemoved
+	}
 	if err := validateAdmissionGates(p); err != nil {
 		return err
 	}
@@ -211,14 +212,6 @@ func Validate(p *Policy) error {
 		}
 		if err := validateStep(name, fb.PolicyStep); err != nil {
 			return err
-		}
-	}
-	if fp := p.FallbackProvider; fp != nil {
-		if fp.Engine == "" {
-			return fmt.Errorf("policy: fallback_provider.engine is required")
-		}
-		if fp.Model == "" {
-			return fmt.Errorf("policy: fallback_provider.model is required")
 		}
 	}
 	return nil

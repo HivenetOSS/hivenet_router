@@ -31,7 +31,7 @@ func newAdminKeyHandlers(pol *policy.Policy) (*api.Handlers, *auth.DynamicKeyPro
 	reg := auth.NewDynamicKeyProvider()
 	h := api.NewHandlers(
 		nil, nil, nil, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, reg, nil, nil, nil,
 		nil, nil, nil, nil,
 		nil, nil,

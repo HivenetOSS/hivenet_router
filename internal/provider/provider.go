@@ -14,9 +14,10 @@ import (
 )
 
 // Provider is the abstraction for a closed-source AI API used as last-resort fallback.
-// When all local routing steps are exhausted, the processor calls Complete on the
-// configured provider, forwarding the original request with the model overridden
-// by the value declared in the policy's fallback_provider block.
+// When all local routing steps are exhausted and the request's API key carries an
+// external_fallback (bring your own key), the processor builds a provider with the
+// client's credential and calls Complete, forwarding the original request with the
+// model overridden by the one the external_fallback names.
 type Provider interface {
 	// Name returns the canonical provider name ("openai", "anthropic").
 	Name() string
