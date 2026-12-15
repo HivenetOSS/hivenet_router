@@ -88,6 +88,12 @@ jobs:
             GIT_COMMIT=${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          # Keep the Go build cached (the slow part) but always rebuild the
+          # runtime stage on the newest base image: a cached `apt-get upgrade`
+          # / `apk upgrade` layer would miss security fixes published since
+          # and fail the Trivy scan below.
+          no-cache-filters: runtime
+          pull: true
           provenance: true  # embed SLSA build provenance in the image
           sbom: true        # embed a software bill of materials in the image
 

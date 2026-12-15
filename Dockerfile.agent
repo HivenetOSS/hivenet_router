@@ -24,7 +24,7 @@ RUN OUT=/licenses ./scripts/collect-licenses.sh ./cmd/agent
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
 # debian:bookworm-slim provides glibc required by the CGO-linked binary.
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
 
 # Refresh base packages so the runtime picks up security fixes that land in the
 # Debian repo after the bookworm-slim manifest was published (for example
