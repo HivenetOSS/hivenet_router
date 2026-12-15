@@ -51,7 +51,7 @@ func TestLearnsInputRatioFromResponse(t *testing.T) {
 		// The backend reports a higher prompt_tokens than the cold estimate
 		// (4000 over 8 KB ≈ 0.49 tokens/byte vs cold 0.3125), so the ratio must rise.
 		pending.Response <- &domain.ChatResponse{
-			RawBytes: []byte(`{"ok":true}`),
+			RawBytes: domain.NewContent([]byte(`{"ok":true}`)),
 			Usage:    domain.Usage{PromptTokens: learnPromptTokens, CompletionTokens: 5, TotalTokens: learnPromptTokens + 5},
 		}
 	case <-time.After(time.Second):
@@ -97,7 +97,7 @@ func TestDoesNotLearnFromImageRequest(t *testing.T) {
 	select {
 	case pending := <-q:
 		pending.Response <- &domain.ChatResponse{
-			RawBytes: []byte(`{"ok":true}`),
+			RawBytes: domain.NewContent([]byte(`{"ok":true}`)),
 			Usage:    domain.Usage{PromptTokens: 4000, CompletionTokens: 5, TotalTokens: 4005}, // text + image tokens
 		}
 	case <-time.After(time.Second):
@@ -206,7 +206,7 @@ func TestDoesNotLearnFromProviderFallback(t *testing.T) {
 	select {
 	case pending := <-q:
 		pending.Response <- &domain.ChatResponse{
-			RawBytes:    []byte(`{"ok":true}`),
+			RawBytes:    domain.NewContent([]byte(`{"ok":true}`)),
 			ProcessedBy: "provider:openai",
 			Usage:       domain.Usage{PromptTokens: learnPromptTokens, CompletionTokens: 5, TotalTokens: learnPromptTokens + 5},
 		}
@@ -240,7 +240,7 @@ func TestDoesNotLearnFromShortPrompt(t *testing.T) {
 	select {
 	case pending := <-q:
 		pending.Response <- &domain.ChatResponse{
-			RawBytes: []byte(`{"ok":true}`),
+			RawBytes: domain.NewContent([]byte(`{"ok":true}`)),
 			Usage:    domain.Usage{PromptTokens: 80, CompletionTokens: 5, TotalTokens: 85},
 		}
 	case <-time.After(time.Second):

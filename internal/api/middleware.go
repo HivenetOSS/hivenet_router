@@ -97,7 +97,7 @@ func BodyLimitMiddleware(maxBytes int64) gin.HandlerFunc {
 // once it has answered 400 because the body could not be read.
 func requestBody(c *gin.Context) (body []byte, ok bool) {
 	if body, ok := cachedBody(c); ok {
-		return body, true
+		return body.Bytes(), true
 	}
 	b, err := io.ReadAll(c.Request.Body)
 	if err != nil {

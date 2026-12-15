@@ -223,7 +223,7 @@ func (e *SGLangEngine) monotonicDecodeSeconds(raw float64, requests *float64) *f
 }
 
 func (e *SGLangEngine) ForwardChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, req domain.ChatRequest, options ...EngineOption) ([]byte, http.Header, error) {
-	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes, e.Name(), options...)
+	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes.Bytes(), e.Name(), options...)
 }
 
 // Warm runs a first generation: SGLang reports healthy before it has

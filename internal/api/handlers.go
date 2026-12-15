@@ -609,7 +609,7 @@ func (m reqMeta) budget() auth.DailyBudget {
 func (h *Handlers) parsePassthroughRequest(c *gin.Context, req *domain.ChatRequest) bool {
 	// ShouldBindBodyWith allows body re-reading if middleware already cached it.
 	if err := c.ShouldBindBodyWith(req, binding.JSON); err != nil {
-		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, "Invalid request: "+err.Error(), domain.SourceRouter)
+		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, "Invalid request: "+domain.DescribeDecodeError(err), domain.SourceRouter)
 		return false
 	}
 	// Model must be non-empty and bounded to keep Prometheus label cardinality finite.
@@ -1328,7 +1328,7 @@ func captureRawBody(c *gin.Context, req *domain.ChatRequest, requestID string) b
 		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeInvalidParameter, "request body is nil", domain.SourceBackend)
 		return false
 	}
-	req.RawBytes = rawBytes
+	req.RawBytes = domain.NewContent(rawBytes)
 	if req.HttpHeaders != nil {
 		req.HttpHeaders.Del("Content-Length") // forward path sets the correct length
 	}
@@ -1406,7 +1406,7 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	c.Status(http.StatusOK)
 
 	if resp.Body == nil {
-		c.Writer.Write(resp.RawBytes) //nolint:errcheck
+		c.Writer.Write(resp.RawBytes.Bytes()) //nolint:errcheck
 		// A provider-fallback response is served off-box on the operator's cloud
 		// account: it consumes no local decode throughput (so no OTPM charge) and
 		// its prompt_tokens come from the PROVIDER's tokenizer, which must not
@@ -1801,7 +1801,7 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 
 	chatReq := &domain.ChatRequest{
 		Model:       req.Model,
-		RawBytes:    rawBytes,
+		RawBytes:    domain.NewContent(rawBytes),
 		HttpHeaders: forwardHeaders(c, false),
 	}
 
@@ -1875,7 +1875,7 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 			h.estimator.Observe(req.Model, input.TextBytes, resp.Usage.PromptTokens)
 		}
 		h.copyBackendHeaders(c, resp.HttpHeaders, m.requestID)
-		c.Data(http.StatusOK, "application/json", resp.RawBytes)
+		c.Data(http.StatusOK, "application/json", resp.RawBytes.Bytes())
 
 	case err := <-pending.Error:
 		var re *domain.RouterError

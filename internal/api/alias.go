@@ -127,9 +127,9 @@ func (h *Handlers) resolveAlias(c *gin.Context, alias string) bool {
 	if !ok {
 		return fail(http.StatusBadRequest, domain.ErrCodeRequestInvalid, decisionOutcomeInvalid, "request body is required")
 	}
-	view, err := semantic.ParseView(body, semantic.DialectForPath(path), spec.StripMarkers)
+	view, err := semantic.ParseView(body.Bytes(), semantic.DialectForPath(path), spec.StripMarkers)
 	if err != nil {
-		return fail(http.StatusBadRequest, domain.ErrCodeRequestInvalid, decisionOutcomeInvalid, "Invalid request: "+err.Error())
+		return fail(http.StatusBadRequest, domain.ErrCodeRequestInvalid, decisionOutcomeInvalid, "Invalid request: "+domain.DescribeDecodeError(err))
 	}
 
 	allowSet, unrestricted := h.allowedModels(c)
@@ -165,13 +165,13 @@ func (h *Handlers) resolveAlias(c *gin.Context, alias string) bool {
 			fmt.Sprintf("no model available for %q: %s", alias, describeFiltered(d.FilteredOut, allowed)))
 	}
 
-	patched, err := replaceTopLevelModel(body, d.Model)
+	patched, err := replaceTopLevelModel(body.Bytes(), d.Model)
 	// decision_us covers everything the alias adds: parse, resolve and rewrite.
 	h.logDecision(c, path, d, err, time.Since(start))
 	if err != nil {
 		return fail(http.StatusBadRequest, domain.ErrCodeRequestInvalid, decisionOutcomeInvalid, "Invalid request: "+err.Error())
 	}
-	c.Set(ctxKeyClientBody, body) // the bytes the client sent: a redirect token hashes these
+	c.Set(ctxKeyClientBody, body.Bytes()) // the bytes the client sent: a redirect token hashes these
 	c.Set(gin.BodyBytesKey, patched)
 	c.Set(ctxKeyPeekedModel, d.Model)
 	c.Set(auditKeySemanticRoute, d.Route)
@@ -237,13 +237,13 @@ func (h *Handlers) logDecision(c *gin.Context, path string, d semantic.Decision,
 
 // cachedBody returns the body bytes cached by ShouldBindBodyWith (peekModel
 // populated it).
-func cachedBody(c *gin.Context) ([]byte, bool) {
+func cachedBody(c *gin.Context) (domain.Content, bool) {
 	cb, ok := c.Get(gin.BodyBytesKey)
 	if !ok {
-		return nil, false
+		return domain.Content{}, false
 	}
 	b, ok := cb.([]byte)
-	return b, ok
+	return domain.NewContent(b), ok
 }
 
 // callerIdentity scopes task pins and fingerprints to one API key: its key

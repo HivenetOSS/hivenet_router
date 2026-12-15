@@ -79,13 +79,13 @@ func (p *openAIProvider) Complete(ctx context.Context, req *domain.ChatRequest, 
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, &HTTPError{Provider: "openai", Status: resp.StatusCode, Body: string(errBody)}
+		errBody, _ := domain.ReadContent(io.LimitReader(resp.Body, 4096))
+		return nil, &HTTPError{Provider: "openai", Status: resp.StatusCode, Body: domain.NewText(string(errBody.Bytes()))}
 	}
 
 	var chatResp domain.ChatResponse
 	if err := json.NewDecoder(resp.Body).Decode(&chatResp); err != nil {
-		return nil, fmt.Errorf("openai: decode response: %w", err)
+		return nil, fmt.Errorf("openai: decode response: %s", domain.DescribeDecodeError(err)) // a decode error quotes the response
 	}
 
 	if len(chatResp.Choices) == 0 {

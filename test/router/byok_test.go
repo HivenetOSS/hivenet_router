@@ -99,8 +99,8 @@ func TestBYOK_Fallback(t *testing.T) {
 			} `json:"choices"`
 			ProcessedBy string `json:"processed_by"`
 		}
-		if err := json.Unmarshal(resp.RawBytes, &body); err != nil || len(body.Choices) != 1 || body.Choices[0].Message.Content != "hi" || body.ProcessedBy != "" {
-			t.Errorf("body %s: want the provider's answer as OpenAI JSON, without processed_by", resp.RawBytes)
+		if err := json.Unmarshal(resp.RawBytes.Bytes(), &body); err != nil || len(body.Choices) != 1 || body.Choices[0].Message.Content != "hi" || body.ProcessedBy != "" {
+			t.Errorf("body %s: want the provider's answer as OpenAI JSON, without processed_by", resp.RawBytes.Bytes())
 		}
 	})
 	t.Run("scope all still allows it", func(t *testing.T) {
@@ -148,7 +148,7 @@ func TestBYOK_Fallback(t *testing.T) {
 			t.Fatalf("resp %+v byok calls %d, want no provider call", resp, calls.Load())
 		}
 		var re *domain.RouterError
-		if !errors.As(err, &re) || !strings.Contains(re.Message, "only non-streaming") {
+		if !errors.As(err, &re) || !strings.Contains(re.Message.Reveal(), "only non-streaming") {
 			t.Fatalf("err %v, want a message about non-streaming requests", err)
 		}
 	})
@@ -162,7 +162,7 @@ func TestBYOK_Fallback(t *testing.T) {
 		t.Cleanup(func() { base = srv.URL })
 		_, err := run(t, "", byok)
 		var re *domain.RouterError
-		if !errors.As(err, &re) || !strings.Contains(re.Message, "Incorrect API key provided") || re.Source != domain.SourceBackend {
+		if !errors.As(err, &re) || !strings.Contains(re.Message.Reveal(), "Incorrect API key provided") || re.Source != domain.SourceBackend {
 			t.Fatalf("err %v, want the provider's message, from the backend", err)
 		}
 	})

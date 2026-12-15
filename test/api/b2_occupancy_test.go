@@ -123,7 +123,7 @@ func TestB2_ReleasedOnSuccess(t *testing.T) {
 		if sumW, count := ctrl.Occupancy(b2Model); sumW == 0 || count != 1 {
 			t.Errorf("reservation must be held in flight; got sumW=%d count=%d", sumW, count)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
@@ -214,7 +214,7 @@ func TestB2_DeclaredFootprintReservedUpFront(t *testing.T) {
 		if sumW, _ := ctrl.Occupancy(b2Model); sumW != 104 {
 			t.Errorf("declared footprint must be input+max_tokens=104; got %d", sumW)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
@@ -236,7 +236,7 @@ func TestB2_UndeclaredFootprintInputOnly(t *testing.T) {
 		if sumW, _ := ctrl.Occupancy(b2Model); sumW != 4 {
 			t.Errorf("undeclared footprint must be input only (4); got %d", sumW)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
@@ -261,7 +261,7 @@ func TestB2_InertWhenNoBudget(t *testing.T) {
 		if sumW, count := ctrl.Occupancy(b2Model); sumW != 0 || count != 0 {
 			t.Errorf("an inert budget must hold no occupancy; got sumW=%d count=%d", sumW, count)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
@@ -294,7 +294,7 @@ func TestB2_MaxInflightBackstop(t *testing.T) {
 		t.Fatalf("second concurrent request must hit the max_inflight backstop (429), got %d", w2.Code)
 	}
 
-	pending1.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+	pending1.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	<-done1
 	if sumW, count := ctrl.Occupancy(b2Model); sumW != 0 || count != 0 {
 		t.Fatalf("occupancy must be zero once the first request completes; got sumW=%d count=%d", sumW, count)
@@ -318,7 +318,7 @@ func TestB2_NegativeMaxTokens_TreatedAsUndeclared(t *testing.T) {
 		if sumW, count := ctrl.Occupancy(b2Model); sumW <= 0 || count != 1 {
 			t.Errorf("footprint must be the positive input estimate, not input-1000; got sumW=%d count=%d", sumW, count)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
@@ -356,7 +356,7 @@ func TestB2_BudgetScalesWithHealthyReplicas(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("a footprint within the scaled pool budget must be admitted")
 	}

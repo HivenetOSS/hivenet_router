@@ -57,8 +57,10 @@ type ChatRequest struct {
 	// Original submitted request Headers.
 	// This includes all custom headers added by the openAI client library.
 	HttpHeaders http.Header `json:"-"`
-	// RawBytes holds the original request body bytes for seamless forwarding to the backend engine.
-	RawBytes []byte `json:"-"`
+	// RawBytes holds the original request body for seamless forwarding to
+	// the backend engine: customer content, so a Content (redacted in logs;
+	// RawBytes.Bytes() only where it is forwarded).
+	RawBytes Content `json:"-"`
 
 	// images caches ImageInfos: the sizes of the request's images, read once.
 	images     []ImageInfo
@@ -76,29 +78,29 @@ type ChatCompletionMessage struct {
 // never match the []ContentPart case.
 func (m *ChatCompletionMessage) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role    string  `json:"role"`
+		Content Content `json:"content"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	m.Role = raw.Role
-	if len(raw.Content) == 0 {
-		return nil
+	if raw.Content.Len() == 0 {
+		return nil // absent or null
 	}
 	// Try string first (most common case).
 	var s string
-	if err := json.Unmarshal(raw.Content, &s); err == nil {
+	if err := json.Unmarshal(raw.Content.Bytes(), &s); err == nil {
 		m.Content = s
 		return nil
 	}
 	// Try array of content parts (VLM / audio).
 	var parts []ContentPart
-	if err := json.Unmarshal(raw.Content, &parts); err == nil {
+	if err := json.Unmarshal(raw.Content.Bytes(), &parts); err == nil {
 		m.Content = parts
 		return nil
 	}
-	return fmt.Errorf("unsupported content type in message: %s", raw.Content)
+	return fmt.Errorf("unsupported content type in message (%d bytes)", raw.Content.Len()) // never the content itself
 }
 
 type ContentPart struct {
@@ -115,8 +117,8 @@ type ImageURLConfig struct {
 }
 
 type InputAudioConfig struct {
-	Data   string `json:"data"`   // Base64 encoded audio
-	Format string `json:"format"` // "wav", "mp3"
+	Data        string `json:"data"`   // Base64 encoded audio
+	AudioFormat string `json:"format"` // "wav", "mp3" (not named Format: the struct's Format method redacts it)
 }
 
 type AudioConfig struct {
@@ -139,7 +141,7 @@ type ChatResponse struct {
 	// additional internal fields, not in the OpenAI spec
 	// removed when sending the response to the client
 	HttpHeaders http.Header   `json:"-"`
-	RawBytes    []byte        `json:"-"`
+	RawBytes    Content       `json:"-"` // the response body, for the client: customer content
 	Body        io.ReadCloser `json:"-"` // non-nil for streaming responses; handler must Close
 	// UsageEstimated reports that Usage of an embedding or rerank response is
 	// the router's estimate: the backend reported no usage, or one not in

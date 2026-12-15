@@ -62,7 +62,7 @@ func forwardOpenAIChatCompletion(ctx context.Context, baseURL string, httpClient
 	span.SetAttributes(attribute.Int("backend.status_code", resp.StatusCode))
 	if resp.StatusCode != http.StatusOK {
 		span.SetStatus(codes.Error, fmt.Sprintf("backend returned HTTP %d", resp.StatusCode))
-		return nil, resp.Header.Clone(), &BackendError{HTTPStatus: resp.StatusCode, Body: body}
+		return nil, resp.Header.Clone(), &BackendError{HTTPStatus: resp.StatusCode, Body: domain.NewContent(body)}
 	}
 	return body, resp.Header.Clone(), nil
 }
@@ -110,7 +110,7 @@ func forwardStreamingResponse(ctx context.Context, w http.ResponseWriter, baseUR
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		span.SetStatus(codes.Error, fmt.Sprintf("backend returned HTTP %d", resp.StatusCode))
-		return &BackendError{HTTPStatus: resp.StatusCode, Body: body}
+		return &BackendError{HTTPStatus: resp.StatusCode, Body: domain.NewContent(body)}
 	}
 
 	domain.CopyHttpHeaders(w.Header(), resp.Header)
