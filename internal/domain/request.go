@@ -120,6 +120,19 @@ type PendingRequest struct {
 	// io.Copy returns (same visibility guarantee as the token totals).
 	StreamedPromptExact atomic.Bool
 
+	// StreamTruncated is why the processor ended a stream the backend broke
+	// ("upstream_error", "missing_terminal"), or "" when it was not. Written
+	// with the streamed totals, read by the handler after io.Copy returns
+	// (same visibility guarantee): billing records such a stream as
+	// interrupted, not billed.
+	StreamTruncated atomic.Value // string
+
+	// StreamDone is closed by the processor's streaming goroutine once the
+	// totals above are stored. Set (before the handler sees the response) only
+	// for a streamed response. A handler whose copy failed (the client went
+	// away) waits on it, so the totals it reads are the final ones.
+	StreamDone chan struct{}
+
 	// StreamedCachedTokens is the prompt tokens the engine reported serving
 	// from its prefix cache on a streamed response, bounded to
 	// StreamedPromptTokens, and StreamedCachedKnown whether it reported them
@@ -157,6 +170,23 @@ type PendingRequest struct {
 	// handler releases it on every other path.
 	DailyHold       TokenHold
 	HeldInputTokens int
+
+	// Usage meters this request for the billing service, or nil when billing
+	// is off. Set by the handler before enqueue; the handler also ends it.
+	Usage UsageMeter
+}
+
+// UsageMeter is the processor's view of a billed request (internal/billing):
+// it reports streamed output as it grows and lets billing stop the backend
+// call. Implementations are safe for concurrent use.
+type UsageMeter interface {
+	// Bind registers the cancel func of the backend call; billing calls it
+	// to cut the request (at once if it was already cut).
+	Bind(cancel context.CancelFunc)
+	// Track reports the output tokens streamed so far.
+	Track(outputTokens int)
+	// Cut reports why billing stopped the request ("" if it did not).
+	Cut() string
 }
 
 // TokenHold is tokens held on a request's daily budgets until it is known

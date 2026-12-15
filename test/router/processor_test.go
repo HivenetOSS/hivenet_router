@@ -442,3 +442,48 @@ func TestProcessor_UnsentRequestLeavesAgentCounters(t *testing.T) {
 		t.Errorf("agent counters moved: success rate %v, srtt %v, consecutive fails %d; want nothing recorded", successRate, srtt, fails)
 	}
 }
+
+// cutMeter is a billing meter (domain.UsageMeter) whose request billing has
+// already stopped.
+type cutMeter struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+}
+
+func (m *cutMeter) Bind(c context.CancelFunc) { m.mu.Lock(); m.cancel = c; m.mu.Unlock(); c() }
+func (m *cutMeter) Track(int)                 {}
+func (m *cutMeter) Cut() string               { return "no_credits" }
+
+// TestProcessor_BillingCutIsNotRetried: a request billing stops while its
+// forward is in flight fails with insufficient_credits after one attempt —
+// the cancelled call says nothing about the agent and no other agent may
+// serve it.
+func TestProcessor_BillingCutIsNotRetried(t *testing.T) {
+	var attempts atomic.Int32
+	queue, fake := newProcessor(t, func(ctx context.Context, a *domain.Agent, p *domain.PendingRequest) (*domain.ChatResponse, float64, error) {
+		attempts.Add(1)
+		defer a.DecrementLoad()
+		cctx, cancel := context.WithCancel(ctx)
+		p.Usage.Bind(cancel) // as forwardToAgent does; the meter cuts at once
+		<-cctx.Done()
+		return nil, 1, domain.NewRouterError(domain.ErrCodeBackendError, "context canceled", domain.SourceRouter)
+	})
+	pending := newPending()
+	pending.Usage = &cutMeter{}
+	queue <- pending
+	_, err := awaitResult(t, pending)
+
+	var re *domain.RouterError
+	if !errors.As(err, &re) || re.Code != domain.ErrCodeInsufficientCredits {
+		t.Fatalf("error = %v, want code %s", err, domain.ErrCodeInsufficientCredits)
+	}
+	if n := attempts.Load(); n != 1 {
+		t.Fatalf("forward attempts = %d, want 1", n)
+	}
+	if fake.count() != 0 {
+		t.Fatal("a billing cut evicted the agent")
+	}
+	if got := domain.HTTPStatusFor(re.Code); got != 402 {
+		t.Fatalf("status for %s = %d, want 402", re.Code, got)
+	}
+}

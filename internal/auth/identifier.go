@@ -31,6 +31,20 @@ const (
 // reservedTenantIDs are the tenants the router assigns itself.
 var reservedTenantIDs = []string{NoAuthTenantID, AdminTenantID, AnonymousID}
 
+// IsReservedTenant reports whether tenant is one the router assigns itself
+// (no auth, admin, anonymous) rather than a customer account; "" counts too.
+func IsReservedTenant(tenant string) bool {
+	if tenant == "" {
+		return true
+	}
+	for _, r := range reservedTenantIDs {
+		if strings.EqualFold(tenant, r) {
+			return true
+		}
+	}
+	return false
+}
+
 // validateOwner rejects an owner (tenant) that is not a safe identifier or
 // that names a tenant the router assigns itself. Compared case-insensitively:
 // "Admin" would read as the admin tenant in a log or on a dashboard.
