@@ -114,6 +114,7 @@ The timestamp and values above are examples.
 | `kind` | Present on inference requests: `chat` (chat completions and `/v1/messages`), `embedding` or `rerank`. `/v1/messages/count_tokens` has none |
 | `cached_source` | Present on inference requests: `exact` when `cached_input_tokens` is the engine's count, `unknown` when the engine reported none (`cached_input_tokens` is then `0`) |
 | `usage_source` | Present on answered inference requests: `exact` when the token counts are the backend's usage, `estimated` when they are the router's estimate (the backend reported none, or, like Infinity, counts characters) |
+| `billing_mode` | Present when [billing](/security/billing) is on, on inference requests that passed authentication and quotas (never on `/v1/messages/count_tokens`): `reserved` for a key with a `reservation`, which the billing service never sees; `central-gate` for every other request |
 | `router_id` | Present when the router runs with `--router-id`: the router that wrote the line. Several routers of a site can write to one log; a retried or redirected request appears on more than one |
 
 ### Cached input
