@@ -38,7 +38,7 @@ func TestLearnsInputRatioFromResponse(t *testing.T) {
 	exec := policy.NewExecutor(nil, nil, &policy.Policy{}, 0, 0)
 	h := api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		nil, nil, nil, nil, nil, est,
 	)
@@ -73,7 +73,7 @@ func learnHandler(q chan *domain.PendingRequest, est *tokenizer.Estimator) *api.
 	exec := policy.NewExecutor(nil, nil, &policy.Policy{}, 0, 0)
 	return api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		nil, nil, nil, nil, nil, est,
 	)
@@ -189,8 +189,8 @@ func TestDoesNotLearnFromStreamingEstimate(t *testing.T) {
 	}
 }
 
-// TestDoesNotLearnFromProviderFallback verifies a response served by the cloud
-// provider fallback is skipped for estimator learning: its prompt_tokens come
+// TestDoesNotLearnFromProviderFallback verifies a response served by an
+// external provider (BYOK) is skipped for estimator learning: its prompt_tokens come
 // from the provider's tokenizer, not the local model's, so folding them in
 // would mis-calibrate the local ratio (and its output is likewise not local
 // decode work — the same guard skips the OTPM charge).

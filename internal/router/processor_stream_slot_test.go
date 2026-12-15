@@ -27,7 +27,7 @@ func newTestProcessor(t *testing.T) *RequestProcessor {
 	t.Helper()
 	m := metrics.NewRouterMetrics()
 	counters := metrics.NewUniversalCounterStore(testutil.NoopStorage{}, m)
-	return NewRequestProcessor(nil, nil, nil, m, counters, 1, nil, nil)
+	return NewRequestProcessor(nil, nil, nil, m, counters, 1, nil)
 }
 
 // blockingReader emits its data, then blocks until done is closed — a stand-in
@@ -195,7 +195,7 @@ func TestSlotRelease_WakesWaiterOnlyWhenStreamEnds(t *testing.T) {
 	counters := metrics.NewUniversalCounterStore(testutil.NoopStorage{}, m)
 	exec := policy.NewExecutor(fixedLister{agent}, policy.NewEvaluator(testutil.NoopStorage{}, counters),
 		&policy.Policy{RoutingPolicy: policy.PolicyStep{Strategy: "least-loaded", MaxTries: 1}}, 3, 30)
-	p := NewRequestProcessor(nil, exec, nil, m, counters, 1, nil, nil)
+	p := NewRequestProcessor(nil, exec, nil, m, counters, 1, nil)
 
 	if !agent.TryAcquireSlot() {
 		t.Fatal("failed to acquire slot")

@@ -8,6 +8,7 @@
 package policy_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -221,14 +222,14 @@ func TestValidate_Errors(t *testing.T) {
 			"only one operator",
 		},
 		{
-			"fallback_provider missing engine",
-			"routing_policy:\n  strategy: least-loaded\nfallback_provider:\n  model: gpt-4\n",
-			"fallback_provider.engine is required",
+			"fallback_provider removed",
+			"routing_policy:\n  strategy: least-loaded\nfallback_provider:\n  engine: openai\n  model: gpt-4o\n",
+			"fallback_provider was removed",
 		},
 		{
-			"fallback_provider missing model",
-			"routing_policy:\n  strategy: least-loaded\nfallback_provider:\n  engine: openai\n",
-			"fallback_provider.model is required",
+			"fallback_provider removed, even incomplete",
+			"routing_policy:\n  strategy: least-loaded\nfallback_provider:\n  model: gpt-4\n",
+			"fallback_provider was removed",
 		},
 	}
 	for _, tc := range cases {
@@ -257,9 +258,6 @@ routing_policy:
 fallback_chain:
   - name: any-region
     strategy: least-loaded
-fallback_provider:
-  engine: openai
-  model: gpt-4o
 `
 	p, err := policy.LoadBytes([]byte(y))
 	if err != nil {
@@ -274,9 +272,6 @@ fallback_provider:
 	if len(p.FallbackChain) != 1 || p.FallbackChain[0].Name != "any-region" {
 		t.Errorf("fallback chain parsed wrong: %+v", p.FallbackChain)
 	}
-	if p.FallbackProvider == nil || p.FallbackProvider.Engine != "openai" {
-		t.Errorf("fallback provider parsed wrong: %+v", p.FallbackProvider)
-	}
 	rule := p.RoutingPolicy.ExcludeIf["kv_cache_utilization"]
 	if rule.GT == nil || *rule.GT != 0.9 {
 		t.Errorf("exclude_if gt not parsed: %+v", rule)
@@ -286,5 +281,27 @@ fallback_provider:
 func TestLoadBytes_BadYAML(t *testing.T) {
 	if _, err := policy.LoadBytes([]byte("routing_policy: [not-a-map")); err == nil {
 		t.Error("malformed YAML must error")
+	}
+}
+
+// TestFallbackProviderRemoved: a policy that still declares the removed
+// fallback_provider is rejected, global or per model, with or without its own
+// routing, so it never silently loses its external fallback. Bring your own
+// key (an API key's external_fallback) replaced it.
+func TestFallbackProviderRemoved(t *testing.T) {
+	const fp = "fallback_provider:\n  engine: openai\n  model: gpt-4o\n"
+	for _, tc := range []struct {
+		name string
+		load func([]byte) (*policy.Policy, error)
+		yaml string
+	}{
+		{"global policy", policy.LoadBytes, "routing_policy:\n  strategy: least-loaded\n" + fp},
+		{"per-model document with routing", policy.LoadModelDocBytes, "models: [m]\nrouting_policy:\n  strategy: least-loaded\n" + fp},
+		{"per-model document inheriting routing", policy.LoadModelDocBytes, "models: [auto]\nalias:\n  default_route: g\n  routes:\n    - { name: g, candidates: [{model: m}] }\n" + fp},
+	} {
+		_, err := tc.load([]byte(tc.yaml))
+		if !errors.Is(err, policy.ErrFallbackProviderRemoved) {
+			t.Errorf("%s: err = %v, want ErrFallbackProviderRemoved", tc.name, err)
+		}
 	}
 }

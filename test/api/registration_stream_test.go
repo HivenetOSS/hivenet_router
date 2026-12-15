@@ -45,7 +45,7 @@ func TestRegistrationStream_EmitsSSEFrame(t *testing.T) {
 	feed := newFakeFeed()
 	h := api.NewHandlers(
 		nil, nil, nil, time.Second,
-		nil, nil, nil, nil,
+		nil, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, feed,
 		nil, nil, nil, nil,
 		nil, nil,
@@ -122,7 +122,7 @@ func TestRegistrationStream_NotImplementedWhenNoFeed(t *testing.T) {
 
 	h := api.NewHandlers(
 		nil, nil, nil, time.Second,
-		nil, nil, nil, nil,
+		nil, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil, // registrationFeed = nil
 		nil, // admission controller = nil
 		nil, // engine-pressure provider = nil

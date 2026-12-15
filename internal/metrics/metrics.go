@@ -120,6 +120,16 @@ type RouterMetrics struct {
 	// tenantOutputTokens counts lifetime completion tokens per tenant.
 	tenantOutputTokens *prometheus.CounterVec
 
+	// tenantCachedInputTokens counts lifetime prompt tokens the engine
+	// reported serving from its prefix cache per tenant (a subset of
+	// tenantInputTokens).
+	tenantCachedInputTokens *prometheus.CounterVec
+
+	// cachedInputClamped counts responses whose engine-reported cached prompt
+	// tokens exceeded the prompt (or were negative) and were bounded to it.
+	// Labels: model.
+	cachedInputClamped *prometheus.CounterVec
+
 	// tenantRequestSuccess counts successfully served requests per tenant.
 	tenantRequestSuccess *prometheus.CounterVec
 
@@ -263,10 +273,6 @@ type RouterMetrics struct {
 	// and the client received a 503. Label: model.
 	policyExhausted *prometheus.CounterVec
 
-	// policyProviderFallbackRouted counts requests served by the closed-source
-	// provider fallback (after all local steps were exhausted). Label: model.
-	policyProviderFallbackRouted *prometheus.CounterVec
-
 	// --- Per-model wait queue metrics ---
 
 	// queueDepth is the instantaneous number of requests waiting for a
@@ -310,6 +316,9 @@ type RouterMetrics struct {
 	// semanticDecisionSeconds is the time an alias adds to a request (parse,
 	// resolve, body rewrite). Label: alias.
 	semanticDecisionSeconds *prometheus.HistogramVec
+	// imageTokenEstimateRatio is, per answered request with images, the
+	// backend's image tokens divided by the router's estimate, by model.
+	imageTokenEstimateRatio *prometheus.HistogramVec
 
 	// --- HTTP server RED metrics (Layer 1) ---
 
@@ -486,6 +495,20 @@ func NewRouterMetrics() *RouterMetrics {
 				Help: "Lifetime completion tokens per tenant, API key, and deployment.",
 			},
 			[]string{"tenant_id", "key_id", "deployment_id", "model"},
+		),
+		tenantCachedInputTokens: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "hivenet_tenant_cached_input_tokens_total",
+				Help: "Lifetime prompt tokens the engine reported serving from its prefix cache, per tenant, API key, and deployment (a subset of hivenet_tenant_input_tokens_total).",
+			},
+			[]string{"tenant_id", "key_id", "deployment_id", "model"},
+		),
+		cachedInputClamped: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "hivenet_cached_input_clamped_total",
+				Help: "Responses whose engine-reported cached prompt tokens were out of range (above the prompt tokens, or negative) and were bounded to the prompt.",
+			},
+			[]string{"model"},
 		),
 		tenantRequestSuccess: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
@@ -938,13 +961,6 @@ func NewRouterMetrics() *RouterMetrics {
 			},
 			[]string{"model"},
 		),
-		policyProviderFallbackRouted: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "hivenet_policy_provider_fallback_total",
-				Help: "Total requests served by the closed-source provider fallback after all local steps were exhausted.",
-			},
-			[]string{"model"},
-		),
 		queueDepth: prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name: "hivenet_queue_depth",
@@ -1054,6 +1070,14 @@ func NewRouterMetrics() *RouterMetrics {
 			},
 			[]string{"alias"},
 		),
+		imageTokenEstimateRatio: prometheus.NewHistogramVec(
+			prometheus.HistogramOpts{
+				Name:    "hivenet_image_token_estimate_ratio",
+				Help:    "Per answered request with images: the image tokens the backend counted divided by the router's estimate before sending, by model. 1 is exact; above 1 the estimate was low.",
+				Buckets: []float64{0.25, 0.5, 0.67, 0.8, 0.9, 1.1, 1.25, 1.5, 2, 4},
+			},
+			[]string{"model"},
+		),
 	}
 
 	m.registry.MustRegister(
@@ -1065,6 +1089,8 @@ func NewRouterMetrics() *RouterMetrics {
 		// Tenant billing metrics
 		m.tenantInputTokens,
 		m.tenantOutputTokens,
+		m.tenantCachedInputTokens,
+		m.cachedInputClamped,
 		m.tenantRequestSuccess,
 		m.tenantRequestFailed,
 		m.tenantRateLimited,
@@ -1138,7 +1164,6 @@ func NewRouterMetrics() *RouterMetrics {
 		m.policyPrimaryRouted,
 		m.policyFallbackRouted,
 		m.policyExhausted,
-		m.policyProviderFallbackRouted,
 		// Wait queue metrics
 		m.queueDepth,
 		m.admissionQueueDepth,
@@ -1154,6 +1179,7 @@ func NewRouterMetrics() *RouterMetrics {
 		// Semantic alias routing
 		m.semanticDecisions,
 		m.semanticDecisionSeconds,
+		m.imageTokenEstimateRatio,
 	)
 
 	// Go runtime metrics: goroutine count, memory, GC, scheduler latency.
@@ -1323,10 +1349,14 @@ func (m *RouterMetrics) PrimeTenantCounters(tenantID, keyID, deploymentID, model
 	m.tenantRequestFailed.With(labels).Add(0)
 	m.tenantInputTokens.With(labels).Add(0)
 	m.tenantOutputTokens.With(labels).Add(0)
+	m.tenantCachedInputTokens.With(labels).Add(0)
 }
 
-// TenantRequestSucceeded increments the tenant success counter and adds token counts.
-func (m *RouterMetrics) TenantRequestSucceeded(tenantID, keyID, deploymentID, model string, inputTokens, outputTokens int) {
+// TenantRequestSucceeded increments the tenant success counter and adds token
+// counts. cachedInputTokens is the part of inputTokens the engine reported
+// serving from its prefix cache (0 when it reported none); the caller bounds
+// it to inputTokens.
+func (m *RouterMetrics) TenantRequestSucceeded(tenantID, keyID, deploymentID, model string, inputTokens, outputTokens, cachedInputTokens int) {
 	labels := prometheus.Labels{"tenant_id": tenantID, "key_id": keyID, "deployment_id": deploymentID, "model": model}
 	m.tenantRequestSuccess.With(labels).Inc()
 	if inputTokens > 0 {
@@ -1335,6 +1365,15 @@ func (m *RouterMetrics) TenantRequestSucceeded(tenantID, keyID, deploymentID, mo
 	if outputTokens > 0 {
 		m.tenantOutputTokens.With(labels).Add(float64(outputTokens))
 	}
+	if cachedInputTokens > 0 {
+		m.tenantCachedInputTokens.With(labels).Add(float64(cachedInputTokens))
+	}
+}
+
+// CachedInputClamped counts a response whose engine-reported cached prompt
+// tokens were out of range and were bounded to the prompt tokens.
+func (m *RouterMetrics) CachedInputClamped(model string) {
+	m.cachedInputClamped.With(prometheus.Labels{"model": model}).Inc()
 }
 
 // TenantRequestFailed increments the tenant failure counter.
@@ -1648,12 +1687,6 @@ func (m *RouterMetrics) ResetAgentSeries() {
 	m.modelBackendFailureTotal.Reset()
 }
 
-// PolicyProviderFallbackRouted increments the counter for requests served by the
-// closed-source provider fallback after all local policy steps were exhausted.
-func (m *RouterMetrics) PolicyProviderFallbackRouted(model string) {
-	m.policyProviderFallbackRouted.With(prometheus.Labels{"model": model}).Inc()
-}
-
 // AgentUniversalUpdated refreshes all universal per-agent Prometheus metrics.
 // Called by UniversalCounterStore after every counter mutation.
 // successDelta and failedDelta are the increments since the last call (0 or 1).
@@ -1951,6 +1984,12 @@ func (m *RouterMetrics) PolicyReload(trigger, result string) {
 func (m *RouterMetrics) SemanticDecision(alias, route, source, outcome string, seconds float64) {
 	m.semanticDecisions.With(prometheus.Labels{"alias": alias, "route": route, "source": source, "outcome": outcome}).Inc()
 	m.semanticDecisionSeconds.With(prometheus.Labels{"alias": alias}).Observe(seconds)
+}
+
+// ImageTokenEstimate records how the image tokens the backend counted compare
+// with the router's estimate before sending: ratio = counted / estimated.
+func (m *RouterMetrics) ImageTokenEstimate(model string, ratio float64) {
+	m.imageTokenEstimateRatio.With(prometheus.Labels{"model": model}).Observe(ratio)
 }
 
 // RegisterSemanticDecisionLog exports the decision log's drop and write-error

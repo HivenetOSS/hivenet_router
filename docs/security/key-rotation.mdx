@@ -12,7 +12,7 @@ Hivenet Router uses separate credentials for clients, administrators, agents, an
 | Dynamic client key | Administration API | Yes, with separate key IDs | Immediate registry mutation |
 | Administrator key | `HIVENET_ROUTER_ADMIN_API_KEYS` | Yes | Router restart in normal deployments |
 | Agent JWT secret | File or `HIVENET_ROUTER_JWT_SECRET` | No built-in dual-secret support | Coordinated router and agent restart |
-| OpenAI or Anthropic key | Router environment | At the provider account, not inside Hivenet Router | Router restart |
+| A client's OpenAI or Anthropic key (BYOK) | The client's API key (`external_fallback`) | At the provider account, not inside Hivenet Router | Key push; router restart for `auth.yaml` |
 
 <Warning>
   Do not reuse one value for several credential roles.
@@ -311,33 +311,16 @@ Keep the old secret protected until the new fleet is verified.
 
 To roll back, restore the old value on the router and every agent and restart them again. Do not leave hosts on different secret generations.
 
-## Rotate provider API keys
+## Rotate a client's provider key
 
-Provider fallback credentials are read by the router at startup:
+A client's provider credential ([`external_fallback`](/routing/provider-fallback#bring-your-own-key), bring your own key) belongs to its API key: the router has no provider credential of its own. The client creates the new credential in its provider account, then:
 
-```text
-HIVENET_ROUTER_OPENAI_API_KEY
-HIVENET_ROUTER_ANTHROPIC_API_KEY
-```
+1. Push the key again with the new `api_key` through the [admin API](/use-the-api/admin-endpoints). For a key in `auth.yaml`, update the environment variable named by `api_key_env` and restart the router.
+2. Force a controlled external-fallback request with that key.
+3. Confirm the expected provider, model, usage, and audit result (`agent_id` `byok:<provider>`).
+4. The client revokes the old credential in its provider account.
 
-A policy reload does not reload these credentials.
-
-These router-wide credentials serve the policy's `fallback_provider`, which is deprecated. A client's own provider credential ([`external_fallback`](/routing/provider-fallback#bring-your-own-key)) belongs to its API key instead. To rotate it, push the key again with the new `api_key` through the [admin API](/use-the-api/admin-endpoints). For a key in `auth.yaml`, update the environment variable named by `api_key_env` and restart the router.
-
-The router uses one credential for each provider at a time. Any overlap is created in the provider account: keep the old provider key valid while the router switches to and verifies the new one.
-
-For a planned provider rotation:
-
-1. Create the new credential in the provider account.
-2. Update the router secret or environment.
-3. Restart the router.
-4. Force a controlled provider-fallback request.
-5. Confirm the expected provider, model, usage, and audit result.
-6. Revoke the old provider credential in the provider account.
-
-Keep the old credential valid until the new one has been tested, when the provider supports overlapping credentials.
-
-Provider fallback can incur external charges and send request content outside the local deployment. Perform the verification with a controlled, non-sensitive request.
+The external fallback can incur charges on the client's account and send request content outside the local deployment. Perform the verification with a controlled, non-sensitive request.
 
 ## Respond to a suspected compromise
 
@@ -347,7 +330,7 @@ Provider fallback can incur external charges and send request content outside th
 | Dynamic client key | Set `enabled: false`, replace its hash, or delete its ID |
 | Administrator key | Restrict admin network access, replace the environment value, and restart the router |
 | Agent JWT secret | Block untrusted agent access where possible, distribute a new secret, and perform a coordinated restart |
-| Provider key | Revoke it at the provider, replace the router value, and restart |
+| A client's provider key (BYOK) | The client revokes it at the provider; push the key with the replacement |
 
 After containment:
 
@@ -355,7 +338,7 @@ After containment:
 - identify affected tenants, models, and time ranges
 - review unexpected dynamic-registry or policy changes after an admin-key exposure
 - inspect registered agents after an agent-secret exposure
-- review provider usage and billing after a provider-key exposure
+- tell the client to review its provider usage and billing after a provider-key exposure
 - rotate related credentials only when there is a plausible path to their compromise
 
 ## Verify a completed rotation
@@ -390,23 +373,9 @@ curl \
     }'
 ```
 
-### Provider key
+### A client's provider key
 
-Use a temporary policy or controlled condition that exhausts local routing, then confirm:
-
-```json
-{
-  "processed_by": "provider:openai"
-}
-```
-
-or:
-
-```json
-{
-  "processed_by": "provider:anthropic"
-}
-```
+Use a controlled condition that exhausts local routing, send a non-streaming chat completion with the client's API key, then confirm that its audit line shows `agent_id` `byok:<provider>`.
 
 ## Troubleshooting
 
@@ -424,7 +393,7 @@ or:
   <Accordion title="The old static key still works">
     Confirm that its entry was removed from the file that the running router actually loads, then send `SIGHUP` again.
 
-    A failed reload leaves the previous provider active.
+    A failed reload leaves the previous configuration active.
   </Accordion>
 
   <Accordion title="A dynamic mutation returns `409 stale version`">
@@ -458,12 +427,12 @@ or:
     Compare secret files by hash without printing their contents.
   </Accordion>
 
-  <Accordion title="Provider fallback fails after rotation">
+  <Accordion title="The external fallback fails after rotation">
     Confirm that:
 
-    - the router was restarted
-    - the active policy still declares the provider
-    - the new credential can access the configured provider model
+    - the key was pushed with the new `api_key` (or, for `auth.yaml`, the router was restarted)
+    - the key still has its `external_fallback`
+    - the new credential can access the `external_fallback` model
     - provider billing or project limits permit the request
     - the test request uses the supported non-streaming fallback path
   </Accordion>

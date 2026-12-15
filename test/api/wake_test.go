@@ -117,7 +117,7 @@ func newWakeSiteAdmission(t *testing.T, cfg api.WakeConfig, maxHeld int, doc red
 	}
 	h := api.NewHandlers(
 		nil, nil, s.queue, 2*time.Second,
-		exec, nil, nil, lim,
+		exec, nil, lim,
 		nil, nil, nil, nil, keys, nil,
 		s.count,
 		nil, ctrl, nil, nil, nil, nil, nil,
