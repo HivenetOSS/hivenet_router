@@ -67,7 +67,7 @@ func newAliasHandlers(t testing.TB, healthy map[string]int) *api.Handlers {
 		healthyFn = func(m string) int { return healthy[m] }
 	}
 	return api.NewHandlers(aliasStorage{models: []string{"coder", "chat"}}, nil, make(chan *domain.PendingRequest, 1),
-		time.Second, exec, nil, nil, nil, nil, nil, nil, nil, nil, nil, healthyFn, nil, nil, nil, nil, nil, nil, nil)
+		time.Second, exec, nil, nil, nil, nil, nil, nil, nil, nil, healthyFn, nil, nil, nil, nil, nil, nil, nil)
 }
 
 // seen captures what the downstream handler observes after AliasMiddleware.
@@ -337,7 +337,7 @@ func BenchmarkAliasMiddleware_Agentic(b *testing.B) {
 	if err := exec.SetNamedPolicy("auto", doc); err != nil {
 		b.Fatal(err)
 	}
-	h := api.NewHandlers(nil, nil, nil, time.Second, exec, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := api.NewHandlers(nil, nil, nil, time.Second, exec, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.POST("/v1/messages", h.AliasMiddleware(), func(c *gin.Context) { c.Status(http.StatusOK) })

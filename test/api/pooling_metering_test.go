@@ -105,8 +105,8 @@ func TestPooling_RefusedWhenBudgetSpent(t *testing.T) {
 }
 
 // TestPooling_AuditUsage: the audit line gets the kind, the input tokens the
-// processor counted, no output tokens, and whether the count is the
-// backend's; the remaining budget after the true-up is sent to the client.
+// processor counted, no output tokens, no cached input, and whether the count
+// is the backend's; the remaining budget after the true-up is sent to the client.
 func TestPooling_AuditUsage(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, body, kind string
@@ -131,6 +131,10 @@ func TestPooling_AuditUsage(t *testing.T) {
 		}
 		if got := c.GetString("audit_usage_source"); got != tc.source {
 			t.Errorf("%s: usage_source %q, want %q", tc.name, got, tc.source)
+		}
+		// No pooling engine reports a prefix-cache hit: the whole input is billed.
+		if got, _ := c.Get("audit_cached_input_tokens"); got != int64(0) || c.GetString("audit_cached_source") != "unknown" {
+			t.Errorf("%s: cached_input_tokens %v cached_source %q, want 0 unknown", tc.name, got, c.GetString("audit_cached_source"))
 		}
 		if got := hdr.Get("X-RateLimit-Remaining-Tokens"); got != "500" {
 			t.Errorf("%s: X-RateLimit-Remaining-Tokens %q, want the processor's 500", tc.name, got)

@@ -10,8 +10,9 @@ import (
 )
 
 // Policy is the top-level routing configuration loaded from a YAML file.
-// It contains a primary routing step, an optional fallback chain, and an
-// optional last-resort provider fallback for when all local steps are exhausted.
+// It contains a primary routing step and an optional fallback chain. The
+// external fallback for when all local steps are exhausted belongs to the API
+// key (external_fallback, bring your own key), not to the policy.
 //
 // When loaded from a directory via LoadDirSnapshot, the Models field declares
 // which model names this policy applies to. One file can cover multiple models.
@@ -19,10 +20,14 @@ import (
 // or PUT /admin/policy). Models is required and drives routing for named per-model
 // policy documents (PUT /admin/policy/models/{name}).
 type Policy struct {
-	Models           []string          `yaml:"models"           json:"models,omitempty"`
-	RoutingPolicy    PolicyStep        `yaml:"routing_policy"   json:"routing_policy"`
-	FallbackChain    []FallbackStep    `yaml:"fallback_chain"   json:"fallback_chain,omitempty"`
-	FallbackProvider *FallbackProvider `yaml:"fallback_provider" json:"fallback_provider,omitempty"`
+	Models        []string       `yaml:"models"           json:"models,omitempty"`
+	RoutingPolicy PolicyStep     `yaml:"routing_policy"   json:"routing_policy"`
+	FallbackChain []FallbackStep `yaml:"fallback_chain"   json:"fallback_chain,omitempty"`
+
+	// RemovedFallbackProvider catches the removed fallback_provider block so
+	// that a policy still carrying it is rejected (see ErrFallbackProviderRemoved)
+	// instead of silently losing its external fallback.
+	RemovedFallbackProvider any `yaml:"fallback_provider,omitempty" json:"-"`
 
 	// Mode selects which admission limits apply to this policy's replicas:
 	//   - "reserved" (default): shared circuit-breaker limits only, no per-key
@@ -103,16 +108,6 @@ func (p *Policy) GovernsAnyOf(keyModels []string) bool {
 		}
 	}
 	return false
-}
-
-// FallbackProvider configures a last-resort closed-source model provider.
-// It is called only when all local routing steps (primary + fallback chain) are exhausted.
-// The provider is identified by engine name and the API key is supplied via env variable.
-type FallbackProvider struct {
-	// Engine is the provider name: "openai" or "anthropic".
-	Engine string `yaml:"engine" json:"engine"`
-	// Model is the model sent to the provider API, overriding the original request model.
-	Model string `yaml:"model" json:"model"`
 }
 
 // PolicyStep is one routing attempt: three layers applied in sequence.

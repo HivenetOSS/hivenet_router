@@ -296,3 +296,122 @@ func TestMeter_FlushParsesUnterminatedFinalLine(t *testing.T) {
 		t.Fatal("Flush must parse the unterminated final [DONE]")
 	}
 }
+
+// TestMeter_CachedInput: the meter reports the prompt tokens the engine
+// served from its prefix cache only when the stream carried the engine's
+// count: the OpenAI final usage chunk's prompt_tokens_details.cached_tokens,
+// or Anthropic cache_read_input_tokens in message_start or message_delta.
+// Nothing else is a cached count.
+func TestMeter_CachedInput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []string
+		cached int
+		known  bool
+	}{
+		{"openai final usage chunk with prompt_tokens_details", []string{
+			`data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`,
+			`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			`data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105,"prompt_tokens_details":{"cached_tokens":64}}}`,
+			`data: [DONE]`,
+		}, 64, true},
+		{"openai final usage chunk without details", []string{
+			`data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`,
+			`data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105}}`,
+			`data: [DONE]`,
+		}, 0, false},
+		{"openai without a usage chunk", []string{
+			`data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`,
+			`data: [DONE]`,
+		}, 0, false},
+		{"anthropic message_start cache_read_input_tokens", []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":20,"output_tokens":1,"cache_read_input_tokens":80}}}`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+			`data: {"type":"message_delta","usage":{"output_tokens":5}}`,
+			`data: {"type":"message_stop"}`,
+		}, 80, true},
+		{"anthropic message_delta cache_read_input_tokens", []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}}`,
+			`data: {"type":"message_delta","usage":{"output_tokens":5,"cache_read_input_tokens":32}}`,
+			`data: {"type":"message_stop"}`,
+		}, 32, true},
+		{"anthropic without cache info", []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}}`,
+			`data: {"type":"message_delta","usage":{"output_tokens":5}}`,
+			`data: {"type":"message_stop"}`,
+		}, 0, false},
+	} {
+		m := router.NewSSETokenMeter()
+		for _, e := range tc.events {
+			_, _ = m.Write([]byte(e + "\n\n"))
+		}
+		cached, known := m.Cached()
+		if cached != tc.cached || known != tc.known {
+			t.Errorf("%s: Cached() = %d, %v; want %d, %v", tc.name, cached, known, tc.cached, tc.known)
+		}
+	}
+}
+
+// TestMeter_AnthropicPromptIncludesCache: on /v1/messages input_tokens
+// excludes cache reads and writes (vLLM v0.24+/Anthropic), so the stream's
+// exact prompt is their sum, from message_start or message_delta, and a fresh
+// prompt fully written to the cache (input_tokens 0) is still exact usage.
+func TestMeter_AnthropicPromptIncludesCache(t *testing.T) {
+	req := reqWithPrompt()
+	for _, tc := range []struct {
+		name           string
+		events         []string
+		prompt, cached int
+	}{
+		{"hit in message_start", []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":8,"output_tokens":1,"cache_read_input_tokens":9000,"cache_creation_input_tokens":992}}}`,
+			`data: {"type":"message_delta","usage":{"output_tokens":50}}`,
+			`data: {"type":"message_stop"}`,
+		}, 10000, 9000},
+		{"fresh prompt, input_tokens 0 everywhere", []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":10000}}}`,
+			`data: {"type":"message_delta","usage":{"input_tokens":0,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":10000}}`,
+			`data: {"type":"message_stop"}`,
+		}, 10000, 0},
+	} {
+		m := router.NewSSETokenMeter()
+		for _, e := range tc.events {
+			_, _ = m.Write([]byte(e + "\n\n"))
+		}
+		prompt, completion := m.Tokens(req)
+		cached, _ := m.Cached()
+		if !m.HaveUsage() || prompt != tc.prompt || completion != 50 || cached != tc.cached {
+			t.Errorf("%s: exact %v prompt %d completion %d cached %d; want exact, %d / 50 / %d",
+				tc.name, m.HaveUsage(), prompt, completion, cached, tc.prompt, tc.cached)
+		}
+	}
+}
+
+// TestMeter_AnthropicDeltaNeverShrinksUsage: the usage counts are cumulative,
+// so a message_delta that repeats input_tokens without the cache fields, or
+// zeroes cache_read_input_tokens, keeps what message_start reported.
+func TestMeter_AnthropicDeltaNeverShrinksUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		delta          string
+		prompt, cached int
+	}{
+		{"delta repeats input_tokens only", `{"input_tokens":20,"output_tokens":5}`, 100, 80},
+		{"delta zeroes cache_read_input_tokens", `{"output_tokens":5,"cache_read_input_tokens":0}`, 100, 80},
+		{"delta repeats all three fields", `{"input_tokens":20,"cache_read_input_tokens":80,"cache_creation_input_tokens":0,"output_tokens":5}`, 100, 80},
+	} {
+		m := router.NewSSETokenMeter()
+		for _, e := range []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":20,"output_tokens":1,"cache_read_input_tokens":80}}}`,
+			`data: {"type":"message_delta","usage":` + tc.delta + `}`,
+			`data: {"type":"message_stop"}`,
+		} {
+			_, _ = m.Write([]byte(e + "\n\n"))
+		}
+		prompt, _ := m.Tokens(nil)
+		cached, _ := m.Cached()
+		if prompt != tc.prompt || cached != tc.cached {
+			t.Errorf("%s: prompt %d cached %d, want %d / %d", tc.name, prompt, cached, tc.prompt, tc.cached)
+		}
+	}
+}

@@ -156,7 +156,7 @@ func newPolicyHandlers() *api.Handlers {
 	exec := policy.NewExecutor(emptyLister{}, ev, policy.Default(), 3, 0)
 	return api.NewHandlers(
 		stor, nil, nil, 2*time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		nil, nil, nil, nil,
 		nil, nil,
