@@ -822,6 +822,15 @@ The complete current router flag set is:
 | `--sync-min-routers` | `HIVENET_ROUTER_SYNC_MIN_ROUTERS` | `1` |
 | `--router-id` | `HIVENET_ROUTER_ROUTER_ID` | Hostname |
 | `--advertise-grpc-addr` | `HIVENET_ROUTER_ADVERTISE_GRPC_ADDR` | Empty |
+| — | `HIVENET_ROUTER_BILLING_MODE` | `off` (`central-gate` turns [billing](/security/billing) on) |
+| — | `HIVENET_ROUTER_BILLING_URL` | Empty (`https://` URLs, comma-separated) |
+| — | `HIVENET_ROUTER_BILLING_TOKEN_FILE` | Empty (no bearer token) |
+| — | `HIVENET_ROUTER_BILLING_CA_FILE` | Empty (system roots) |
+| — | `HIVENET_ROUTER_BILLING_INSECURE` | `false` |
+| — | `HIVENET_ROUTER_BILLING_SITE` | `HIVENET_ROUTER_SYNC_SITE` |
+| — | `HIVENET_ROUTER_BILLING_SPOOL_DIR` | Empty (outage buffer in memory) |
+| — | `HIVENET_ROUTER_BILLING_TTL` | `45s` |
+| — | `HIVENET_ROUTER_BILLING_STALE_CEILING` | `2h` |
 | `--jwt-secret-file` | `HIVENET_ROUTER_JWT_SECRET` contains the raw value | Required |
 | `--auth-config-file` | `HIVENET_ROUTER_AUTH_CONFIG` | Empty |
 
