@@ -15,6 +15,7 @@ import (
 
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/auth"
+	"hivenet_router/internal/billing"
 	"hivenet_router/internal/domain"
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/redirect"
@@ -175,11 +176,6 @@ type Handlers struct {
 	// timeout defines how long a request may run before failing.
 	timeout time.Duration
 
-	// providerValidator validates that any fallback_provider declared in a policy
-	// has a configured API key. Called by PutPolicy before activating a new policy.
-	// May be nil when no providers are configured.
-	providerValidator func(*policy.Policy) error
-
 	// policyReloadObserver is called after each policy reload attempt.
 	// trigger is "api" or "sighup"; result is "success" or "error".
 	// May be nil when metrics are not configured.
@@ -242,6 +238,9 @@ type Handlers struct {
 	// handler on /admin/registration-stream consumes. Nil-safe: the handler
 	// returns 501 when no feed is wired (e.g. tests).
 	registrationFeed RegistrationFeed
+	// demandFeed serves GET /admin/demand-stream; nil when hold at zero is
+	// disabled (the handler answers 501).
+	demandFeed DemandFeed
 
 	// admission enforces the per-model KV-occupancy admit budget before a request
 	// is queued. Nil disables the gate (e.g. tests, or when no policy declares a
@@ -304,10 +303,13 @@ type Handlers struct {
 	wakeCfg WakeConfig
 	// isolation holds the tenant-isolation switches (see SetIsolation).
 	isolation Isolation
+
+	// billing is the billing service client; nil = billing off.
+	billing *billing.Gate
 }
 
 // NewHandlers initializes a Handlers instance with all required dependencies.
-// providerValidator, policyReloadObserver, limiter, onTokenLimited, keyRegistry,
+// policyReloadObserver, limiter, onTokenLimited, keyRegistry,
 // and healthyAgentCount may be nil (the per-model quota path falls back to the
 // legacy flat shape when healthyAgentCount is nil).
 func NewHandlers(
@@ -316,7 +318,6 @@ func NewHandlers(
 	requestQueue chan *domain.PendingRequest,
 	timeout time.Duration,
 	executor *policy.Executor,
-	providerValidator func(*policy.Policy) error,
 	policyReloadObserver func(trigger, result string),
 	limiter auth.RateLimiter,
 	onTokenLimited func(MetricContext),
@@ -340,7 +341,6 @@ func NewHandlers(
 		requestQueue:         requestQueue,
 		timeout:              timeout,
 		executor:             executor,
-		providerValidator:    providerValidator,
 		policyReloadObserver: policyReloadObserver,
 		limiter:              limiter,
 		onTokenLimited:       onTokenLimited,
@@ -510,6 +510,12 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 		h.onRequestReceived(MetricContext{TenantID: m.tenantID, KeyID: m.keyID, DeploymentID: m.deploymentID})
 	}
 
+	// Billing admitted the request in BillingAdmit (before any wake or
+	// reservation) and ends its ticket after the response; the prompt
+	// estimate is known only now.
+	billed := billingTicket(c)
+	billed.AddInput(inputEstimate)
+
 	// Per-key rate caps before the daily-budget charge: reserveInputBudget
 	// deducts daily tokens, so charging it only after the cheaper per-minute
 	// caps means a rate rejection never spends a tenant's daily budget.
@@ -562,6 +568,9 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 	pending.HeldInputTokens = heldInput
 	if len(reservation) > 0 {
 		pending.Reservation = reservation // processor grows it as undeclared output streams
+	}
+	if billed != nil {
+		pending.Usage = billed // processor reports streamed output; billing may cut it
 	}
 
 	if !h.enqueueRequest(c, pending, m.requestID, req.Model) {
@@ -1362,6 +1371,7 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	// Whether the backend reported real usage, captured before the estimate
 	// fallback below overwrites it — only an exact count feeds the estimator.
 	usageExact := resp.Usage.TotalTokens > 0
+	c.Set(ctxKeyUsageExact, usageExact)
 	// Fall back to local estimation only if the engine omitted usage.
 	if resp.Usage.TotalTokens == 0 && len(resp.Choices) > 0 && resp.Choices[0].Message != nil {
 		promptTokens := domain.EstimateTokens(domain.GetMessageSlice(req.Messages))
@@ -1388,6 +1398,9 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	c.Set(auditKeyAgentID, resp.ProcessedBy)
 	if resp.Body == nil {
 		c.Set(auditKeyUsageSource, usageSource(usageExact))
+		// After the estimate fallback above, which drops any cached count:
+		// a usage the engine did not report has no cache hit to bill.
+		setCachedAudit(c, int64(resp.Usage.CachedTokens), resp.Usage.CachedKnown, int64(resp.Usage.PromptTokens))
 	}
 	h.copyBackendHeaders(c, resp.HttpHeaders, m.requestID)
 	c.Status(http.StatusOK)
@@ -1412,7 +1425,16 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	if flusher, ok := c.Writer.(http.Flusher); ok {
 		dst = &sseFlushingWriter{ResponseWriter: c.Writer, flusher: flusher}
 	}
-	io.Copy(dst, resp.Body) //nolint:errcheck
+	if _, err := io.Copy(dst, resp.Body); err != nil && pending.StreamDone != nil {
+		// The client went away: the copy returned before the processor stored
+		// the final totals. Close the pipe so its goroutine stops, then wait
+		// for the totals: the tokens the client received are billed.
+		resp.Body.Close()
+		select {
+		case <-pending.StreamDone:
+		case <-time.After(streamDoneWait):
+		}
+	}
 
 	// Streaming-only: overwrite the audit token counts with the real totals the
 	// processor's meter goroutine populated. They were 0 above because resp.Usage
@@ -1422,10 +1444,15 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	if pt := pending.StreamedPromptTokens.Load(); pt > 0 {
 		c.Set(auditKeyInputTokens, pt)
 	}
+	c.Set(ctxKeyUsageExact, pending.StreamedPromptExact.Load())
+	if r, _ := pending.StreamTruncated.Load().(string); r != "" {
+		c.Set(ctxKeyStreamTruncated, r)
+	}
 	if ct := pending.StreamedCompletionTokens.Load(); ct > 0 {
 		c.Set(auditKeyOutputTokens, ct)
 	}
 	c.Set(auditKeyUsageSource, usageSource(pending.StreamedPromptExact.Load()))
+	setCachedAudit(c, pending.StreamedCachedTokens.Load(), pending.StreamedCachedKnown.Load(), pending.StreamedPromptTokens.Load())
 	h.chargeOutputRate(c, req, m, int(pending.StreamedCompletionTokens.Load()))
 	h.chargeInputShortfall(c, req, m, pending, int(pending.StreamedPromptTokens.Load()), pending.StreamedPromptExact.Load())
 	h.learnInputTokens(req, pending, int(pending.StreamedPromptTokens.Load()), pending.StreamedPromptExact.Load())
@@ -1496,6 +1523,7 @@ func writeErrorResponse(c *gin.Context, pending *domain.PendingRequest, err erro
 	if re.Usage != nil {
 		c.Set(auditKeyInputTokens, int64(re.Usage.PromptTokens))
 		c.Set(auditKeyOutputTokens, int64(re.Usage.CompletionTokens))
+		setCachedAudit(c, int64(re.Usage.CachedTokens), re.Usage.CachedKnown, int64(re.Usage.PromptTokens))
 	}
 	if re.AgentID != "" {
 		c.Set(auditKeyAgentID, re.AgentID)
@@ -1819,6 +1847,10 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 	pending.EstimatedInputTokens = estimate
 	pending.DailyHold = hold
 	pending.HeldInputTokens = estimate
+	if billed := billingTicket(c); billed != nil {
+		billed.AddInput(estimate)
+		pending.Usage = billed
+	}
 
 	select {
 	case h.requestQueue <- pending:
@@ -1833,6 +1865,9 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 		c.Set(auditKeyInputTokens, int64(resp.Usage.PromptTokens))
 		c.Set(auditKeyOutputTokens, int64(0))
 		c.Set(auditKeyUsageSource, usageSource(!resp.UsageEstimated))
+		c.Set(ctxKeyUsageExact, !resp.UsageEstimated)
+		// Embeddings and rerank: "unknown" unless the engine reported a cache hit.
+		setCachedAudit(c, int64(resp.Usage.CachedTokens), resp.Usage.CachedKnown, int64(resp.Usage.PromptTokens))
 		if pending.RemainingTokens >= 0 {
 			c.Header(headerRateLimitRemainingTokens, strconv.Itoa(pending.RemainingTokens))
 		}

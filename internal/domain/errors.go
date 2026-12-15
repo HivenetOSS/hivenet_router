@@ -39,6 +39,13 @@ const (
 	// ErrCodeScopeForbidden: the request asked for a scope (X-Hivenet-Scope)
 	// wider than its API key's scope_max.
 	ErrCodeScopeForbidden ErrorCode = "scope_forbidden"
+	// ErrCodeInsufficientCredits: the billing service (internal/billing)
+	// says the user may not use inference now: no credits left, blocked, or
+	// this router's outage share spent. Also the code of a stream billing cut.
+	ErrCodeInsufficientCredits ErrorCode = "insufficient_credits"
+	// ErrCodeBillingUnavailable: the billing service cannot be reached and
+	// the router holds no usable answer for the user (fail closed).
+	ErrCodeBillingUnavailable ErrorCode = "billing_unavailable"
 )
 
 // ErrorSource identifies which layer produced the error.
@@ -114,8 +121,10 @@ func HTTPStatusFor(code ErrorCode) int {
 		return http.StatusBadRequest
 	case ErrCodeModelNotFound:
 		return http.StatusNotFound
+	case ErrCodeInsufficientCredits:
+		return http.StatusPaymentRequired
 	case ErrCodeNoAgentsAvailable, ErrCodeNoCapacity, ErrCodeAgentDisconnected,
-		ErrCodeBackendUnavailable, ErrCodeQueueFull, ErrCodeModelWaking:
+		ErrCodeBackendUnavailable, ErrCodeQueueFull, ErrCodeModelWaking, ErrCodeBillingUnavailable:
 		return http.StatusServiceUnavailable
 	case ErrCodeBackendError:
 		return http.StatusBadGateway

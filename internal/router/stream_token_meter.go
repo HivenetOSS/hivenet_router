@@ -136,18 +136,20 @@ type sseChunk struct {
 	Usage *struct {
 		PromptTokens     int  `json:"prompt_tokens"`
 		CompletionTokens int  `json:"completion_tokens"`
-		InputTokens      int  `json:"input_tokens"`            // Anthropic message_delta (rare here)
-		OutputTokens     int  `json:"output_tokens"`           // Anthropic message_delta (cumulative)
-		CacheRead        *int `json:"cache_read_input_tokens"` // Anthropic message_delta
+		InputTokens      *int `json:"input_tokens"`                // Anthropic message_delta (excludes cache)
+		OutputTokens     int  `json:"output_tokens"`               // Anthropic message_delta (cumulative)
+		CacheRead        *int `json:"cache_read_input_tokens"`     // Anthropic message_delta
+		CacheCreation    *int `json:"cache_creation_input_tokens"` // Anthropic message_delta
 		Details          *struct {
 			CachedTokens *int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Message *struct { // Anthropic message_start
 		Usage struct {
-			InputTokens  int  `json:"input_tokens"`
-			OutputTokens int  `json:"output_tokens"`
-			CacheRead    *int `json:"cache_read_input_tokens"`
+			InputTokens   *int `json:"input_tokens"`
+			OutputTokens  int  `json:"output_tokens"`
+			CacheRead     *int `json:"cache_read_input_tokens"`
+			CacheCreation *int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	} `json:"message"`
 	Delta *struct { // Anthropic content_block_delta
@@ -196,26 +198,35 @@ func (m *SSETokenMeter) parseLine(line []byte) {
 	}
 	// Anthropic message_start: the exact prompt count arrives before any output.
 	// Usage is exact from this point; output_tokens is refined by message_delta.
-	if c.Message != nil && c.Message.Usage.InputTokens > 0 {
-		m.haveUsage = true
-		m.usagePrompt = c.Message.Usage.InputTokens
-		if c.Message.Usage.OutputTokens > m.usageCompletion {
-			m.usageCompletion = c.Message.Usage.OutputTokens
+	// input_tokens excludes cache reads and writes (Anthropic convention, vLLM
+	// /v1/messages): the whole prompt is the sum of the three.
+	if c.Message != nil {
+		mu := c.Message.Usage
+		if p, ok := domain.AnthropicPromptTokens(mu.InputTokens, mu.CacheRead, mu.CacheCreation); ok && p > 0 {
+			m.haveUsage = true
+			m.usagePrompt = p
+			if mu.OutputTokens > m.usageCompletion {
+				m.usageCompletion = mu.OutputTokens
+			}
 		}
 	}
 	// Anthropic cached prompt tokens: in message_start, and in message_delta
-	// for engines that only know them at the end.
+	// for engines that only know them at the end. The counts are cumulative:
+	// a later event that omits or zeroes a field never lowers what an earlier
+	// one reported.
 	if c.Message != nil && c.Message.Usage.CacheRead != nil {
-		m.usageCached, m.cachedKnown = *c.Message.Usage.CacheRead, true
+		m.raiseCached(*c.Message.Usage.CacheRead)
 	}
 	if c.Usage != nil && c.Usage.CacheRead != nil {
-		m.usageCached, m.cachedKnown = *c.Usage.CacheRead, true
+		m.raiseCached(*c.Usage.CacheRead)
 	}
 	// Anthropic message_delta: cumulative output count; the last one wins.
 	if c.Usage != nil && c.Usage.OutputTokens > m.usageCompletion {
 		m.usageCompletion = c.Usage.OutputTokens
-		if c.Usage.InputTokens > 0 {
-			m.usagePrompt = c.Usage.InputTokens
+	}
+	if c.Usage != nil && c.Usage.PromptTokens == 0 {
+		if p, ok := domain.AnthropicPromptTokens(c.Usage.InputTokens, c.Usage.CacheRead, c.Usage.CacheCreation); ok && p > m.usagePrompt {
+			m.usagePrompt = p
 			m.haveUsage = true
 		}
 	}
@@ -266,4 +277,13 @@ func (m *SSETokenMeter) Tokens(req *domain.ChatRequest) (prompt, completion int)
 	}
 	completion = domain.EstimateTokens([]string{m.content.String()})
 	return prompt, completion
+}
+
+// raiseCached records an Anthropic cache_read_input_tokens value. The count is
+// cumulative, so a later event never lowers it.
+func (m *SSETokenMeter) raiseCached(v int) {
+	if !m.cachedKnown || v > m.usageCached {
+		m.usageCached = v
+	}
+	m.cachedKnown = true
 }

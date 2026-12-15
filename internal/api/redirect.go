@@ -160,7 +160,7 @@ func (h *Handlers) RedirectTarget() gin.HandlerFunc {
 // has already been redirected redirect.MaxHops times, or the map gives no
 // target (none inside the scope, or every one cold while the model is
 // placed here); the normal handling then applies (hold-at-zero or 404).
-// A redirect takes precedence over a policy's fallback_provider.
+// A redirect takes precedence over a key's external_fallback (BYOK).
 func (h *Handlers) RedirectDecision() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		kind := endpointKinds[c.Request.URL.Path]

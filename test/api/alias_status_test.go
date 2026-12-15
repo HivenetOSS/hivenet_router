@@ -39,7 +39,7 @@ func newAliasHandlersWithProfiles(t *testing.T, profileDoc string) *api.Handlers
 		}
 	}
 	return api.NewHandlers(aliasStorage{models: []string{"coder", "chat"}}, nil, make(chan *domain.PendingRequest, 1),
-		time.Second, exec, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, tokenizer.NewEstimator())
+		time.Second, exec, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, tokenizer.NewEstimator())
 }
 
 // TestAliasMiddleware_FailureStatus: a failed decision answers with a status

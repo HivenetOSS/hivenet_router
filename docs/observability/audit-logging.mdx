@@ -78,6 +78,7 @@ Each request produces one JSON object on one line:
   "latency_ms": 1523,
   "input_tokens": 15,
   "output_tokens": 42,
+  "cached_input_tokens": 0,
   "agent_id": "12D3KooW...",
   "error_code": "",
   "source_ip": "10.0.0.5",
@@ -103,6 +104,7 @@ The timestamp and values above are examples.
 | `latency_ms` | Time from request entry until the response completes |
 | `input_tokens` | Input-token count available to the request handler. For embeddings and reranking, the tokens the model read: a rerank counts the query once with every document |
 | `output_tokens` | Output-token count available to the request handler |
+| `cached_input_tokens` | The part of `input_tokens` the engine reported serving from its prefix cache: `usage.prompt_tokens_details.cached_tokens` (OpenAI shape) or `cache_read_input_tokens` (Anthropic shape), streamed or not. Never above `input_tokens`. `0` when the engine reported none. See [Cached input](#cached-input) |
 | `agent_id` | Selected agent peer ID or provider marker; empty when no dispatch occurred |
 | `error_code` | Hivenet Router domain error code; empty for successful responses |
 | `source_ip` | Client IP resolved by Gin |
@@ -110,8 +112,31 @@ The timestamp and values above are examples.
 | `semantic_route` | Present only on semantic alias requests: the route that chose the model; empty when resolution failed |
 | `ts` | Request start time in the `Europe/Rome` time zone, including the active UTC offset |
 | `kind` | Present on inference requests: `chat` (chat completions and `/v1/messages`), `embedding` or `rerank`. `/v1/messages/count_tokens` has none |
+| `cached_source` | Present on inference requests: `exact` when `cached_input_tokens` is the engine's count, `unknown` when the engine reported none (`cached_input_tokens` is then `0`) |
 | `usage_source` | Present on answered inference requests: `exact` when the token counts are the backend's usage, `estimated` when they are the router's estimate (the backend reported none, or, like Infinity, counts characters) |
 | `router_id` | Present when the router runs with `--router-id`: the router that wrote the line. Several routers of a site can write to one log; a retried or redirected request appears on more than one |
+
+### Cached input
+
+`cached_input_tokens` lets billing charge prompt-cache hits at their own price: the full input price applies to `input_tokens - cached_input_tokens`, the cached price to `cached_input_tokens`.
+
+The count is always the engine's own report, read from the response:
+
+- non-streamed responses: `usage.prompt_tokens_details.cached_tokens`, or `usage.cache_read_input_tokens` on `/v1/messages`
+- streamed chat completions: the final usage chunk, which the client asks for with `"stream_options": {"include_usage": true}` or the engine always sends (vLLM `--enable-force-include-usage`)
+- streamed `/v1/messages`: `cache_read_input_tokens` in `message_start` or `message_delta`
+
+The engine must be configured to report it: vLLM with `--enable-prompt-tokens-details`, SGLang with `--enable-cache-report`. Without a report, `cached_source` is `unknown` and `cached_input_tokens` is `0`, so the whole input is billed at the full price. The router never substitutes its own estimate, including the prediction of [prefix-aware routing](/routing/prefix-aware-routing).
+
+A count above `input_tokens` (or below `0`) is bounded to `input_tokens` (or `0`) and counted in `hivenet_cached_input_clamped_total`. Embedding and reranking requests record `0` and `unknown`: their engines report no cache hits.
+
+A request served by an external provider records the provider's own count. With [bring your own key](/routing/provider-fallback#bring-your-own-key) (`agent_id` `byok:<provider>`) the client pays its provider directly, so the count is informational only.
+
+Cache writes (`cache_creation_input_tokens` on `/v1/messages`) are part of `input_tokens` and billed at the full input price: the engines behind the router charge nothing extra to write their prefix cache.
+
+<Info>
+On `/v1/messages`, `input_tokens` in the engine's usage excludes the prompt tokens read from or written to the cache (the Anthropic convention, which vLLM follows since v0.24). Hivenet Router records the whole prompt as `input_tokens` on the audit line: the engine's `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. `cached_input_tokens` is `cache_read_input_tokens`.
+</Info>
 
 ### Request IDs
 
@@ -690,6 +715,23 @@ sum by (tenant_id) (
     }
       | json
       | unwrap output_tokens
+      | __error__ = ""
+    [1d]
+  )
+)
+```
+
+### Cached input tokens by tenant
+
+```logql
+sum by (tenant_id) (
+  sum_over_time(
+    {
+      job="hivenet-router",
+      log_type="audit"
+    }
+      | json
+      | unwrap cached_input_tokens
       | __error__ = ""
     [1d]
   )

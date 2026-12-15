@@ -387,12 +387,13 @@ For example:
 }
 ```
 
-may be permitted by the key and later fall back to:
+may be permitted by the key and later fall back to the key's own provider account:
 
 ```yaml
-fallback_provider:
-  engine: openai
+external_fallback:
+  provider: openai
   model: "<provider-model>"
+  api_key_env: "ACME_OPENAI_KEY"
 ```
 
 The key needs permission for:
@@ -408,7 +409,7 @@ Quota and audit records remain associated with the original requested model.
 <Warning>
   Allowing one local model may permit its configured external fallback path.
 
-  Review provider fallback policies together with model-access rules.
+  Review a key's `external_fallback` together with its model-access rules.
 </Warning>
 
 ## Capability and model restrictions

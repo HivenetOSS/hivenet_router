@@ -28,7 +28,7 @@ func newB4Handlers(q chan *domain.PendingRequest, pol *policy.Policy) *api.Handl
 	exec := policy.NewExecutor(nil, nil, pol, 0, 0)
 	return api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		admission.NewController(1.0, 0), // global budget (fraction 1)
 		nil,                             // engine pressure
@@ -188,7 +188,7 @@ func TestB4_ITPMDenialDoesNotChargeDailyBudget(t *testing.T) {
 	lim := &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000}
 	h := api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, lim,
+		exec, nil, lim,
 		nil, nil, nil, nil, nil, nil, nil, nil,
 		nil, nil, nil, auth.NewMinuteRateLimiter(), nil, nil,
 	)
@@ -230,7 +230,7 @@ func TestB4_ShareScalesWithHealthyReplicas(t *testing.T) {
 	exec := policy.NewExecutor(nil, nil, serverless(1000), 0, 0)
 	h := api.NewHandlers(
 		nil, nil, q, time.Second,
-		exec, nil, nil, nil,
+		exec, nil, nil,
 		nil, nil, nil, nil, nil, nil,
 		func(string) int { return 2 }, nil,
 		admission.NewController(1.0, 0),

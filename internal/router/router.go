@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hivenet_router/internal/shared"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/api"
 	"hivenet_router/internal/auth"
+	"hivenet_router/internal/billing"
 	"hivenet_router/internal/cachesalt"
 	"hivenet_router/internal/config"
 	"hivenet_router/internal/domain"
@@ -30,7 +32,6 @@ import (
 	"hivenet_router/internal/metrics"
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/prefixindex"
-	"hivenet_router/internal/provider"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/semantic"
 	"hivenet_router/internal/storage"
@@ -184,10 +185,6 @@ type Router struct {
 	// mark a disconnected agent healthy again.
 	connHealthMu sync.Mutex
 
-	// providers maps engine name to the configured closed-source provider.
-	// Built once at startup from cfg.Providers; read-only after that.
-	providers map[string]provider.Provider
-
 	// processorCancel stops the request processor goroutine on shutdown.
 	processorCancel context.CancelFunc
 
@@ -216,6 +213,8 @@ type Router struct {
 	// shared publishes and applies limit usage across the routers of this
 	// site (nil unless --sync-store=valkey).
 	shared *shared.Store
+	// billing is the billing service client (nil = billing off).
+	billing *billing.Gate
 	// credits share the occupancy budgets (B2 global, B4 per key) across the
 	// routers of the site (nil unless --sync-store=valkey).
 	credits []*shared.Credits
@@ -240,6 +239,9 @@ type Router struct {
 	// (internal/wake); nil when redirect is disabled, since the sibling map
 	// says which models may be held.
 	wake *wake.Holder
+	// demandFeed publishes every change of the pending demand
+	// (GET /admin/demand-stream); nil when hold at zero is disabled.
+	demandFeed *wake.Feed
 	// salter salts forwarded bodies per tenant; nil when --cache-salt is off.
 	salter *cachesalt.Salter
 }
@@ -582,9 +584,9 @@ func New(cfg *config.Config) (*Router, error) {
 		keyAdmission: admission.NewController(1.0, 0),
 		keyRegistry:  keyRegistry,
 		redirect:     rd,
-		wake:         newWakeHolder(cfg, rd, agents, routerMetrics),
 		salter:       salter,
 	}
+	r.wake, r.demandFeed = newWakeHolder(cfg, rd, agents, routerMetrics)
 	// Over-budget requests wait in a per-model queue (--admission-queue-depth,
 	// by default --queue-depth) for room before a 429: half the request timeout
 	// at most, so an admitted request keeps at least the other half to run
@@ -602,6 +604,10 @@ func New(cfg *config.Config) (*Router, error) {
 		routerMetrics.SetCacheIsolation(false, nil)
 	}
 	if err := r.setupShared(); err != nil {
+		store.Close() //nolint:errcheck
+		return nil, err
+	}
+	if err := r.setupBilling(); err != nil {
 		store.Close() //nolint:errcheck
 		return nil, err
 	}
@@ -747,38 +753,20 @@ func (r *Router) Start() error {
 
 	log.Infof("libp2p address: %s", p2p.GetP2PAddress(r.p2pHost))
 
-	// Build closed-source provider map from config (keyed by engine name).
-	r.providers = make(map[string]provider.Provider, len(r.cfg.Providers))
-	for _, pc := range r.cfg.Providers {
-		prov, err := provider.New(provider.Config{Name: pc.Name, APIKey: pc.APIKey, BaseURL: r.cfg.ProviderBaseURLs[pc.Name], Metrics: r.metrics})
-		if err != nil {
-			return fmt.Errorf("provider: %w", err)
-		}
-		r.providers[pc.Name] = prov
-		log.Warnf("Provider API key loaded: %s — deprecated: the operator's provider keys and fallback_provider will be removed; give clients an external_fallback (their own provider key) on their API key instead", pc.Name)
-	}
-
-	// Fail fast: if the global policy declares a fallback_provider, the API key must be present.
-	if err := r.validateProviderPolicy(r.executor.GetPolicy()); err != nil {
-		return err
-	}
-	// Same check for every named policy.
-	for name, np := range r.executor.GetNamedPolicies() {
-		if err := r.validateProviderPolicy(np); err != nil {
-			return fmt.Errorf("named policy %q: %w", name, err)
-		}
-	}
-
-	// Log the effective fallback provider declared by the active policy.
-	if fp := r.executor.GetPolicy().FallbackProvider; fp != nil {
-		log.Infof("Provider fallback active: %s (model: %s)", fp.Engine, fp.Model)
-	} else {
-		log.Info("Provider fallback: not configured in policy")
+	// The router-wide provider keys served the removed fallback_provider:
+	// a client's external fallback is its own provider account (BYOK).
+	for _, env := range r.cfg.IgnoredProviderKeyEnvs {
+		log.Warnf("%s is set but ignored: the operator's provider fallback (fallback_provider) was removed; give each client's API key an external_fallback (bring your own key) instead", env)
 	}
 
 	// Create request processor now that httpHost is ready
-	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.providers, r.rateLimiter,
+	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
+		WithOnAgentRouted(func(model string) {
+			if r.demandFeed != nil {
+				r.demandFeed.MarkRouted(model)
+			}
+		}),
 		WithPrefixKeys(prefixKeys(r.cfg, r.salter)),
 		WithPrefixScope(prefixScope(r.salter)),
 		WithProviderBaseURLs(r.cfg.ProviderBaseURLs),
@@ -832,6 +820,9 @@ func (r *Router) Start() error {
 	go r.healthMonitor(processorCtx)
 	go r.processor.Start(processorCtx)
 	go r.runPrefixIndex(processorCtx)
+	if r.demandFeed != nil {
+		go r.demandFeed.Run(processorCtx)
+	}
 	go r.startHTTPServer()
 
 	go func() {
@@ -899,6 +890,13 @@ func (r *Router) Close() error {
 		r.shared.Close()
 	}
 
+	// No request can reach an agent any more: give running requests a short
+	// grace to finish with their exact counts, close the rest as interrupted
+	// (not billed), drain the usage once; what is not acked stays in the spool.
+	if r.billing != nil {
+		r.billing.Close()
+	}
+
 	// 5. Flush the semantic decision log (nil-safe). The HTTP server is still
 	//    serving here; DecisionLog.Write is safe after Close and drops the record.
 	if err := r.decisionLog.Close(); err != nil {
@@ -964,7 +962,6 @@ func (r *Router) startHTTPServer() {
 		r.requestQueue,
 		r.cfg.RequestTimeout,
 		r.executor,
-		r.validateProviderPolicy,
 		r.metrics.PolicyReload,
 		r.rateLimiter,
 		func(mc api.MetricContext) {
@@ -1012,39 +1009,20 @@ func (r *Router) startHTTPServer() {
 	handlers.SetDefaultMaxInflight(r.cfg.DefaultMaxInflightPerReplica)
 	if r.wake != nil { // nil = hold at zero disabled
 		handlers.SetWake(r.wake, api.WakeConfig{Budget: r.cfg.WakeHoldBudget, KeepAlive: r.cfg.WakeKeepAlive})
+		handlers.SetDemandFeed(r)
 	}
 	handlers.SetIsolation(api.Isolation{
 		RequireModelAllowlist: r.cfg.RequireModelAllowlist,
 		HideAgentIdentity:     r.cfg.HideAgentIdentity,
 	})
+	if r.billing != nil {
+		handlers.SetBilling(r.billing)
+	}
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
 	r.apiServer.Store(server)
 	if err := server.Start(); err != nil {
 		log.Errorf("HTTP server error: %v", err)
 	}
-}
-
-// validateProviderPolicy checks that if the policy declares a fallback_provider,
-// the corresponding provider is configured (API key is set). This is called both
-// at startup and on SIGHUP policy reload to catch mismatches early.
-func (r *Router) validateProviderPolicy(p *policy.Policy) error {
-	if fp := p.FallbackProvider; fp != nil {
-		if !provider.IsSupported(fp.Engine) {
-			return fmt.Errorf("policy declares fallback_provider engine %q: unknown engine — supported: openai, anthropic", fp.Engine)
-		}
-		if _, ok := r.providers[fp.Engine]; !ok {
-			engine := strings.ToLower(fp.Engine)
-			switch engine {
-			case "openai":
-				return fmt.Errorf("policy declares fallback_provider engine %q but no API key is configured — set HIVENET_ROUTER_OPENAI_API_KEY", fp.Engine)
-			case "anthropic":
-				return fmt.Errorf("policy declares fallback_provider engine %q but no API key is configured — set HIVENET_ROUTER_ANTHROPIC_API_KEY", fp.Engine)
-			default:
-				return fmt.Errorf("policy declares fallback_provider engine %q but this engine is not supported; supported engines: openai, anthropic", fp.Engine)
-			}
-		}
-	}
-	return nil
 }
 
 // limiterIdleTTL is how long an occupancy state must sit empty before the GC
@@ -1129,9 +1107,6 @@ func (r *Router) watchPolicyReload() {
 			p, err := policy.Load(r.cfg.PolicyFile)
 			if err != nil {
 				log.Errorf("SIGHUP: policy reload failed (%v) — keeping previous policy active", err)
-				r.metrics.PolicyReload("sighup", "error")
-			} else if err := r.validateProviderPolicy(p); err != nil {
-				log.Errorf("SIGHUP: policy reload rejected (%v) — keeping previous policy active", err)
 				r.metrics.PolicyReload("sighup", "error")
 			} else if err := r.checkAdmissionAgainstKeys([]*policy.Policy{p}); err != nil {
 				log.Errorf("SIGHUP: policy reload rejected (%v) — keeping previous policy active", err)
@@ -1374,13 +1349,18 @@ func newRedirector(cfg *config.Config, apiProv auth.Provider, m *metrics.RouterM
 	return rd, nil
 }
 
+// demandFeedInterval is how often the demand feed rechecks the demand on its
+// own, to catch changes nothing notifies (an agent turning unhealthy, a model
+// leaving the sibling map).
+const demandFeedInterval = time.Second
+
 // newWakeHolder returns the holder for requests to models scaled to zero
-// here, or nil when cross-site redirect is disabled. It publishes the
-// pending demand of every model the sibling map lets this site hold, 0
-// when none of its requests is held.
-func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentRegistry, m *metrics.RouterMetrics) *wake.Holder {
+// here and the feed of its demand, or nils when cross-site redirect is
+// disabled. Both publish the pending demand of every model the sibling map
+// lets this site hold, 0 when none of its requests is held.
+func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentRegistry, m *metrics.RouterMetrics) (*wake.Holder, *wake.Feed) {
 	if rd == nil {
-		return nil
+		return nil, nil
 	}
 	limits := wake.Limits{PerModel: cfg.WakeHoldMax, PerCaller: cfg.WakeHoldMaxPerKey, Total: cfg.WakeHoldMaxTotal}
 	// Only requests for the shared pool are held (dedicated replicas never
@@ -1400,7 +1380,7 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 			log.Debugf("hold at zero: a hold limit is reached for %s; answered 503 model_waking", model)
 		}
 	})
-	m.RegisterPendingDemand(func() map[string]int {
+	pending := func() map[string]int {
 		demand := holder.Demand()
 		for _, model := range rd.Map.WakeableModels(rd.Self) {
 			if _, ok := demand[model]; !ok {
@@ -1408,8 +1388,22 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 			}
 		}
 		return demand
-	})
-	return holder
+	}
+	m.RegisterPendingDemand(pending)
+	feed := wake.NewFeed(func() map[string]wake.DemandEntry {
+		out := make(map[string]wake.DemandEntry)
+		for model, n := range pending() {
+			out[model] = wake.DemandEntry{Pending: n, Active: sharedHealthy(model)}
+		}
+		return out
+	}, demandFeedInterval)
+	holder.SetOnChange(func(string) { feed.Notify() })
+	return holder, feed
+}
+
+// SubscribeDemand implements api.DemandFeed.
+func (r *Router) SubscribeDemand() ([]wake.DemandEntry, <-chan wake.DemandEntry, func()) {
+	return r.demandFeed.Subscribe()
 }
 
 // reloadPolicyModelDir reloads all per-model policy files from cfg.PolicyModelDir.
@@ -1462,13 +1456,8 @@ func (r *Router) reloadPolicyModelDir() {
 		_, prevHadDefault = r.policyDirHashes["_default.yml"]
 	}
 	if snap.Global != nil {
-		if err := r.validateProviderPolicy(snap.Global); err != nil {
-			log.Errorf("SIGHUP: _default.yaml validation failed (%v) — keeping previous global policy", err)
-			reloadOK = false
-		} else {
-			r.executor.SetPolicy(snap.Global)
-			log.Infof("SIGHUP: global policy reloaded from %s/_default.yaml", r.cfg.PolicyModelDir)
-		}
+		r.executor.SetPolicy(snap.Global)
+		log.Infof("SIGHUP: global policy reloaded from %s/_default.yaml", r.cfg.PolicyModelDir)
 	} else if prevHadDefault {
 		// _default.yaml was deleted — revert all models to the built-in default.
 		r.executor.SetPolicy(policy.Default())
@@ -1547,11 +1536,6 @@ func (r *Router) reloadPolicyModelDir() {
 			}
 		}
 
-		if err := r.validateProviderPolicy(np); err != nil {
-			log.Errorf("SIGHUP: named policy %q validation failed (%v) — skipping", stem, err)
-			reloadOK = false
-			continue
-		}
 		valid[stem] = np
 	}
 
@@ -1911,6 +1895,7 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 		r.executor.BroadcastCapacity(domain.PoolKey(metadata.Model, metadata.ReservedFor))
 		if r.wake != nil && metadata.ReservedFor == domain.SharedPool {
 			r.wake.Wake(metadata.Model) // held requests are the shared pool's only
+			r.demandFeed.Notify()
 		}
 	}
 
@@ -2048,6 +2033,7 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 			r.executor.BroadcastCapacity(domain.PoolKey(model, session.Metadata.ReservedFor))
 			if r.wake != nil && session.Metadata.ReservedFor == domain.SharedPool {
 				r.wake.Wake(model) // held requests are the shared pool's only
+				r.demandFeed.Notify()
 			}
 		}
 	} else if prevBackendHealthy {
@@ -2413,6 +2399,55 @@ func (r *Router) healthMonitor(ctx context.Context) {
 			log.Infof("Active agents: %d", r.agents.Count())
 		}
 	}
+}
+
+// setupBilling connects the router to the billing service when
+// BillingMode is central-gate (internal/billing). Off otherwise.
+func (r *Router) setupBilling() error {
+	cfg := r.cfg
+	if cfg.BillingMode != config.BillingModeCentralGate {
+		return nil
+	}
+	id := cfg.RouterID
+	if id == "" {
+		h, err := os.Hostname()
+		if err != nil || h == "" {
+			return errors.New("billing needs --router-id (the hostname is not available)")
+		}
+		id = h
+	}
+	site := cfg.BillingSite
+	if site == "" {
+		site = cfg.SyncSite
+	}
+	if cfg.BillingInsecure {
+		log.Warn("Billing: HIVENET_ROUTER_BILLING_INSECURE is set: http:// service URLs accepted (tests only)")
+	}
+	if cfg.BillingTokenFile == "" {
+		if !cfg.BillingInsecure {
+			return errors.New("billing needs HIVENET_ROUTER_BILLING_TOKEN_FILE (the router's credential for the billing service); set HIVENET_ROUTER_BILLING_INSECURE only for tests")
+		}
+		log.Warn("Billing: no HIVENET_ROUTER_BILLING_TOKEN_FILE: calls to the billing service carry no credential")
+	}
+	g, err := billing.New(billing.Config{
+		URLs:          cfg.BillingURLs,
+		RouterID:      id,
+		Site:          site,
+		TokenFile:     cfg.BillingTokenFile,
+		CAFile:        cfg.BillingCAFile,
+		AllowInsecure: cfg.BillingInsecure,
+		SpoolDir:      cfg.BillingSpoolDir,
+		TTLAllowed:    cfg.BillingTTL,
+		StaleCeiling:  cfg.BillingStaleCeiling,
+	})
+	if err != nil {
+		return err
+	}
+	r.metrics.Register(g.Collectors()...)
+	g.Start()
+	r.billing = g
+	log.Infof("Billing on: %d service URL(s), router %s, spool %q", len(cfg.BillingURLs), id, cfg.BillingSpoolDir)
+	return nil
 }
 
 // setupShared connects the rate and daily limiters to the other routers of

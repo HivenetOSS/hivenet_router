@@ -95,7 +95,7 @@ func startProcessor(t *testing.T, forward router.ForwardFunc, opts ...router.Pro
 	exec, counters, m := newExec(t)
 	queue := make(chan *domain.PendingRequest, 1)
 	allOpts := append([]router.ProcessorOption{router.WithForwardFunc(forward)}, opts...)
-	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil, allOpts...)
+	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, allOpts...)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go p.Start(ctx)
@@ -279,7 +279,7 @@ func TestDispatchDeadline_NoEviction(t *testing.T) {
 func TestDispatchDeadline_DoesNotPenalizeAgent(t *testing.T) {
 	exec, counters, m := newExec(t)
 	queue := make(chan *domain.PendingRequest, 1)
-	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil,
+	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil,
 		router.WithForwardFunc(func(_ context.Context, a *domain.Agent, _ *domain.PendingRequest) (*domain.ChatResponse, float64, error) {
 			a.DecrementLoad()
 			return nil, 5, deadlineTimeout()
@@ -323,7 +323,7 @@ func TestDispatchDeadline_DoesNotPenalizeAgent(t *testing.T) {
 func TestDispatchDeadline_TimeoutStreakGatesHungAgent(t *testing.T) {
 	exec, counters, m := newExec(t)
 	queue := make(chan *domain.PendingRequest, 1)
-	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil,
+	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil,
 		router.WithForwardFunc(func(_ context.Context, a *domain.Agent, _ *domain.PendingRequest) (*domain.ChatResponse, float64, error) {
 			a.DecrementLoad()
 			return nil, 5, deadlineTimeout()
@@ -380,7 +380,7 @@ func TestDispatchClientError_DoesNotPenalizeAgent(t *testing.T) {
 				a.DecrementLoad()
 				return nil, 5, domain.NewRouterError(code, "rejected by backend", domain.SourceBackend)
 			}
-			p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil,
+			p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil,
 				router.WithForwardFunc(forward), router.WithPeerCloser(&fakePeerCloser{}))
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
@@ -417,7 +417,7 @@ func TestProcessor_UnsentRequestLeavesAgentCounters(t *testing.T) {
 	exec, counters, m := newExec(t)
 	queue := make(chan *domain.PendingRequest, 1)
 	calls := 0
-	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil, nil,
+	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 10, nil,
 		router.WithForwardFunc(func(_ context.Context, a *domain.Agent, _ *domain.PendingRequest) (*domain.ChatResponse, float64, error) {
 			calls++
 			a.DecrementLoad()
@@ -440,5 +440,50 @@ func TestProcessor_UnsentRequestLeavesAgentCounters(t *testing.T) {
 	}
 	if successRate, srtt, fails, ok := counters.LiveSnapshot(peer.ID("agent-pid-0001")); ok && (successRate != 0 || srtt != 0 || fails != 0) {
 		t.Errorf("agent counters moved: success rate %v, srtt %v, consecutive fails %d; want nothing recorded", successRate, srtt, fails)
+	}
+}
+
+// cutMeter is a billing meter (domain.UsageMeter) whose request billing has
+// already stopped.
+type cutMeter struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+}
+
+func (m *cutMeter) Bind(c context.CancelFunc) { m.mu.Lock(); m.cancel = c; m.mu.Unlock(); c() }
+func (m *cutMeter) Track(int)                 {}
+func (m *cutMeter) Cut() string               { return "no_credits" }
+
+// TestProcessor_BillingCutIsNotRetried: a request billing stops while its
+// forward is in flight fails with insufficient_credits after one attempt —
+// the cancelled call says nothing about the agent and no other agent may
+// serve it.
+func TestProcessor_BillingCutIsNotRetried(t *testing.T) {
+	var attempts atomic.Int32
+	queue, fake := newProcessor(t, func(ctx context.Context, a *domain.Agent, p *domain.PendingRequest) (*domain.ChatResponse, float64, error) {
+		attempts.Add(1)
+		defer a.DecrementLoad()
+		cctx, cancel := context.WithCancel(ctx)
+		p.Usage.Bind(cancel) // as forwardToAgent does; the meter cuts at once
+		<-cctx.Done()
+		return nil, 1, domain.NewRouterError(domain.ErrCodeBackendError, "context canceled", domain.SourceRouter)
+	})
+	pending := newPending()
+	pending.Usage = &cutMeter{}
+	queue <- pending
+	_, err := awaitResult(t, pending)
+
+	var re *domain.RouterError
+	if !errors.As(err, &re) || re.Code != domain.ErrCodeInsufficientCredits {
+		t.Fatalf("error = %v, want code %s", err, domain.ErrCodeInsufficientCredits)
+	}
+	if n := attempts.Load(); n != 1 {
+		t.Fatalf("forward attempts = %d, want 1", n)
+	}
+	if fake.count() != 0 {
+		t.Fatal("a billing cut evicted the agent")
+	}
+	if got := domain.HTTPStatusFor(re.Code); got != 402 {
+		t.Fatalf("status for %s = %d, want 402", re.Code, got)
 	}
 }

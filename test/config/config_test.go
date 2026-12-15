@@ -7,6 +7,7 @@
 package config_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -163,22 +164,19 @@ func TestLoadFromEnv_QueueDepthZeroHonoured(t *testing.T) {
 	}
 }
 
-// TestLoadFromEnv_ProviderKeys: each provider API-key env var must produce one
-// entry in the Providers slice, keyed by provider name.
-func TestLoadFromEnv_ProviderKeys(t *testing.T) {
+// TestLoadFromEnv_RemovedProviderKeys: the router-wide provider keys of the
+// removed fallback_provider are no longer used: when set, config records only
+// their names, so the router can warn that it ignores them, and never fails.
+func TestLoadFromEnv_RemovedProviderKeys(t *testing.T) {
 	t.Setenv("HIVENET_ROUTER_OPENAI_API_KEY", "sk-openai")
 	t.Setenv("HIVENET_ROUTER_ANTHROPIC_API_KEY", "sk-anthropic")
 	c := config.LoadFromEnv()
-	if len(c.Providers) != 2 {
-		t.Fatalf("expected 2 providers, got %d: %+v", len(c.Providers), c.Providers)
+	want := []string{"HIVENET_ROUTER_OPENAI_API_KEY", "HIVENET_ROUTER_ANTHROPIC_API_KEY"}
+	if !slices.Equal(c.IgnoredProviderKeyEnvs, want) {
+		t.Errorf("IgnoredProviderKeyEnvs = %v, want %v", c.IgnoredProviderKeyEnvs, want)
 	}
-	// Order is unspecified, so index by name before asserting keys.
-	seen := map[string]string{}
-	for _, p := range c.Providers {
-		seen[p.Name] = p.APIKey
-	}
-	if seen["openai"] != "sk-openai" || seen["anthropic"] != "sk-anthropic" {
-		t.Errorf("provider keys wrong: %+v", seen)
+	if len(c.EnvErrors) != 0 {
+		t.Errorf("EnvErrors = %v, want none: the keys are ignored, not an error", c.EnvErrors)
 	}
 }
 
@@ -436,5 +434,46 @@ func TestLoadFromEnv_IsolationSwitches(t *testing.T) {
 	if !c.CacheSalt || !c.CacheSaltSet || c.CacheSaltSecret != "a-secret" || !c.HideAgentIdentity || !c.MultiTenant || c.MetricsBearerToken != "tok" || len(c.EnvErrors) != 0 {
 		t.Errorf("CacheSalt=%v secret=%q HideAgentIdentity=%v MultiTenant=%v token=%q errors=%v, want all set, trimmed, none",
 			c.CacheSalt, c.CacheSaltSecret, c.HideAgentIdentity, c.MultiTenant, c.MetricsBearerToken, c.EnvErrors)
+	}
+}
+
+// TestBillingMode: off by default; central-gate needs a URL; anything else
+// refuses startup.
+func TestBillingMode(t *testing.T) {
+	if got := config.LoadFromEnv().BillingMode; got != config.BillingModeOff {
+		t.Fatalf("default billing mode %q, want off", got)
+	}
+	if got := config.DefaultConfig().BillingMode; got != config.BillingModeOff {
+		t.Fatalf("DefaultConfig billing mode %q, want off", got)
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_MODE", "central-gate")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("central-gate without a URL accepted")
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_URL", "http://billing-1, http://billing-2")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("http:// service URLs accepted without HIVENET_ROUTER_BILLING_INSECURE")
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_URL", "billing-1:8080")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("a service URL without a scheme accepted")
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_URL", "https://billing-1, https://billing-2/")
+	t.Setenv("HIVENET_ROUTER_BILLING_TOKEN_FILE", "/run/secrets/billing-token")
+	t.Setenv("HIVENET_ROUTER_BILLING_SITE", "site-a")
+	c := config.LoadFromEnv()
+	if len(c.EnvErrors) != 0 || c.BillingMode != config.BillingModeCentralGate || len(c.BillingURLs) != 2 ||
+		c.BillingURLs[1] != "https://billing-2" || c.BillingTokenFile != "/run/secrets/billing-token" || c.BillingSite != "site-a" {
+		t.Fatalf("central-gate config: mode %q urls %q errors %v", c.BillingMode, c.BillingURLs, c.EnvErrors)
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_URL", "http://billing-1")
+	t.Setenv("HIVENET_ROUTER_BILLING_INSECURE", "true")
+	c = config.LoadFromEnv()
+	if len(c.EnvErrors) != 0 || !c.BillingInsecure {
+		t.Fatalf("central-gate config: mode %q urls %q errors %v", c.BillingMode, c.BillingURLs, c.EnvErrors)
+	}
+	t.Setenv("HIVENET_ROUTER_BILLING_MODE", "edge-wallet")
+	if c := config.LoadFromEnv(); len(c.EnvErrors) == 0 {
+		t.Fatal("unknown billing mode accepted")
 	}
 }
