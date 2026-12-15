@@ -106,6 +106,9 @@ type RequestProcessor struct {
 	lastEvict     map[peer.ID]time.Time
 	// forwardFn performs the actual forward; defaults to forwardToAgent.
 	forwardFn ForwardFunc
+	// onAgentRouted, when set, is called with the model each time a request
+	// is sent to an agent (not to an external provider) (WithOnAgentRouted).
+	onAgentRouted func(model string)
 
 	// prefixKeys key the prefix anchors (prefix-aware routing); prefixScope
 	// returns the scope of a tenant's anchors (nil: one scope for everyone).
@@ -162,6 +165,18 @@ func NewRequestProcessor(
 // Intended for tests.
 func WithPeerCloser(pc PeerCloser) ProcessorOption {
 	return func(p *RequestProcessor) { p.peers = pc }
+}
+
+// WithOnAgentRouted sets fn to be called with the model each time a request
+// is sent to an agent. It must be cheap: it runs on every request.
+func WithOnAgentRouted(fn func(model string)) ProcessorOption {
+	return func(p *RequestProcessor) { p.onAgentRouted = fn }
+}
+
+func (p *RequestProcessor) agentRouted(model string) {
+	if p.onAgentRouted != nil {
+		p.onAgentRouted(model)
+	}
 }
 
 // WithCacheSalter makes every forward attempt salt the body for the tenant
@@ -440,6 +455,16 @@ func (p *RequestProcessor) dispatchWithPolicy(pending *domain.PendingRequest) {
 			return
 		}
 
+		// Billing stopped the request (the user was blocked, or reached its
+		// local limit) while it waited on the agent: the cancelled call says
+		// nothing about the agent, and another agent must not serve it.
+		if pending.Usage != nil && pending.Usage.Cut() != "" {
+			p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
+			pending.Error <- domain.NewRouterError(domain.ErrCodeInsufficientCredits,
+				"inference stopped by billing: "+pending.Usage.Cut(), domain.SourceRouter)
+			return
+		}
+
 		// Nothing reached the agent: the router could not prepare the request
 		// (e.g. a body it cannot salt). That says nothing about the agent, so
 		// it fails the request without touching any agent counter: neither a
@@ -667,6 +692,9 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	defer forwardSpan.End()
 
 	ctx, cancel := context.WithDeadline(spanCtx, pending.Deadline)
+	if pending.Usage != nil {
+		pending.Usage.Bind(cancel) // a billing stop cancels this call
+	}
 	// For non-streaming requests, cancel is deferred normally.
 	// For streaming, the goroutine that drains resp.Body takes ownership of cancel.
 	deferCancel := true
@@ -728,6 +756,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		p.chargePoolingTokens(pending, tokens)
 
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
+		p.agentRouted(model)
 		// Embeddings and rerank: no engine reports a prefix-cache hit, so
 		// nothing is metered as cached input.
 		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, tokens, 0, 0)
@@ -817,14 +846,13 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		deferClose = false
 		deferCancel = false
 		pr, pw := io.Pipe()
+		pending.StreamDone = make(chan struct{})
 		meter := NewSSETokenMeter()
 		// Grow the occupancy reservation as undeclared output streams so the
 		// budget reflects live footprint (a no-op for a declared request, which
 		// reserved its max_tokens up front). Runs before pw.Close(), so all
 		// growth lands before the handler releases the reservation.
-		if pending.Reservation != nil {
-			meter.SetContentObserver(NewGrowthObserver(pending.Reservation))
-		}
+		meter.SetContentObserver(contentObserver(pending))
 		// RTT is time-to-first-byte (headers already received above). Token-bearing
 		// metrics are recorded by drainStream once the stream completes; here we
 		// only mark the request as routed. The in-flight slot stays held until the
@@ -833,6 +861,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		// instead of treating every streaming request as instantly idle.
 		releaseOnReturn = false
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
+		p.agentRouted(model)
 		go p.drainStream(agent, pending, pw, resp, cancel, meter, region, engine, model, rttMs, decrement)
 		chatResp.Body = pr
 		chatResp.ProcessedBy = agent.ID.String()
@@ -896,6 +925,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	}
 
 	p.metrics.RequestRouted(region, engine, model, pending.TenantID)
+	p.agentRouted(model)
 	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens, chatResp.Usage.CachedTokens)
 	p.checkPrefix(agent, pending, rawCached, chatResp.Usage.CachedKnown)
 	decrement()
@@ -937,6 +967,18 @@ func (p *RequestProcessor) drainStream(
 	defer cancel()
 	defer pw.Close()
 	defer resp.Body.Close()
+	// Runs first (LIFO), after the totals are stored.
+	defer func() {
+		if pending.StreamDone != nil {
+			close(pending.StreamDone)
+		}
+	}()
+	if pending.Usage != nil {
+		// A billing stop must end the copy below now: cancelling the context
+		// does not interrupt a body read on every transport (libp2p streams
+		// keep delivering), so the stop also closes the body.
+		pending.Usage.Bind(func() { cancel(); _ = resp.Body.Close() })
+	}
 	// Forward bytes to the client byte-exact while a copy feeds the token
 	// meter (TeeReader never alters the forwarded stream). The capturing
 	// reader records an upstream (agent) read failure separately so it can be
@@ -953,6 +995,15 @@ func (p *RequestProcessor) drainStream(
 	// truncation — do not count it and do not inject a frame (the write would
 	// be a no-op anyway).
 	clientGone := copyErr != nil && srcErr == nil
+	// The backend call's context derives from the client's: a client cancel can
+	// surface as a source read error. When the request context is done and
+	// billing did not cut the stream, that is the client leaving, not a broken
+	// backend.
+	if srcErr != nil && pending.Ctx != nil && pending.Ctx.Err() != nil &&
+		(pending.Usage == nil || pending.Usage.Cut() == "") {
+		clientGone = true
+		srcErr = nil
+	}
 	if clientGone {
 		log.Debugf("Stream for request %s ended because the client disconnected — not counted as truncation", pending.ID)
 	}
@@ -964,18 +1015,30 @@ func (p *RequestProcessor) drainStream(
 	// as a clean EOF with no finish_reason / [DONE] (OpenAI) or message_stop
 	// (Anthropic). A body with no recognised events is never misjudged.
 	var truncReason string
+	billingCut := ""
+	if pending.Usage != nil {
+		billingCut = pending.Usage.Cut()
+	}
 	switch {
+	case billingCut != "":
+		// Billing cut the stream: not a truncation. Tell the client why, in
+		// the request's dialect (the write fails harmlessly if it went away).
+		log.Infof("Stream for request %s stopped by billing (%s)", pending.ID, billingCut)
+		_, _ = pw.Write([]byte(out.eventBoundary() + billingCutFrame(pending.Path, billingCut)))
 	case srcErr != nil:
 		truncReason = "upstream_error"
 	case !clientGone && meter.SawEvents() && !meter.SawTerminal():
 		truncReason = "missing_terminal"
 	}
-	if truncReason == "" {
+	if billingCut != "" {
+		// frame written above
+	} else if truncReason == "" {
 		if !clientGone {
 			_ = out.flush()
 		}
 	} else {
 		p.metrics.StreamTruncated(model, truncReason)
+		pending.StreamTruncated.Store(truncReason)
 		extra := ""
 		if srcErr != nil {
 			extra = ": " + srcErr.Error()
@@ -1130,6 +1193,43 @@ func (p *RequestProcessor) chargePoolingTokens(pending *domain.PendingRequest, t
 // truncationFrame returns the terminal SSE error frame drainStream injects into
 // a truncated stream, shaped for the request's dialect: an Anthropic error
 // event for /v1/messages, the OpenAI error chunk convention otherwise.
+// billingCutFrame is the terminal SSE error frame of a stream billing
+// stopped, in the request's dialect.
+func billingCutFrame(path, reason string) string {
+	msg := "inference stopped: " + reason
+	if strings.HasPrefix(path, "/v1/messages") {
+		return "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"billing_error\",\"message\":\"" + msg + "\"}}\n\n"
+	}
+	return "data: {\"error\":{\"code\":\"" + string(domain.ErrCodeInsufficientCredits) + "\",\"message\":\"" + msg + "\",\"type\":\"billing_error\"}}\n\n"
+}
+
+// contentObserver returns the meter's content callback for pending: it grows
+// the occupancy reservation and reports streamed output to billing. nil when
+// neither is in use.
+func contentObserver(pending *domain.PendingRequest) func(delta string) {
+	var grow func(string)
+	if pending.Reservation != nil {
+		grow = NewGrowthObserver(pending.Reservation)
+	}
+	u := pending.Usage
+	if u == nil {
+		return grow
+	}
+	var bytesSoFar, tokensSoFar int
+	return func(delta string) {
+		if grow != nil {
+			grow(delta)
+		}
+		// same estimate as the reservation: ~4 bytes per token; the final
+		// record carries the backend's exact count when it sends one
+		bytesSoFar += len(delta)
+		if tokens := bytesSoFar / 4; tokens > tokensSoFar {
+			tokensSoFar = tokens
+			u.Track(tokens)
+		}
+	}
+}
+
 func truncationFrame(path string) string {
 	const msg = "upstream stream ended before completion; the response may be partial"
 	if strings.HasPrefix(path, "/v1/messages") {
