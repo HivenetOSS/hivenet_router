@@ -75,8 +75,13 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             GIT_COMMIT=${{ github.event.release.tag_name }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          # No layer cache for a release: a cached `apt-get upgrade` /
+          # `apk upgrade` layer would ship the base packages of an older build
+          # and miss security fixes published since (the scan below then
+          # fails after the image was pushed). Releases are rare; the full
+          # build costs a few minutes.
+          no-cache: true
+          pull: true        # and the newest base image
           provenance: true  # embed SLSA build provenance in the image
           sbom: true        # embed a software bill of materials in the image
 
