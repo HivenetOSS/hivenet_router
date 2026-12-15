@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"hivenet_router/internal/auth"
 	"hivenet_router/internal/storage"
 )
 
@@ -100,5 +101,47 @@ func TestCloseWithTimeout_CancelsProcessorOnStuckFlush(t *testing.T) {
 	case <-ctx.Done():
 	default:
 		t.Fatal("processor context not cancelled after the flush stage timed out")
+	}
+}
+
+// hangingKeyStore simulates a key store on a frozen volume: Close never
+// returns. Every other method would panic, which no close path calls.
+type hangingKeyStore struct{ auth.KeyStore }
+
+func (hangingKeyStore) Close() error {
+	select {}
+}
+
+// TestCloseWithTimeout_StageTimeoutIsNotHiddenByStorageError: when a stage
+// times out and the storage close also fails, the caller learns about both;
+// a storage error must not mask the abandoned stage (the process exit code
+// and the warning depend on it).
+func TestCloseWithTimeout_StageTimeoutIsNotHiddenByStorageError(t *testing.T) {
+	kr := auth.NewDynamicKeyProvider()
+	kr.SetKeyStore(hangingKeyStore{})
+	r := &Router{storage: errStorage{}, keyRegistry: kr}
+
+	start := time.Now()
+	err := r.CloseWithTimeout(150 * time.Millisecond)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("close took %v — the side-store stage was not bounded", elapsed)
+	}
+	if !errors.Is(err, ErrCloseTimeout) {
+		t.Fatalf("the side-store stage timed out but the result is %v, want ErrCloseTimeout", err)
+	}
+	if !errors.Is(err, errStorageClose) {
+		t.Fatalf("the storage close error was lost: %v", err)
+	}
+}
+
+// TestCloseWithTimeout_StageTimeoutWithHealthyStorage: a stuck side store
+// alone is still reported, and the storage is closed regardless.
+func TestCloseWithTimeout_StageTimeoutWithHealthyStorage(t *testing.T) {
+	kr := auth.NewDynamicKeyProvider()
+	kr.SetKeyStore(hangingKeyStore{})
+	r := &Router{storage: errStorage{}, keyRegistry: kr}
+	err := r.CloseWithTimeout(100 * time.Millisecond)
+	if !errors.Is(err, ErrCloseTimeout) {
+		t.Fatalf("want ErrCloseTimeout, got %v", err)
 	}
 }

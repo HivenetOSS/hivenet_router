@@ -19,6 +19,15 @@ func (g *Gate) drainLoop() {
 		case <-g.stop:
 			return
 		case <-t.C:
+			// After a failed POST both the stop channel and the ticker can be
+			// ready, and select picks at random: without this check Close
+			// could sit through two or three more POSTs, each up to
+			// PostTimeout, before it gets to write the spool.
+			select {
+			case <-g.stop:
+				return
+			default:
+			}
 			g.drainOnce()
 		}
 	}

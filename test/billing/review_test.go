@@ -559,3 +559,67 @@ func TestBufferCapIsCheap(t *testing.T) {
 		t.Fatalf("30000 finishes in an outage took %v", el)
 	}
 }
+
+// TestCloseSpoolsFinalsBeforeShipping: a caller that bounds Close (the router
+// does, so a frozen volume cannot hold the process) and gives up while the
+// billing service hangs must not lose billed usage. While the drain is
+// healthy a final lives only in memory, so Close writes it to the spool
+// before it tries the network: by the time one in-flight POST has timed out
+// the spool holds it, long before the last drain POST ends.
+func TestCloseSpoolsFinalsBeforeShipping(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeService(t)
+	f.set(billing.Snapshot{UserID: "alice", Authorized: true, Amount: 1e9, Subscribers: 1, Version: 1})
+	const post = 2 * time.Second
+	g, err := billing.New(billing.Config{URLs: []string{f.srv.URL}, RouterID: "r1", AllowInsecure: true,
+		SpoolDir: dir, CloseGrace: 500 * time.Millisecond, DrainInterval: 100 * time.Millisecond, PostTimeout: post})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Start()
+	eventually(t, "push stream", g.Reachable)
+	tk, _ := admit(t, g, "alice", "billed-final")
+	tk.Bind(func() {})
+	tk.Track(4)
+
+	// The service stops answering usage; a drain POST is in flight when Close
+	// starts, and the request finishes inside the grace.
+	f.hang.Store(true)
+	time.Sleep(300 * time.Millisecond)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		tk.Finish(2, 9, true, billing.OutcomeOK, "")
+	}()
+	closed := make(chan struct{})
+	go func() { g.Close(); close(closed) }()
+
+	// One in-flight POST (post) plus the grace: the final must be on disk by
+	// then, with the last drain POST (another post) still running.
+	time.Sleep(g.CloseBudget() - 2*time.Second + 800*time.Millisecond) // grace + post + margin
+	select {
+	case <-closed:
+		t.Fatal("Close already returned: the test did not exercise a bounded close")
+	default:
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "usage-r1.spool"))
+	if err != nil {
+		t.Fatalf("read spool: %v", err)
+	}
+	if !strings.Contains(string(b), "billed-final") {
+		t.Fatalf("the final is not in the spool while Close waits on the billing service:\n%s", b)
+	}
+	<-closed
+}
+
+// TestCloseBudgetCoversGraceAndOnePost: the budget a caller allows Close is
+// at least the grace for running requests plus one usage POST.
+func TestCloseBudgetCoversGraceAndOnePost(t *testing.T) {
+	f := newFakeService(t)
+	g := newGate(t, f, func(c *billing.Config) {
+		c.CloseGrace = 3 * time.Second
+		c.PostTimeout = 5 * time.Second
+	})
+	if got := g.CloseBudget(); got < 8*time.Second {
+		t.Fatalf("CloseBudget = %v, want at least grace + one POST (8s)", got)
+	}
+}

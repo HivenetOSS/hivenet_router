@@ -833,7 +833,7 @@ func (r *Router) Start() error {
 }
 
 // ErrCloseTimeout is returned by CloseWithTimeout when a disk-bound step
-// (counter flushes, side-store closes, storage close) did not finish within
+// (counter flushes, billing close, side-store closes, storage close) did not finish within
 // its budget and was abandoned. It is expected on a faulted storage volume.
 //
 // The abandoned step keeps running in its goroutine: the caller must exit the
@@ -846,25 +846,28 @@ func (r *Router) Close() error {
 	return r.CloseWithTimeout(0)
 }
 
-// CloseWithTimeout shuts the router down with a per-stage budget for the
-// disk-bound steps. budget <= 0 means unbounded: every step runs to
-// completion, no matter how long a faulted volume takes to answer. With a
-// positive budget each of the three disk-bound stages below gets its own
-// budget, so the worst case is 3×budget plus the bounded shared-store
-// release — a faulted volume can never hold the process past the container's
-// termination grace (a router whose store was frozen sat
-// "Terminating" until the thaw, then SIGKILLed with 137). Giving each stage
-// its own budget (rather than sharing one) means a slow-but-healthy flush can
-// never starve the storage close into a false "faulted" skip.
+// CloseWithTimeout shuts the router down with a budget for each disk-bound
+// stage. budget <= 0 means unbounded: every step runs to completion, no matter
+// how long a faulted volume takes to answer. With a positive budget a faulted
+// volume can never hold the process past the container's termination grace (a
+// router whose store was frozen sat "Terminating" until the thaw, then
+// SIGKILLed with 137). Each stage has its own budget rather than sharing one,
+// so a slow-but-healthy flush can never starve a later stage into a false
+// "faulted" skip.
 //
-//  1. counter flushes + periodic-flush wait
-//  2. side-store closes (decision log, access-log drain, key store) — these
-//     write files and may share the faulted volume
-//  3. storage close — skipped when stage 1 timed out: closing under a
+//  1. counter flushes + periodic-flush wait (budget)
+//  2. billing gate close (Gate.CloseBudget, not budget: it must wait for
+//     running requests and one in-flight usage POST, then spool the unshipped
+//     usage; cutting it at budget would lose billed usage)
+//  3. side-store closes: decision log, access-log drain, key store (budget);
+//     these write files and may share the faulted volume
+//  4. storage close (budget), skipped when stage 1 timed out: closing under a
 //     still-running flush goroutine can panic ("DB closed")
 //
-// libp2p and the shared store are network-bound and closed unbounded (the
-// credit release has its own 2s timeout).
+// libp2p is closed unbounded; the shared-store credit release has its own 2s
+// timeout. The caller's worst case is therefore 3×budget plus the billing
+// budget plus about 2s, on top of whatever it spends before and after (see
+// storageCloseBudget in cmd/router).
 func (r *Router) CloseWithTimeout(budget time.Duration) error {
 	log.Info("Shutting down router...")
 
@@ -911,15 +914,23 @@ func (r *Router) CloseWithTimeout(budget time.Duration) error {
 		r.shared.Close()
 	}
 
-	// Stage 2: file-backed side stores. They may live on the same volume as
+	// Stage 2: billing. No request can reach an agent any more: give running
+	// requests a short grace to finish with their exact counts, close the rest
+	// as interrupted (not billed), put the unshipped usage in the spool and
+	// drain it once. It has its own budget, long enough for that, and not
+	// unbounded: the spool shares the volume that may be faulted.
+	billingOK := true
+	if r.billing != nil {
+		var billingBudget time.Duration
+		if budget > 0 {
+			billingBudget = r.billing.CloseBudget()
+		}
+		billingOK = runBounded(billingBudget, "billing close", r.billing.Close)
+	}
+
+	// Stage 3: file-backed side stores. They may live on the same volume as
 	// storage, so they are bounded too.
 	sideOK := runBounded(budget, "side-store close", func() {
-		// No request can reach an agent any more: give running requests a short
-		// grace to finish with their exact counts, close the rest as interrupted
-		// (not billed), drain the usage once; what is not acked stays in the spool.
-		if r.billing != nil {
-			r.billing.Close()
-		}
 		// Flush the semantic decision log (nil-safe). The HTTP server is
 		// still serving here; DecisionLog.Write is safe after Close and drops
 		// the record.
@@ -941,7 +952,7 @@ func (r *Router) CloseWithTimeout(budget time.Duration) error {
 		}
 	})
 
-	// Stage 3: close storage, but only if the flushes finished: closing under
+	// Stage 4: close storage, but only if the flushes finished: closing under
 	// a still-running (stuck) flush goroutine can panic ("DB closed"), and a
 	// storage close on a frozen volume would block as long as the flush did.
 	if !flushOK {
@@ -952,13 +963,13 @@ func (r *Router) CloseWithTimeout(budget time.Duration) error {
 	if !runBounded(budget, "storage close", func() { closeErr = r.storage.Close() }) {
 		return ErrCloseTimeout
 	}
-	if closeErr != nil {
-		return closeErr
+	// A stage timeout must not hide behind a storage error (or the reverse):
+	// report both.
+	var timedOut error
+	if !billingOK || !sideOK {
+		timedOut = ErrCloseTimeout
 	}
-	if !sideOK {
-		return ErrCloseTimeout
-	}
-	return nil
+	return errors.Join(closeErr, timedOut)
 }
 
 // runBounded runs fn and waits for it up to budget (budget <= 0: unbounded).
