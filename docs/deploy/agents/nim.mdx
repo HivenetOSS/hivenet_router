@@ -8,7 +8,7 @@ Connect a self-hosted NVIDIA NIM deployment to Hivenet Router by running an agen
 
 The agent uses NIM's OpenAI-compatible API to discover the model and forward chat-completion requests. Hosted `build.nvidia.com` is not an agent backend.
 
-A NIM container runs one of two backend profiles: vLLM or SGLang. Through the NIM proxy, `GET /version` answers only on the vLLM profile (the SGLang process serves it inside the container, not through the proxy), so when `/version` does not answer the agent identifies the profile from the first `vllm:`- or `sglang:`-prefixed series on `GET /v1/metrics`, and assumes the vLLM profile when neither signal is present. It then serves the deployment as that engine's agent does. Both profiles report routing metrics.
+A NIM container runs one of two backend profiles: vLLM or SGLang. Through the NIM proxy, `GET /version` answers only on the vLLM profile (the SGLang process serves it inside the container, not through the proxy), so when `/version` does not answer the agent identifies the profile from the first `vllm:`- or `sglang:`-prefixed series on `GET /v1/metrics`. It detects the profile only once NIM reports ready, then serves the deployment as that engine's agent does. When neither signal is present, the agent assumes the vLLM profile and checks again on the next readiness check. Both profiles report routing metrics.
 
 ## Before you start
 
@@ -34,7 +34,15 @@ The example below assumes the agent can reach NIM at `http://localhost:8000`. Us
   --jwt-secret-file /opt/hivenet-router/jwt.secret
 ```
 
-The agent waits for NIM's readiness endpoint, then discovers the model from `/v1/models`. Use `--model` to set the model explicitly instead of relying on discovery:
+At startup the agent works in this order:
+
+1. It checks readiness on `GET /v1/health/ready`.
+2. Once NIM is ready, it detects the profile: `GET /version`, otherwise the `vllm:` or `sglang:` series on `GET /v1/metrics`.
+3. It discovers the model from `GET /v1/models`.
+
+While NIM is loading, `/v1/health/ready` answers `503` and the agent keeps retrying. It does not lock in a profile before the container is ready, so you can start the agent before the container. If a ready NIM serves no profile signal yet, the agent runs as the vLLM profile and detects again on its next readiness check. After a failed readiness check, such as a container restart, the agent detects the profile again, so a container restarted with another profile is picked up.
+
+Use `--model` to set the model explicitly instead of relying on discovery:
 
 ```bash
 --model meta/llama-3.1-8b-instruct
@@ -54,8 +62,8 @@ The NIM agent uses these endpoints:
 
 | Request | Purpose |
 | --- | --- |
+| `GET /v1/health/ready` | Check that NIM is ready, before any other request |
 | `GET /version` | Detect the vLLM profile (only that profile answers) and read its engine version |
-| `GET /v1/health/ready` | Check that NIM is ready |
 | `GET /v1/models` | Discover available models |
 | `GET /v1/version` | Read the NIM release; logged, never used as the engine version |
 | `GET /v1/metrics` | Detect the profile and scrape Prometheus metrics for routing |
@@ -64,7 +72,7 @@ The proxy does not expose the engines' own endpoints (`/server_info`, `/metrics`
 
 ## Routing metrics
 
-NIM exposes its backend engine's Prometheus series through `/v1/metrics`: `vllm:` series on the vLLM profile, `sglang:` series on the SGLang profile. The agent scans every sample of the body — a real exposition opens with `python_gc_*` and `go_*` series, so the first engine series sits dozens of lines down — for the first `vllm:`- or `sglang:`-prefixed name, then parses the body with the matching engine's parser. Both profiles therefore report the full routing metrics — KV cache, queue depth, time to first token, prefill and decode counters. A metrics body in neither family (an unrecognized profile) reports no routing metrics. Missing metrics do not prevent request forwarding.
+NIM exposes its backend engine's Prometheus series through `/v1/metrics`: `vllm:` series on the vLLM profile, `sglang:` series on the SGLang profile. The agent scans every sample of the body for the first `vllm:`- or `sglang:`-prefixed name, wherever it appears, then parses the body with the matching engine's parser. Both profiles therefore report the full routing metrics — KV cache, queue depth, time to first token, prefill and decode counters. A metrics body in neither family (an unrecognized profile) reports no routing metrics. Missing metrics do not prevent request forwarding.
 
 ## Backend authentication
 
