@@ -11,7 +11,32 @@ import (
 	"testing"
 
 	"hivenet_router/internal/config"
+	"hivenet_router/internal/domain"
 )
+
+// noDataProvider is a MetricsProvider whose scrape finds no data: (nil, nil).
+type noDataProvider struct{}
+
+func (noDataProvider) ScrapeMetrics(context.Context, string, *http.Client) (*domain.BackendMetrics, error) {
+	return nil, nil
+}
+
+// TestScrapeEngineMetrics_NilMetricsIsNoData: (nil, nil) is a successful
+// "no data" scrape. It must not panic in the prefill gate, must report success,
+// and must store nothing.
+func TestScrapeEngineMetrics_NilMetricsIsNoData(t *testing.T) {
+	a := &Agent{
+		cfg:        &config.AgentConfig{BackendURL: "http://127.0.0.1:1"},
+		httpClient: http.DefaultClient,
+		engine:     &TRTLLMEngine{},
+	}
+	if !a.scrapeEngineMetrics(noDataProvider{}) {
+		t.Fatal("a (nil, nil) scrape must count as successful")
+	}
+	if got := a.engineMetrics.Load(); got != nil {
+		t.Errorf("engineMetrics = %+v, want nil: a no-data scrape stores nothing", got)
+	}
+}
 
 // TestTRTLLM_ScrapeMetrics_WarnsOnceOnConfigProblems: the one-time metrics
 // warning is spent only on evidence about the metrics config — a 404 (endpoint

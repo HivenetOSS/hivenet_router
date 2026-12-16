@@ -29,10 +29,6 @@ import (
 type TRTLLMEngine struct {
 	metricsWarningOnce sync.Once
 	metricsWarned      bool // set together with metricsWarningOnce; read by tests
-	// finishReasonSeedOnce seeds the known finish reasons at 0 on the first
-	// scrape that carries no trtllm_request_success_total series (see
-	// ScrapeMetrics).
-	finishReasonSeedOnce sync.Once
 }
 
 func (e *TRTLLMEngine) Name() string { return "trtllm" }
@@ -217,19 +213,19 @@ func (e *TRTLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpCl
 	// Finish-reason breakdown: parsePrometheusTextFull captures
 	// trtllm_request_success_total{finished_reason=...} like vLLM's.
 	//
-	// trtllm creates the series only after the first request completes, so a
-	// freshly started server scrapes with no finish-reason map at all. Seed
-	// the known reasons at 0 once — on the first scrape without the series —
-	// so the router's engineFinishReasonTracker records a 0/0 baseline
-	// instead of taking the engine's first non-empty map as its baseline,
-	// which would drop every request counted before that scrape (measured
-	// live: router 68 vs engine 76).
+	// trtllm creates the series only after the first request completes, so
+	// until then the scrape has no finish-reason series. Send the known
+	// reasons at 0 on every such scrape, not once: the poller runs before any
+	// router registers, a router may connect later, and a second router or a
+	// reconnect needs a baseline too. The router tracker
+	// (engineFinishReasonTracker.deltas in internal/metrics/engine_histograms.go)
+	// records the first map it sees as the baseline and ignores keys that are
+	// missing, and treats a decrease as an engine restart, so repeated zeros
+	// are safe and the first real counts arrive as a delta.
 	if len(finishReasons) > 0 {
 		m.FinishReasonCounts = finishReasons
 	} else {
-		e.finishReasonSeedOnce.Do(func() {
-			m.FinishReasonCounts = map[string]uint64{"stop": 0, "length": 0}
-		})
+		m.FinishReasonCounts = map[string]uint64{"stop": 0, "length": 0}
 	}
 
 	// A successful scrape (HTTP 200, parsed metrics) that carries neither KV

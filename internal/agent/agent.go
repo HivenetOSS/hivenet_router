@@ -855,12 +855,19 @@ func (a *Agent) scrapeEngineMetrics(provider MetricsProvider) bool {
 		log.Debugf("engine metrics scrape failed: %v", err)
 		return false
 	}
+	if bm == nil {
+		// (nil, nil) is a valid "no data" scrape — the engine exposes a
+		// metrics endpoint whose body carries no series this agent parses
+		// (see MetricsProvider). Nothing to store: any metrics from an
+		// earlier scrape stay, and the scrape still counts as successful.
+		return true
+	}
 	// Engines that cannot track in-flight work in their own gauges (see
 	// agentInFlightEngine) report the agent's count here, before the window
 	// applies the scrape: busy detection and the policy admission budget then
 	// read a fresh value instead of a gauge that refreshes only when a
 	// request completes.
-	if _, ok := provider.(agentInFlightEngine); ok && bm != nil {
+	if _, ok := provider.(agentInFlightEngine); ok {
 		n := float64(a.inFlight.Load())
 		bm.RunningRequests = &n
 	}

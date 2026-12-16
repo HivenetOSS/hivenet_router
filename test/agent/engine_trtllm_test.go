@@ -440,10 +440,11 @@ func TestTRTLLM_ScrapeMetrics_Non200(t *testing.T) {
 // trtllm_request_success_total{finished_reason} only after the first request
 // completes, so the router's finish-reason tracker would otherwise take the
 // engine's first non-empty map as its baseline and drop every request counted
-// up to that scrape (live: router 68 vs engine 76). The first scrape without
-// the series seeds the known reasons at 0, so the tracker's baseline is 0/0
-// and the first real counts arrive as a delta. Scrapes without the series
-// after the first send nothing, so they cannot fake a counter reset.
+// up to that scrape (live: router 68 vs engine 76). Every scrape without the
+// series seeds the known reasons at 0, so any router that connects, at any
+// time, gets a 0/0 baseline and the first real counts arrive as a delta.
+// Repeated zeros are safe: the tracker ignores missing keys and treats only a
+// decrease as a restart.
 func TestTRTLLM_ScrapeMetrics_SeedsFinishReasons(t *testing.T) {
 	e := &agent.TRTLLMEngine{}
 	scrape := 0
@@ -469,8 +470,8 @@ func TestTRTLLM_ScrapeMetrics_SeedsFinishReasons(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScrapeMetrics: %v", err)
 	}
-	if second.FinishReasonCounts != nil {
-		t.Errorf("second scrape without the series = %v, want no map (seeding must not fake a counter reset)", second.FinishReasonCounts)
+	if len(second.FinishReasonCounts) != 2 || second.FinishReasonCounts["stop"] != 0 || second.FinishReasonCounts["length"] != 0 {
+		t.Errorf("second scrape without the series = %v, want stop 0 and length 0 (zeros are sent on every scrape without the series)", second.FinishReasonCounts)
 	}
 
 	third, err := e.ScrapeMetrics(context.Background(), url, client)
