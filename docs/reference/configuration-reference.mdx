@@ -824,7 +824,7 @@ The complete current router flag set is:
 | `--advertise-grpc-addr` | `HIVENET_ROUTER_ADVERTISE_GRPC_ADDR` | Empty |
 | — | `HIVENET_ROUTER_BILLING_MODE` | `off` (`central-gate` turns [billing](/security/billing) on) |
 | — | `HIVENET_ROUTER_BILLING_URL` | Empty (`https://` URLs, comma-separated) |
-| — | `HIVENET_ROUTER_BILLING_TOKEN_FILE` | Empty (no bearer token) |
+| — | `HIVENET_ROUTER_BILLING_TOKEN_FILE` | Empty; required with `central-gate` unless `HIVENET_ROUTER_BILLING_INSECURE=true` |
 | — | `HIVENET_ROUTER_BILLING_CA_FILE` | Empty (system roots) |
 | — | `HIVENET_ROUTER_BILLING_INSECURE` | `false` |
 | — | `HIVENET_ROUTER_BILLING_SITE` | `HIVENET_ROUTER_SYNC_SITE` |

@@ -136,6 +136,7 @@ Clients should therefore handle:
 | `backend_unavailable` | `503` | `backend` | Backend was unreachable, loading, overloaded, or temporarily unavailable |
 | `queue_full` | `503` | `router` | The router’s global pending-request channel remained full |
 | `billing_unavailable` | `503` | `router` | The [billing service](/security/billing) cannot be reached and the router has no recent answer for this account (fail closed); retry after `Retry-After` |
+| None (`error.type` is `service_unavailable`) | `503` | `router` | The audit log cannot keep up, so the router rejects requests it cannot record ([Audit log unavailable](#audit-log-unavailable)) |
 | `model_waking` | `503` | `router` | A model scaled to zero on this site did not wake within the hold budget, too many requests already wait for it, or it woke but the admission gate had no room for a released request before its hold budget ended ([Hold at zero](/routing/hold-at-zero)) |
 | `backend_error` | `500` or `502` | `router` or `backend` | Unexpected internal, backend, provider, or response-format failure |
 | `request_timeout` | `504` | `router` | The router-side request deadline expired |
@@ -402,7 +403,7 @@ HTTP 307
 Location: https://<sibling-site>/v1/chat/completions?rt=<redirect token>
 ```
 
-Returned only when [cross-site redirect](/routing/cross-site-redirect) is enabled and no healthy agent on this site serves the model, while the sibling map lists another site that does. It applies to every inference endpoint, including `/v1/embeddings` and `/v1/rerank`. It is not a failure: the body explains the redirect to clients that do not follow redirects automatically.
+Returned only when [cross-site redirect](/routing/cross-site-redirect) is enabled and no healthy agent on this site serves the model, while the sibling map lists another site that does. It applies to every inference endpoint, including `/v1/embeddings` and `/v1/rerank`. A chat request for a model that is full on this site can also get it when a sibling has room (the [overload spill](/routing/cross-site-redirect#overload-spill)). It is not a failure: the body explains the redirect to clients that do not follow redirects automatically.
 
 ```json
 {
@@ -500,6 +501,28 @@ export HIVENET_ROUTER_MAX_REQUEST_BYTES=0
 to disable the built-in limit, while accounting for any smaller reverse-proxy or ingress limit.
 
 Do not retry the unchanged request.
+
+## Audit log unavailable
+
+### HTTP `503` without an error code
+
+When the audit log cannot keep up, Hivenet Router rejects new requests instead of serving them unrecorded. The response has a `Retry-After: 1` header and no `error.code` or `error.source`:
+
+```http
+HTTP/1.1 503 Service Unavailable
+Retry-After: 1
+```
+
+```json
+{
+  "error": {
+    "message": "audit log unavailable, retry shortly",
+    "type": "service_unavailable"
+  }
+}
+```
+
+Handle this case using the HTTP status and `error.type`. Honor `Retry-After` and retry with backoff. For when the router starts and stops rejecting, see [Delivery guarantees](/observability/audit-logging#delivery-guarantees).
 
 ## Quota errors
 
@@ -629,12 +652,14 @@ A refusal without `Retry-After` means the budget itself is spent until the UTC r
 
 The backend may complete the request before Hivenet Router knows the actual output-token count.
 
-When the completion, plus any prompt tokens the backend counted beyond the admission estimate, no longer fits:
+After the response, Hivenet Router frees the hold placed at admission and charges the prompt and completion tokens the backend reports. When those tokens no longer fit in the remaining budget:
 
+- the budget is charged what it has left
 - the response body is discarded
 - Hivenet Router returns `429`, naming the organization's budget when that is the one that ran out
-- the prompt-token deduction remains
 - actual usage and the selected agent are preserved in the audit record
+
+Embedding and reranking responses are never discarded for their tokens. The request after the one that spends the budget is refused.
 
 The response includes:
 
@@ -1346,6 +1371,7 @@ Inspect the specific code.
 | `agent_disconnected` | libp2p address and network path |
 | `backend_unavailable` | Inference backend health and startup |
 | `queue_full` | Router concurrency and pending-request pressure |
+| None (`error.type` is `service_unavailable`) | Audit log sink and `hivenet_log_ready{log="audit"}` ([Delivery guarantees](/observability/audit-logging#delivery-guarantees)) |
 
 ### HTTP `504`
 
@@ -1385,6 +1411,7 @@ Before retrying, determine both:
 | `agent_disconnected` | Retry with backoff after checking connectivity |
 | `backend_unavailable` | Retry with exponential backoff |
 | `queue_full` | Retry with exponential backoff |
+| HTTP `503` with `error.type` `service_unavailable` | Honor `Retry-After` and retry with backoff |
 | `backend_error` | Retry at most selectively and investigate repeated failures |
 | `request_timeout` | Retry only when duplicate execution is acceptable |
 | `stream_truncated` | Discard the partial output and retry when duplicate execution is acceptable |

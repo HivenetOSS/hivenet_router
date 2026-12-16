@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /hivenet-router ./cmd/router/
 RUN apk --no-cache add git && OUT=/licenses ./scripts/collect-licenses.sh ./cmd/router
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
-FROM alpine:3.22
+FROM alpine:3.22 AS runtime
 
 # Refresh base packages so the runtime image picks up security fixes that land
 # in the Alpine repo after the alpine:3.22 manifest was published (for example
