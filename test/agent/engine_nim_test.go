@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -321,6 +322,71 @@ func TestNIM_WaitForReady_NoDetectionBeforeReady(t *testing.T) {
 	}
 	if v, m := b.probes(); v != 1 || m != 1 {
 		t.Errorf("probes after another ready check: GET /version = %d, GET /v1/metrics = %d, want 1 and 1 (cached)", v, m)
+	}
+}
+
+// TestNIM_WaitForReady_RefusedThenSGLang pins the case the 503/502 test above
+// only approximates: an agent started before its NIM container exists at all,
+// so every connection is refused. WaitForReady must fail without caching
+// anything, and once the container comes up on that address as an SGLang
+// profile (/version 404, sglang: series) the same engine detects it. An engine
+// that detected before checking readiness cached the vLLM fallback after the
+// refused connection and never switched.
+func TestNIM_WaitForReady_RefusedThenSGLang(t *testing.T) {
+	// Reserve an address, then free it so nothing listens there.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("cannot reserve a loopback address: %v", err)
+	}
+	addr := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatalf("closing the reserved listener: %v", err)
+	}
+	url := "http://" + addr
+
+	tr := &http.Transport{DisableKeepAlives: true}
+	t.Cleanup(tr.CloseIdleConnections)
+	cl := &http.Client{Transport: tr}
+	e := &agent.NIMEngine{}
+
+	// Phase 1: connection refused.
+	for i := 0; i < 3; i++ {
+		err := e.WaitForReady(context.Background(), url, cl)
+		if err == nil || !strings.HasPrefix(err.Error(), "cannot reach NIM server") {
+			t.Fatalf("WaitForReady with the connection refused = %v, want cannot reach NIM server", err)
+		}
+	}
+
+	// Phase 2: the container comes up on the same address as the SGLang profile.
+	var reqs nimReqLog
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqs.add(r)
+		switch r.URL.Path {
+		case "/version":
+			http.NotFound(w, r)
+		case "/v1/metrics":
+			io.WriteString(w, nimSGLangMetricsFixture) //nolint:errcheck
+		default: // /v1/health/ready: 200, empty body
+		}
+	}))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Skipf("the reserved address %s was taken before the fake could bind it: %v", addr, err)
+	}
+	srv.Listener.Close() //nolint:errcheck // replace the unstarted server's own listener
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady once the container is up: %v", err)
+	}
+	if got := nimDelegateOf(t, e, cl); got != "sglang" {
+		t.Errorf("delegate after the refused connections = %q, want sglang (the vLLM fallback must not have been cached)", got)
+	}
+	// Detection ran once, after readiness: one GET each, nothing earlier.
+	if v, m := reqs.count(http.MethodGet, "/version"), reqs.count(http.MethodGet, "/v1/metrics"); v != 1 || m != 1 {
+		t.Errorf("probes after the container came up: GET /version = %d, GET /v1/metrics = %d, want 1 and 1", v, m)
 	}
 }
 
