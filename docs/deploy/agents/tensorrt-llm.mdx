@@ -1,0 +1,138 @@
+---
+title: "TensorRT-LLM agent"
+description: "Connect a TensorRT-LLM server to Hivenet Router and understand the metrics and routing behavior of this engine."
+sidebarTitle: "TensorRT-LLM"
+---
+
+Connect a TensorRT-LLM inference server to Hivenet Router by running the agent alongside the server.
+
+## Before you start
+
+You need:
+
+- a running Hivenet Router deployment
+- a TensorRT-LLM model and server running trtllm-serve 1.3.0 or later
+- the Hivenet Router agent binary or Docker image
+- network access from the agent to the router
+- the same JWT secret used by the router
+
+The commands below assume the agent and TensorRT-LLM server run on the same host, so the agent can reach the server at `localhost:8000`. Add the router address and authentication options required by your deployment when you start the agent.
+
+## Start TensorRT-LLM
+
+<Tabs>
+  <Tab title="Docker">
+    Run the TensorRT-LLM container with host networking, and mount a config file that enables the routing metrics (see the next section):
+
+    ```yaml
+    # extra-options.yml
+    return_perf_metrics: true
+    enable_iter_perf_stats: true
+    print_iter_log: false
+    ```
+
+    ```bash
+    docker run -d \
+      --name trtllm \
+      --restart unless-stopped \
+      --gpus all \
+      --network host \
+      --ipc host \
+      -v $(pwd)/extra-options.yml:/extra-options.yml:ro \
+      nvcr.io/nvidia/tensorrt-llm/release:<TAG> \
+      trtllm-serve <model> \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --config /extra-options.yml
+    ```
+
+    Pick a container tag of 1.3.0 or later for `<TAG>`.
+
+    Follow the startup logs:
+
+    ```bash
+    docker logs -f trtllm
+    ```
+  </Tab>
+  <Tab title="Bare metal">
+    ```bash
+    trtllm-serve <model> --host 0.0.0.0 --port 8000 --config extra-options.yml
+    ```
+  </Tab>
+</Tabs>
+
+Use trtllm-serve 1.3.0 or later; earlier versions lack the routing metrics and cache-salt isolation described below.
+
+Wait for the server to become ready, then check its health endpoint:
+
+```bash
+curl -i http://localhost:8000/health
+```
+
+The agent discovers the served model from `/v1/models`. To check the model IDs yourself, run:
+
+```bash
+curl http://localhost:8000/v1/models \
+  | jq '.data[].id'
+```
+
+The server's OpenAI-compatible chat endpoint is `POST /v1/chat/completions`; requests from the router reach it through the agent.
+
+<Info>
+  Tool calls need a tool parser on the server. Without one, responses carry no `tool_calls` and the raw tool-call text lands in `content`. Configure the parser on trtllm-serve itself with the `--tool_parser` flag; the router and agent do not parse tool calls.
+</Info>
+
+## Enable the routing metrics
+
+The agent reads routing metrics from `/prometheus/metrics`. That endpoint carries the queue and KV-cache gauges only when the server runs with **both** `return_perf_metrics: true` and `enable_iter_perf_stats: true` — the gauges are set by the iteration-stats loop, which `enable_iter_perf_stats` turns on (it is off by default). Start the server with a config file that sets both:
+
+```yaml
+# extra-options.yml
+return_perf_metrics: true
+enable_iter_perf_stats: true
+print_iter_log: false
+```
+
+```bash
+trtllm-serve <model> --config extra-options.yml
+```
+
+If the endpoint is unavailable or the scrape carries neither the KV nor the queue gauges, the agent can still register and forward requests, but engine routing metrics are unavailable and the agent logs a warning once.
+
+Do not use TensorRT-LLM's `/metrics` endpoint for these metrics. It reports iteration statistics that are cleared on read. The agent never polls `/metrics`; it polls only `/prometheus/metrics`.
+
+## TensorRT-LLM metrics
+
+| Signal | TensorRT-LLM metric | Router field |
+| --- | --- | --- |
+| KV-cache utilization | `trtllm_kv_cache_utilization` | `kv_cache_utilization` |
+| KV-cache capacity in tokens | `trtllm_kv_cache_max_blocks` × `trtllm_kv_cache_tokens_per_block`, summed across the reported series | `kv_capacity_tokens` |
+| Running requests | the agent's own in-flight count (see below) | `running_requests` |
+| Waiting requests | `trtllm_num_requests_waiting` | `waiting_requests` |
+| Time to first token | `trtllm_time_to_first_token_seconds` histogram | Average and P90 TTFT |
+| Inter-token latency | `trtllm_time_per_output_token_seconds` histogram | Average and P90 ITL |
+| Decode tokens | `trtllm_generation_tokens_total` − `trtllm_time_to_first_token_seconds_count` | Decode token total |
+| Decode time | `trtllm_request_decode_time_seconds_sum` | Decode seconds total |
+| Prefill time | `trtllm_request_prefill_time_seconds` `_sum` and `_count` | Prefill seconds and request totals |
+| Prefill tokens (cache misses) | `trtllm_prompt_tokens_total` − `trtllm_prompt_cached_tokens_total` | Prefill computed tokens |
+| Finish reasons | `trtllm_request_success_total{finished_reason}` | Finish-reason counts |
+
+Decode tokens are derived, not read directly: decode tokens = `trtllm_generation_tokens_total` − `trtllm_time_to_first_token_seconds_count`. Every request contributes exactly one first token, and trtllm-serve skips the decode-time observation when a request produces no token after the first, so subtracting the decode-time count would overstate every single-token answer by one token.
+
+Unlike vLLM's and SGLang's inter-token latency histograms, `trtllm_time_per_output_token_seconds` records one observation per request (the request's mean time per output token) rather than one per generated token, so the TensorRT-LLM ITL average and count are request-weighted.
+
+<Info>
+  trtllm-serve refreshes its iteration statistics only when a request completes. On an idle server the last figures stay in place, and under load they can lag roughly five seconds. The agent therefore reports its own in-flight count as `running_requests`; the `kv_cache_utilization` and `waiting_requests` figures from TensorRT-LLM lag the same way and are advisory.
+</Info>
+
+For a multi-rank server, the agent sums KV capacity across the reported series and takes the maximum utilization across them. Single-rank servers expose one series, so both figures are that series' value.
+
+See [Policy YAML reference](/routing/policy-yaml-reference) for policy gates and [Engine metrics](/observability/engine-metrics) for router metric details.
+
+## Prefix-aware routing and cache isolation
+
+TensorRT-LLM does not provide a chat-template tokenize endpoint to the agent. For [prefix-aware routing](/routing/prefix-aware-routing), the agent reports text anchors instead of tokenized prompt blocks.
+
+With the router's `--cache-salt` on, chat completions forwarded to a TensorRT-LLM agent carry a per-tenant `cache_salt`, and trtllm-serve namespaces its prefix cache by it. This needs trtllm-serve 1.3.0 or later. The agent reads the version from `GET /version` and reports it; an agent with an older or unknown version counts as not isolated.
+
+TensorRT-LLM serves Anthropic `/v1/messages`, but ignores `cache_salt` there, so the router treats that path as not isolated. For every path left without isolation, the router logs a warning and counts the agent in `hivenet_cache_isolation_gaps`. See [Isolate tenants in the prefix cache](/deploy/agents/vllm#isolate-tenants-in-the-prefix-cache).
