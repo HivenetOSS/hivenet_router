@@ -5,7 +5,7 @@
 //
 // BadgerDB writes its write-ahead log and value log through memory-mapped
 // files. A store write is then a plain memory copy into mapped pages, and when
-// the underlying volume is frozen or hung (a Longhorn instance-manager restart,
+// the underlying volume is frozen or hung (a storage-system recovery,
 // an fsfreeze) the page fault that copy triggers blocks the thread in the
 // kernel. The Go runtime cannot see that: the thread looks like it is running
 // Go code, so the next stop-the-world pause waits for it forever and every

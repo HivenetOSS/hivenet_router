@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -460,7 +461,9 @@ func LoadFromEnv() *Config {
 	// The router binary isolates its on-disk databases in a helper process by
 	// default. DefaultConfig stays "inline" so tests and library users, whose
 	// executable is not the router, never try to re-execute themselves.
-	cfg.StorageIsolation = "process"
+	if runtime.GOOS != "windows" { // process isolation passes descriptors 3 and 4 to the helper
+		cfg.StorageIsolation = "process"
+	}
 
 	if v := os.Getenv("HIVENET_ROUTER_HTTP_PORT"); v != "" {
 		cfg.HTTPPort = v

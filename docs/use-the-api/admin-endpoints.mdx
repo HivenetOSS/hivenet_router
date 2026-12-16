@@ -543,7 +543,8 @@ A response resembles:
     "univ_history_count": 10,
     "lsm_size_bytes": 1528,
     "vlog_size_bytes": 2147483666,
-    "entry_ttl_days": 30
+    "entry_ttl_days": 30,
+    "state": "up"
   },
   "gc_interval": "5s",
   "last_gc_at": "2026-04-22T15:16:57Z"
@@ -560,8 +561,21 @@ A response resembles:
 | `disk_db.lsm_size_bytes` | BadgerDB LSM-tree size |
 | `disk_db.vlog_size_bytes` | BadgerDB value-log size |
 | `disk_db.entry_ttl_days` | Persistent entry lifetime; `0` means no expiry |
+| `disk_db.state` | Health of the persistent database: `up`, `degraded`, `down`, `closed`, or `inline` (see below) |
 | `gc_interval` | Configured BadgerDB garbage-collection interval |
 | `last_gc_at` | Last garbage-collection attempt, or `never` |
+
+`disk_db.state` describes the helper process that holds the persistent database (see [Storage isolation](/reference/configuration-reference#storage-isolation)):
+
+| State | Meaning |
+| --- | --- |
+| `up` | The helper answers. |
+| `degraded` | Calls to the helper are timing out, or it reports too many requests stuck in it. The volume is probably stalled; the router keeps serving, and calls to the database fail fast until it answers again. |
+| `down` | The helper process is not running (it is being restarted). |
+| `closed` | The router is shutting down. |
+| `inline` | The database runs inside the router process (`--storage-isolation=inline`); there is no helper to report on. |
+
+While the database is unavailable, the router serves requests from memory. Daily token counters count only what this process has charged until the stored counter can be read, and are merged with it, and persisted, as soon as it can; nothing already stored is lowered in the meantime. The same holds for the agent history counters.
 
 When another storage backend is used, the endpoint may return:
 

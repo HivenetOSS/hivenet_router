@@ -46,6 +46,7 @@ const (
 	kindNoRewrite
 	kindClosed
 	kindOther
+	kindBusy // too many requests are stuck in the helper
 )
 
 type request struct {
@@ -79,6 +80,8 @@ func (r response) err() error {
 		return ErrNoRewrite
 	case kindClosed:
 		return ErrClosed
+	case kindBusy:
+		return fmt.Errorf("%w: storage helper busy: %s", ErrUnavailable, r.Msg)
 	default:
 		return errors.New(r.Msg)
 	}

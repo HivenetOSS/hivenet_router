@@ -508,10 +508,14 @@ BadgerDB writes through memory-mapped files. When the volume under a router free
 With `--storage-isolation=process` (the default) the router starts one helper child process per on-disk database, from the same binary, and talks to it over a pipe. A frozen volume then blocks only the helper:
 
 - the router keeps serving and keeps answering `/health`
-- calls to a stalled store fail fast with an unavailable error instead of waiting, and reads keep working while only writes are blocked
-- `GET /admin/storage` reports `disk_db.state` as `up`, `degraded` (calls are timing out), or `down` (the helper is restarting)
+- calls to a stalled store fail fast with an unavailable error instead of waiting; once the cooldown ends one call is let through as a probe, and the others keep failing fast until it answers
+- reads of data the helper already holds in memory can keep working while writes are blocked, but this is not guaranteed: if the stall also stops the helper itself, or too many requests are stuck in it, every call fails until it recovers
+- `GET /admin/storage` reports `disk_db.state` as `up`, `degraded`, `down`, `closed`, or `inline`
 - the stores recover by themselves once the volume thaws, and a helper that exits is restarted
-- on shutdown the router closes each helper within its termination budget and kills one that does not exit
+- writes run in the order they were sent, so a write the router gave up on and that is applied after the thaw can never replace a newer one
+- on shutdown the router closes each helper within its termination budget and kills one that does not exit (the helpers ignore `SIGTERM` and `SIGINT`: they end when the router closes them)
+
+The helper inherits only the variables a Go process needs (`PATH`, `TMPDIR`, `TZ`, `LANG`, `LC_ALL`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS`, `GODEBUG`, `GOTRACEBACK`), never the router's secrets. Calls to a helper time out after `HIVENET_ROUTER_STORAGE_CALL_TIMEOUT`; the dynamic key store, which writes the whole registry at once, uses at least 10 seconds. Garbage collection and bulk deletes have a longer fixed timeout and never open the failure circuit. Process isolation is not available on Windows, where the default is `inline`.
 
 `inline` keeps the previous behaviour (the databases run inside the router process) and exists as a fallback. The helper uses the router's memory and CPU limits, and the data on disk is unchanged between the two modes.
 

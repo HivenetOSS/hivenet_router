@@ -4,6 +4,7 @@
 package config
 
 import (
+	"runtime"
 	"testing"
 	"time"
 )
@@ -16,6 +17,9 @@ func TestStorageIsolationDefaults(t *testing.T) {
 		t.Errorf("DefaultConfig().StorageIsolation = %q, want inline", got)
 	}
 	cfg := LoadFromEnv()
+	if runtime.GOOS == "windows" {
+		t.Skip("process isolation is not available on Windows")
+	}
 	if cfg.StorageIsolation != "process" {
 		t.Errorf("LoadFromEnv().StorageIsolation = %q, want process", cfg.StorageIsolation)
 	}

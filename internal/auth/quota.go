@@ -1071,8 +1071,8 @@ func utcDayIndex() int {
 // night is still readable early the next morning if the router restarts.
 type BadgerLimiter struct {
 	*InMemoryLimiter
-	store    DailyQuotaStore
-	initOnce sync.Map // "bucket:dayIndex" → *sync.Once  (lazy preload gate)
+	store   DailyQuotaStore
+	preload sync.Map // "bucket:dayIndex" → *preloadGate  (lazy preload state)
 
 	// onFlushError is called whenever a diskDB write fails during Flush.
 	// Intended for incrementing the QuotaBackendError Prometheus counter.
@@ -1148,32 +1148,56 @@ func (l *BadgerLimiter) preloadBudget(b DailyBudget) {
 	l.ensurePreloaded(tenantUsageKey(b.TenantID))
 }
 
+// preloadGate is the lazy-load state of one (bucket, day).
+type preloadGate struct {
+	mu     sync.Mutex
+	done   bool // the stored counter was read and merged into the bucket
+	warned bool // a read failure was logged for this bucket today
+}
+
 // ensurePreloaded initialises a daily bucket (a key's, or a tenant's usage)
-// from BadgerDB exactly once per calendar day. Subsequent calls for the same
-// (bucket, day) are no-ops. sync.Once guarantees exactly-once execution under
-// heavy concurrency.
-func (l *BadgerLimiter) ensurePreloaded(bucket string) {
+// from BadgerDB once per calendar day, and reports whether the stored counter
+// has been merged. A read that fails does not count: the stored counter is
+// then unknown, the call returns false, and the next call retries. While it
+// is unknown the bucket counts only what was charged since this process
+// started, so requests are admitted against a count that is too low (the
+// store being unavailable must not take the traffic down), and Flush leaves
+// the bucket alone: writing that count would lower the stored one.
+//
+// The merge adds the stored count to what was charged meanwhile (stored +
+// used), because until it happens the bucket holds only those charges; max
+// would drop them.
+func (l *BadgerLimiter) ensurePreloaded(bucket string) bool {
 	today := utcDayIndex()
 	mapKey := fmt.Sprintf("%s:%d", bucket, today)
 
-	once := &sync.Once{}
-	actual, _ := l.initOnce.LoadOrStore(mapKey, once)
-	actual.(*sync.Once).Do(func() {
-		badgerKey := badgerTPDKey(bucket, today)
-		stored, err := l.store.GetTokensUsed(badgerKey)
-		if err != nil || stored == 0 {
-			return // nothing stored yet or read error — start fresh
+	actual, _ := l.preload.LoadOrStore(mapKey, &preloadGate{})
+	gate := actual.(*preloadGate)
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	if gate.done {
+		return true
+	}
+	stored, err := l.store.GetTokensUsed(badgerTPDKey(bucket, today))
+	if err != nil {
+		if !gate.warned {
+			gate.warned = true
+			log.Warnf("quota: cannot read the stored daily counter for bucket %q (%v); counting from this process only until it can", bucket, err)
 		}
-		b := l.getOrCreateDaily(bucket)
-		b.mu.Lock()
-		// Only adopt the stored value if the bucket is for today and the
-		// stored count exceeds what is already in memory (avoids overwriting
-		// concurrent increments that arrived before the preload completed).
-		if b.day == today {
-			b.used = max(b.used, int(stored))
-		}
-		b.mu.Unlock()
-	})
+		return false
+	}
+	gate.done = true
+	if stored == 0 {
+		return true // nothing stored yet
+	}
+	b := l.getOrCreateDaily(bucket)
+	b.mu.Lock()
+	// Only a bucket of today takes the stored count of today.
+	if b.day == today {
+		b.used += int(stored)
+	}
+	b.mu.Unlock()
+	return true
 }
 
 // badgerTPDKey builds the BadgerDB key for a daily TPD counter from the
@@ -1197,28 +1221,53 @@ func badgerTPDKey(bucket string, day int) string {
 // The in-memory dailyBuckets map is already keyed by the composite bucket
 // string, so badgerTPDKey consumes it directly — no need to split and rejoin. This also makes the persisted key shape match
 // ensurePreloaded's reads byte-for-byte by construction.
-func (l *BadgerLimiter) Flush() {
+func (l *BadgerLimiter) Flush() { l.flush() }
+
+// flush writes every daily bucket of today to the store and returns the ones
+// it could not: a bucket whose stored counter is still unknown (writing its
+// count would lower the stored one) is skipped, and retried on the next
+// flush, after another attempt to read the stored counter.
+func (l *BadgerLimiter) flush() map[string]*dailyBucket {
 	today := utcDayIndex()
+	var unflushed map[string]*dailyBucket
+	skip := func(bucket string, b *dailyBucket) {
+		if unflushed == nil {
+			unflushed = map[string]*dailyBucket{}
+		}
+		unflushed[bucket] = b
+	}
 	l.dailyBuckets.Range(func(k, v any) bool {
 		bucket := k.(string)
 		b := v.(*dailyBucket)
 		b.mu.Lock()
-		if b.day == today {
-			badgerKey := badgerTPDKey(bucket, today)
-			if err := l.store.SetTokensUsed(badgerKey, int64(b.used), 48*time.Hour); err != nil {
-				log.Warnf("quota flush failed for bucket %q: %v", bucket, err)
-				if l.onFlushError != nil {
-					l.onFlushError()
-				}
-			}
-		}
+		isToday := b.day == today
 		b.mu.Unlock()
+		if !isToday {
+			return true
+		}
+		if !l.ensurePreloaded(bucket) {
+			skip(bucket, b)
+			return true
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.day != today {
+			return true
+		}
+		if err := l.store.SetTokensUsed(badgerTPDKey(bucket, today), int64(b.used), 48*time.Hour); err != nil {
+			log.Warnf("quota flush failed for bucket %q: %v", bucket, err)
+			if l.onFlushError != nil {
+				l.onFlushError()
+			}
+			skip(bucket, b)
+		}
 		return true
 	})
+	return unflushed
 }
 
-// SweepIdle extends the in-memory sweep with the badger preload gates: an
-// initOnce entry is keyed by "(bucket):(dayIndex)" and exists to make the
+// SweepIdle extends the in-memory sweep with the badger preload gates: a
+// gate is keyed by "(bucket):(dayIndex)" and exists to make the
 // first touch of a bucket on a given day re-read the persisted counter. Past
 // days' gates will never fire again, so they are dropped. Today's gates (and
 // today's daily buckets) are deliberately kept — deleting either would let a
@@ -1226,9 +1275,9 @@ func (l *BadgerLimiter) Flush() {
 func (l *BadgerLimiter) SweepIdle() int {
 	removed := l.InMemoryLimiter.SweepIdle()
 	todaySuffix := fmt.Sprintf(":%d", utcDayIndex())
-	l.initOnce.Range(func(k, _ any) bool {
+	l.preload.Range(func(k, _ any) bool {
 		if !strings.HasSuffix(k.(string), todaySuffix) {
-			l.initOnce.Delete(k)
+			l.preload.Delete(k)
 			removed++
 		}
 		return true
@@ -1255,9 +1304,28 @@ func (l *BadgerLimiter) StartPeriodicFlush(ctx context.Context, interval time.Du
 
 // Reset flushes current counters to BadgerDB, then clears all in-memory state
 // so fresh limits from auth.yaml reload take effect on the next request.
+//
+// A bucket that could not be persisted (the store is unavailable) keeps its
+// in-memory count and its preload state: dropping it would lose the charges
+// made since the last successful flush.
 func (l *BadgerLimiter) Reset() {
-	l.Flush()
+	unflushed := l.flush()
 	l.InMemoryLimiter.Reset()
-	// Clear the preload gate so buckets are re-loaded from BadgerDB on next access.
-	l.initOnce.Range(func(k, _ any) bool { l.initOnce.Delete(k); return true })
+	if l.fleet != nil {
+		return // the buckets were kept, so their preload state stays too
+	}
+	today := utcDayIndex()
+	keep := make(map[string]struct{}, len(unflushed))
+	for bucket, b := range unflushed {
+		l.dailyBuckets.Store(bucket, b)
+		keep[fmt.Sprintf("%s:%d", bucket, today)] = struct{}{}
+	}
+	// Clear the preload state so the other buckets are re-loaded from
+	// BadgerDB on next access.
+	l.preload.Range(func(k, _ any) bool {
+		if _, ok := keep[k.(string)]; !ok {
+			l.preload.Delete(k)
+		}
+		return true
+	})
 }

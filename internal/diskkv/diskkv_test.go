@@ -10,6 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -18,8 +22,16 @@ import (
 // DISKKV_TEST_HELPER=1 and the helper serves a Local store wrapped so that a
 // flag file simulates a frozen volume (writes block until the file is gone).
 func TestMain(m *testing.M) {
-	if os.Getenv("DISKKV_TEST_HELPER") == "1" {
+	switch os.Getenv("DISKKV_TEST_HELPER") {
+	case "1":
+		if v := os.Getenv("DISKKV_TEST_MAX_INFLIGHT"); v != "" {
+			n, _ := strconv.Atoi(v)
+			maxInflight = n
+		}
 		os.Exit(runTestHelper(os.Args[1:]))
+	case "real":
+		// The production entry point, with its signal handling.
+		os.Exit(RunHelper(os.Args[2:]))
 	}
 	os.Exit(m.Run())
 }
@@ -327,4 +339,199 @@ func TestOpenRemoteReportsHelperOpenFailure(t *testing.T) {
 		t.Fatal("OpenRemote succeeded on an unopenable path")
 	}
 	t.Log(fmt.Sprint(err))
+}
+
+func helperPID(r *Remote) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conn.cmd.Process.Pid
+}
+
+// The helper is closed by the router (a close request, or EOF), never by a
+// SIGTERM aimed at the router's whole control group: the router is still
+// flushing through it.
+func TestHelperIgnoresTerminationSignals(t *testing.T) {
+	exe, _ := os.Executable()
+	r, err := OpenRemote(RemoteConfig{Name: "sig", Path: t.TempDir(), Command: []string{exe, "helper"},
+		Env: []string{"DISKKV_TEST_HELPER=real"}, CallTimeout: 2 * time.Second, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close() //nolint:errcheck
+	ctx := context.Background()
+	if err := r.Apply(ctx, []Op{{Key: []byte("k"), Value: []byte("1")}}, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+		if err := syscall.Kill(helperPID(r), sig); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	if err := r.Apply(ctx, []Op{{Key: []byte("k"), Value: []byte("2")}}, true); err != nil {
+		t.Fatalf("the helper stopped serving after SIGTERM/SIGINT/SIGHUP: %v", err)
+	}
+	if v, err := r.Get(ctx, []byte("k")); err != nil || string(v) != "2" {
+		t.Fatalf("Get after signals = %q, %v", v, err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("graceful Close after signals: %v", err)
+	}
+}
+
+// The helper needs none of the router's secrets.
+func TestHelperEnvKeepsOnlyWhatItNeeds(t *testing.T) {
+	got := helperEnv([]string{
+		"PATH=/usr/bin", "HIVENET_ROUTER_JWT_SECRET=s3cret", "HIVENET_ROUTER_ADMIN_API_KEYS=k",
+		"HIVENET_ROUTER_KEY_STORE_SECRET=x", "GOMEMLIMIT=900MiB", "HOME=/root", "GOGC=50", "AWS_SECRET_ACCESS_KEY=y",
+	})
+	want := map[string]bool{"PATH=/usr/bin": true, "GOMEMLIMIT=900MiB": true, "GOGC=50": true}
+	if len(got) != len(want) {
+		t.Fatalf("helperEnv = %v, want only %v", got, want)
+	}
+	for _, kv := range got {
+		if !want[kv] {
+			t.Fatalf("helperEnv leaked %q", kv)
+		}
+	}
+}
+
+// Once too many requests are stuck in the helper, every call is refused as
+// unavailable, reads included (the volume is stalled), and the circuit opens.
+func TestBusyHelperIsUnavailableNotUp(t *testing.T) {
+	freeze := filepath.Join(t.TempDir(), "freeze")
+	r := testRemote(t, t.TempDir(), freeze, func(c *RemoteConfig) {
+		c.Env = append(c.Env, "DISKKV_TEST_MAX_INFLIGHT=3")
+		c.Cooldown = time.Second
+	})
+	if err := os.WriteFile(freeze, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ { // more than the helper holds, all before any times out
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			r.Apply(context.Background(), []Op{{Key: []byte(fmt.Sprint("k", i))}}, true) //nolint:errcheck
+		}(i)
+	}
+	time.Sleep(200 * time.Millisecond) // the stuck writes now fill the helper
+	_, err := r.Get(context.Background(), []byte("anything"))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("read from a full helper = %v, want ErrUnavailable (not a plain error, not ErrNotFound)", err)
+	}
+	if got := r.Status(); got != StateDegraded {
+		t.Fatalf("Status = %s with the helper full of stuck writes, want degraded", got)
+	}
+	wg.Wait()
+	os.Remove(freeze) //nolint:errcheck
+}
+
+// After the cooldown exactly one call goes through as a probe; the rest keep
+// failing fast instead of each waiting out a full timeout.
+func TestCircuitLetsOneProbeThrough(t *testing.T) {
+	freeze := filepath.Join(t.TempDir(), "freeze")
+	r := testRemote(t, t.TempDir(), freeze, func(c *RemoteConfig) { c.CallTimeout = 600 * time.Millisecond; c.Cooldown = 200 * time.Millisecond })
+	if err := os.WriteFile(freeze, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.Apply(context.Background(), []Op{{Key: []byte("trip")}}, true) //nolint:errcheck // times out, opens the circuit
+	time.Sleep(300 * time.Millisecond)                               // cooldown over
+
+	var slow, fast atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t0 := time.Now()
+			r.Apply(context.Background(), []Op{{Key: []byte("probe")}}, true) //nolint:errcheck
+			if time.Since(t0) > 300*time.Millisecond {
+				slow.Add(1)
+			} else {
+				fast.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if slow.Load() != 1 || fast.Load() != 5 {
+		t.Fatalf("%d calls waited out the timeout and %d failed fast; want exactly 1 probe and 5 fast failures", slow.Load(), fast.Load())
+	}
+	os.Remove(freeze) //nolint:errcheck
+}
+
+// A write the router gave up on is still applied after the thaw. It must not
+// land after a newer write sent later: the last write sent wins.
+func TestLateWritesKeepTheirOrder(t *testing.T) {
+	freeze := filepath.Join(t.TempDir(), "freeze")
+	r := testRemote(t, t.TempDir(), freeze, func(c *RemoteConfig) { c.CallTimeout = 300 * time.Millisecond; c.Cooldown = 150 * time.Millisecond })
+	if err := os.WriteFile(freeze, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for i := 1; i <= 4; i++ { // each times out; all stay queued in the helper
+		r.Apply(ctx, []Op{{Key: []byte("k"), Value: []byte(fmt.Sprint(i))}}, true) //nolint:errcheck
+		time.Sleep(200 * time.Millisecond)                                         // past the cooldown, so the next is a probe that is sent
+	}
+	os.Remove(freeze) //nolint:errcheck
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		v, err := r.Get(ctx, []byte("k"))
+		if err == nil && string(v) == "4" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after the thaw k = %q (%v), want the last write sent, 4", v, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// GC and DropPrefix are slow on a healthy volume; a timeout there must not
+// open the write circuit and refuse the quota writes behind it.
+func TestMaintenanceTimeoutDoesNotTripTheWriteCircuit(t *testing.T) {
+	freeze := filepath.Join(t.TempDir(), "freeze")
+	r := testRemote(t, t.TempDir(), freeze, func(c *RemoteConfig) { c.MaintenanceTimeout = 300 * time.Millisecond })
+	if err := os.WriteFile(freeze, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunGC(context.Background(), 0.5); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("RunGC on a stalled volume = %v, want ErrUnavailable", err)
+	}
+	if got := r.Status(); got != StateUp {
+		t.Fatalf("Status = %s after a maintenance timeout, want up (writes are not known to be stalled)", got)
+	}
+	os.Remove(freeze) //nolint:errcheck
+	if err := r.Apply(context.Background(), []Op{{Key: []byte("k"), Value: []byte("v")}}, true); err != nil {
+		t.Fatalf("a write after a maintenance timeout: %v", err)
+	}
+}
+
+// An idle store reports a stalled helper too: nothing has to be calling it.
+func TestIdlePingReportsAStalledHelper(t *testing.T) {
+	r := testRemote(t, t.TempDir(), "", func(c *RemoteConfig) {
+		c.PingInterval = 150 * time.Millisecond
+		c.CallTimeout = 300 * time.Millisecond
+		c.Cooldown = 200 * time.Millisecond
+	})
+	pid := helperPID(r)
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck
+	waitState := func(want State) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for r.Status() != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("Status = %s, want %s", r.Status(), want)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	waitState(StateDegraded)
+	if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	waitState(StateUp)
 }

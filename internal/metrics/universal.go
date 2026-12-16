@@ -41,6 +41,13 @@ type agentCounterState struct {
 	// failing one) and reset to 0 on any RecordSuccess.
 	consecutiveTimeouts atomic.Int64
 
+	// historyUnread is set when the stored history could not be read at
+	// Bootstrap (the on-disk store was unavailable). The baselines below are
+	// then zero and unknown rather than zero and real, so FlushAll must not
+	// write this state until it has read them: writing would overwrite the
+	// agent's lifetime counters and SRTT with this session's alone.
+	historyUnread atomic.Bool
+
 	// Baselines loaded from diskDB on Bootstrap — added to atomic values when flushing
 	baseSuccessful      int64
 	baseFailed          int64
@@ -114,7 +121,8 @@ func (u *UniversalCounterStore) Bootstrap(peerID peer.ID, model, engine, organiz
 			s.srttInited = true
 		}
 	} else if err != nil {
-		log.Warnf("UniversalCounterStore.Bootstrap: diskDB read failed for %s: %v", peerID, err)
+		log.Warnf("UniversalCounterStore.Bootstrap: diskDB read failed for %s: %v (the history is not flushed until it can be read)", peerID, err)
+		s.historyUnread.Store(true)
 	} else {
 		log.Debugf("UniversalCounterStore.Bootstrap: no history found for %s (new agent)", peerID)
 	}
@@ -366,12 +374,43 @@ func (u *UniversalCounterStore) FlushAll() {
 	u.states.Range(func(key, value any) bool {
 		peerID := key.(peer.ID)
 		s := value.(*agentCounterState)
+		if s.historyUnread.Load() && !u.loadHistory(peerID, s) {
+			return true // still unreadable: leave the stored history as it is
+		}
 		h := u.buildHistory(s)
 		if err := u.storage.SetUniversalHistory(peerID, h); err != nil {
 			log.Warnf("UniversalCounterStore.FlushAll: diskDB flush failed for %s: %v", peerID, err)
 		}
 		return true
 	})
+}
+
+// loadHistory reads the stored history of an agent whose Bootstrap could not,
+// and installs it as the baselines (the counters of this session are added to
+// them when flushing). It reports whether the history is now known. Called
+// with flushMu held, which is also what serialises every reader of the
+// baselines.
+func (u *UniversalCounterStore) loadHistory(peerID peer.ID, s *agentCounterState) bool {
+	h, err := u.storage.GetUniversalHistory(peerID)
+	if err != nil {
+		return false // Bootstrap already logged the first failure
+	}
+	if h != nil {
+		s.baseSuccessful = h.SuccessfulRequests
+		s.baseFailed = h.FailedRequests
+		s.baseInputTokens = h.InputTokens
+		s.baseOutputTokens = h.OutputTokens
+		s.baseDisconn = h.TotalDisconnections
+		s.baseAgentFailures = h.AgentFailures
+		s.baseBackendFailures = h.BackendFailures
+		s.mu.Lock()
+		if !s.srttInited && h.SRTT > 0 {
+			s.srtt, s.rttvar, s.srttInited = h.SRTT, h.RTTVAR, true
+		}
+		s.mu.Unlock()
+	}
+	s.historyUnread.Store(false)
+	return true
 }
 
 // ResetAll clears every per-agent lifetime counter — in memory, on disk, and in
