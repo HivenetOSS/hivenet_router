@@ -22,7 +22,8 @@ import (
 // answers only on the vLLM profile (/server_info is not exposed at all — the
 // SGLang process serves it inside the container, on port 8001), so NIMEngine
 // detects the profile from /version and the engine-prefixed series on
-// /v1/metrics, then delegates everything else to VLLMEngine or SGLangEngine,
+// /v1/metrics once /v1/health/ready answers (WaitForReady; the delegating
+// methods never probe), then delegates everything else to VLLMEngine or SGLangEngine,
 // so NIM inherits token-precise prefix routing, KV events, the cache salt,
 // version reporting and future engine work. Only the paths where NIM differs
 // from the engines are handled here: readiness on /v1/health/ready, metrics
@@ -32,17 +33,23 @@ import (
 type NIMEngine struct {
 	mu sync.Mutex
 	// backend is the detected profile's engine (VLLMEngine or SGLangEngine),
-	// set by WaitForReady or, for a caller that skipped it, by the first
-	// delegating call.
+	// set only by WaitForReady, and only from a positive detection signal.
+	// Until then (and for a caller that never ran WaitForReady) the delegating
+	// methods fall back to a vLLM engine they do not cache.
 	backend Engine
 	profile string
+	// redetect is set when a readiness check fails, so the next successful
+	// one detects the profile again: a container restarted with another
+	// profile must not keep the old delegate.
+	redetect bool
 
 	// sglangMetricsBackend preserves the SGLang parser's monotonic counters
 	// even when the metrics poller scrapes before profile resolution.
 	sglangMetricsBackend *SGLangEngine
 
-	// defaultProfileOnce logs the vLLM-profile assumption once, when neither
-	// /version nor the /v1/metrics series identify the profile.
+	// defaultProfileOnce logs the vLLM-profile assumption once, when a ready
+	// NIM serves neither /version nor a /v1/metrics series that identifies the
+	// profile.
 	defaultProfileOnce sync.Once
 	// unknownMetricsOnce guards the unknown-profile debug log so the metrics
 	// poller emits it once per engine instance instead of every scrape.
@@ -62,24 +69,57 @@ const (
 
 func (e *NIMEngine) Name() string { return "nim" }
 
-// resolveBackend returns the backend engine and the detected profile,
-// detecting the profile from the NIM container when WaitForReady has not done
-// it yet. Through the NIM proxy, GET /version answers only on the vLLM
-// profile (/server_info is not exposed by the proxy at all), so without a
-// version the engine-prefixed series on /v1/metrics name the profile. With
-// neither signal the vLLM profile is assumed and logged once — never an
-// error, which would keep the agent from ever registering. The probe runs
-// outside e.mu (it spans up to two HTTP calls); the result is stored under
-// the lock when another caller has not already resolved the backend.
-func (e *NIMEngine) resolveBackend(ctx context.Context, baseURL string, httpClient *http.Client) (Engine, string, error) {
+// resolveBackend returns the backend engine and the detected profile. It
+// never probes the container: detection runs only in WaitForReady, so a
+// container that gives no signal costs nothing per proxied request. It returns
+// the cached backend, or, when detection has found nothing yet, a vLLM engine
+// that is not cached (the vLLM profile is the assumed default).
+func (e *NIMEngine) resolveBackend() (Engine, string) {
 	e.mu.Lock()
-	backend, profile := e.backend, e.profile
-	e.mu.Unlock()
-	if backend != nil {
-		return backend, profile, nil
+	defer e.mu.Unlock()
+	if e.backend != nil {
+		return e.backend, e.profile
+	}
+	return &VLLMEngine{}, nimProfileVLLM
+}
+
+// detectProfile identifies the NIM profile from the signals the NIM proxy
+// serves: GET /version answers with a version only on the vLLM profile;
+// otherwise the first engine-prefixed sample on /v1/metrics names it (vllm: or
+// sglang:). It reports false when neither signal is present, which the caller
+// must not cache: a ready NIM that serves no signal yet may serve one later.
+func detectProfile(ctx context.Context, baseURL string, httpClient *http.Client) (string, bool) {
+	if _, err := readVersionField(ctx, httpClient, baseURL+"/version", "version"); err == nil {
+		return nimProfileVLLM, true
+	}
+	switch family := scrapeMetricsFamily(ctx, baseURL, httpClient); {
+	case strings.HasPrefix(family, "vllm:"):
+		return nimProfileVLLM, true
+	case strings.HasPrefix(family, "sglang:"):
+		return nimProfileSGLang, true
+	}
+	return "", false
+}
+
+// detectAndStore runs profile detection and caches a positive result. The
+// probe spans up to two HTTP calls and runs outside e.mu; the result is stored
+// under the lock, unless a concurrent caller already resolved the backend.
+func (e *NIMEngine) detectAndStore(ctx context.Context, baseURL string, httpClient *http.Client) {
+	profile, ok := detectProfile(ctx, baseURL, httpClient)
+	if !ok {
+		e.mu.Lock()
+		cached := e.backend != nil
+		e.mu.Unlock()
+		if cached {
+			log.Debugf("nim profile: /version and the /v1/metrics series identify no engine profile after a restart; keeping the previous profile")
+			return
+		}
+		e.defaultProfileOnce.Do(func() {
+			log.Infof("nim profile: /version and the /v1/metrics series identify no engine profile; assuming the vLLM profile until one appears")
+		})
+		return
 	}
 
-	profile = e.detectProfile(ctx, baseURL, httpClient)
 	var probed Engine
 	switch profile {
 	case nimProfileSGLang:
@@ -93,31 +133,14 @@ func (e *NIMEngine) resolveBackend(ctx context.Context, baseURL string, httpClie
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.backend == nil {
-		e.backend, e.profile = probed, profile
+	if e.backend == nil || e.redetect {
+		// Keep the existing delegate when the profile is unchanged: it may
+		// carry state.
+		if e.backend == nil || e.profile != profile {
+			e.backend, e.profile = probed, profile
+		}
+		e.redetect = false
 	}
-	return e.backend, e.profile, nil
-}
-
-// detectProfile identifies the NIM profile from the signals the NIM proxy
-// serves: GET /version answers with a version only on the vLLM profile;
-// otherwise the first engine-prefixed sample on /v1/metrics names it
-// (vllm: or sglang:). With neither signal the vLLM profile is assumed,
-// logged once.
-func (e *NIMEngine) detectProfile(ctx context.Context, baseURL string, httpClient *http.Client) string {
-	if _, err := readVersionField(ctx, httpClient, baseURL+"/version", "version"); err == nil {
-		return nimProfileVLLM
-	}
-	switch family := scrapeMetricsFamily(ctx, baseURL, httpClient); {
-	case strings.HasPrefix(family, "vllm:"):
-		return nimProfileVLLM
-	case strings.HasPrefix(family, "sglang:"):
-		return nimProfileSGLang
-	}
-	e.defaultProfileOnce.Do(func() {
-		log.Infof("nim profile: /version and the /v1/metrics series identify no engine profile; assuming the vLLM profile")
-	})
-	return nimProfileVLLM
 }
 
 // scrapeMetricsFamily GETs /v1/metrics and returns the first engine-prefixed
@@ -143,10 +166,34 @@ func scrapeMetricsFamily(ctx context.Context, baseURL string, httpClient *http.C
 	return engineMetricFamily(body)
 }
 
+// WaitForReady checks NIM's readiness on /v1/health/ready first. While the
+// container loads, readiness answers 503 and /version and /v1/metrics answer
+// 502 (or refuse the connection), so a failed check returns its error and runs
+// no detection: nothing is decided before NIM is ready, and the agent's
+// health checker keeps retrying. Once NIM is ready the profile is detected
+// when nothing is cached yet or the last readiness check failed (a restarted
+// container may serve another profile); a ready NIM that serves no signal
+// stays uncached and is detected again by the next call. The profile is not
+// probed on every successful call: /v1/metrics can be megabytes and the
+// health checker ticks every couple of seconds.
 func (e *NIMEngine) WaitForReady(ctx context.Context, baseURL string, httpClient *http.Client) error {
-	if _, _, err := e.resolveBackend(ctx, baseURL, httpClient); err != nil {
+	if err := nimReady(baseURL, httpClient); err != nil {
+		e.mu.Lock()
+		e.redetect = true
+		e.mu.Unlock()
 		return err
 	}
+	e.mu.Lock()
+	need := e.backend == nil || e.redetect
+	e.mu.Unlock()
+	if need {
+		e.detectAndStore(ctx, baseURL, httpClient)
+	}
+	return nil
+}
+
+// nimReady GETs /v1/health/ready and errors unless it answers 200.
+func nimReady(baseURL string, httpClient *http.Client) error {
 	resp, err := httpClient.Get(baseURL + "/v1/health/ready")
 	if err != nil {
 		return fmt.Errorf("cannot reach NIM server: %v", err)
@@ -160,10 +207,7 @@ func (e *NIMEngine) WaitForReady(ctx context.Context, baseURL string, httpClient
 }
 
 func (e *NIMEngine) DiscoverModels(ctx context.Context, baseURL string, httpClient *http.Client) ([]string, error) {
-	backend, _, err := e.resolveBackend(ctx, baseURL, httpClient)
-	if err != nil {
-		return nil, err
-	}
+	backend, _ := e.resolveBackend()
 	return backend.DiscoverModels(ctx, baseURL, httpClient)
 }
 
@@ -176,10 +220,7 @@ func (e *NIMEngine) DiscoverModels(ctx context.Context, baseURL string, httpClie
 // detection failure. The NIM release is read once from /v1/version and
 // logged alongside it.
 func (e *NIMEngine) EngineVersion(ctx context.Context, baseURL string, httpClient *http.Client) (string, error) {
-	backend, profile, err := e.resolveBackend(ctx, baseURL, httpClient)
-	if err != nil {
-		return "", err
-	}
+	backend, profile := e.resolveBackend()
 
 	var v string
 	if profile == nimProfileSGLang {
@@ -191,6 +232,7 @@ func (e *NIMEngine) EngineVersion(ctx context.Context, baseURL string, httpClien
 		if !ok {
 			return "", fmt.Errorf("nim profile %s does not report an engine version", profile)
 		}
+		var err error
 		v, err = vr.EngineVersion(ctx, baseURL, httpClient)
 		if err != nil {
 			return "", err
@@ -212,23 +254,19 @@ func (e *NIMEngine) EngineVersion(ctx context.Context, baseURL string, httpClien
 }
 
 func (e *NIMEngine) ForwardChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, req domain.ChatRequest, options ...EngineOption) ([]byte, http.Header, error) {
-	backend, _, err := e.resolveBackend(ctx, baseURL, httpClient)
-	if err != nil {
-		return nil, nil, err
-	}
+	backend, _ := e.resolveBackend()
 	return backend.ForwardChat(ctx, baseURL, httpClient, model, req, options...)
 }
 
 // ScrapeMetrics implements MetricsProvider for NIM. NIM exposes its
 // Prometheus text on /v1/metrics (not the engines' /metrics), produced by the
 // backend engine: every sample is scanned for the first name in the engines'
-// namespace (vllm:... or sglang:...) — a real body opens with python_gc_* and
-// go_* series, so the engine series sit far from the top — and the body is
-// handed to that engine's parser, yielding the same BackendMetrics the engine
-// itself would report; both profiles ship routing metrics, and on the SGLang
-// profile the parse is stateful with the delegate, keeping its monotonic
-// decode-seconds floor (the figure feeds the router's latency model, so a
-// drop would distort routing). A body in neither family returns (nil, nil) —
+// namespace (vllm:... or sglang:...), wherever it sits in the body, and the
+// body is handed to that engine's parser, yielding the same BackendMetrics
+// the engine itself would report; both profiles ship routing metrics, and on
+// the SGLang profile the parse is stateful with the delegate, keeping its
+// monotonic decode-seconds floor (the figure feeds the router's latency
+// model, so a drop would distort routing). A body in neither family returns (nil, nil) —
 // no borrowed or zero figures. The body is capped at 8 MiB; a non-200 status
 // is an error, and scrape failures are non-fatal (the poller logs them and
 // the heartbeat proceeds).
@@ -278,8 +316,8 @@ func (e *NIMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClien
 // engineMetricFamily scans every sample of a Prometheus text body — comment
 // lines and unrelated families skipped — and returns the first metric name in
 // the engines' namespace (vllm:... or sglang:...), or "" when none. The scan
-// covers the whole body: a real exposition opens with python_gc_* and go_*
-// series, so the first engine sample can sit dozens of lines down.
+// covers the whole body, because unrelated families (python_gc_*, process_*)
+// can come before the first engine sample.
 func engineMetricFamily(body []byte) string {
 	for _, line := range bytes.Split(body, []byte("\n")) {
 		line = bytes.TrimSpace(line)
@@ -301,10 +339,7 @@ func engineMetricFamily(body []byte) string {
 // profile reports healthy before its first request has compiled the kernels
 // it needs; the vLLM profile needs no warm-up), and is a no-op otherwise.
 func (e *NIMEngine) Warm(ctx context.Context, baseURL string, httpClient *http.Client, model string) error {
-	backend, _, err := e.resolveBackend(ctx, baseURL, httpClient)
-	if err != nil {
-		return err
-	}
+	backend, _ := e.resolveBackend()
 	if w, ok := backend.(Warmer); ok {
 		return w.Warm(ctx, baseURL, httpClient, model)
 	}
@@ -315,10 +350,7 @@ func (e *NIMEngine) Warm(ctx context.Context, baseURL string, httpClient *http.C
 // backend engine (vLLM's /tokenize; the SGLang profile's /tokenize — the NIM
 // proxy 404s SGLang's /v1/tokenize).
 func (e *NIMEngine) MessageStartToken(ctx context.Context, baseURL string, httpClient *http.Client, model string) (int, error) {
-	backend, profile, err := e.resolveBackend(ctx, baseURL, httpClient)
-	if err != nil {
-		return 0, err
-	}
+	backend, profile := e.resolveBackend()
 	if p, ok := backend.(messageStartProber); ok {
 		return p.MessageStartToken(ctx, baseURL, httpClient, model)
 	}
@@ -327,10 +359,7 @@ func (e *NIMEngine) MessageStartToken(ctx context.Context, baseURL string, httpC
 
 // TokenizeChat implements chatTokenizer by delegating to the backend engine.
 func (e *NIMEngine) TokenizeChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, body []byte) ([]int, error) {
-	backend, profile, err := e.resolveBackend(ctx, baseURL, httpClient)
-	if err != nil {
-		return nil, err
-	}
+	backend, profile := e.resolveBackend()
 	if t, ok := backend.(chatTokenizer); ok {
 		return t.TokenizeChat(ctx, baseURL, httpClient, model, body)
 	}

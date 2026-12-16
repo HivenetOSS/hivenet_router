@@ -69,6 +69,8 @@ func backendServing(t *testing.T, path, body string) (string, *http.Client) {
 func TestNIM_TokenizeDelegatesToBackend(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/v1/health/ready":
+			w.WriteHeader(http.StatusOK)
 		case "/version":
 			_, _ = io.WriteString(w, `{"version":"0.9.2"}`)
 		case "/tokenize":
@@ -79,7 +81,14 @@ func TestNIM_TokenizeDelegatesToBackend(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// Detection runs in WaitForReady only; the delegating calls never probe.
 	e := &NIMEngine{}
+	if err := e.WaitForReady(context.Background(), srv.URL, srv.Client()); err != nil {
+		t.Fatalf("WaitForReady: %v", err)
+	}
+	if _, profile := e.resolveBackend(); profile != nimProfileVLLM {
+		t.Fatalf("profile = %q, want %q", profile, nimProfileVLLM)
+	}
 	toks, err := e.TokenizeChat(context.Background(), srv.URL, srv.Client(), "m", []byte(`{"model":"m","messages":[]}`))
 	if err != nil {
 		t.Fatalf("TokenizeChat: %v", err)

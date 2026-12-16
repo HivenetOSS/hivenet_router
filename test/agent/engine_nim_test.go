@@ -6,7 +6,10 @@
 // answers only on the vLLM profile, otherwise the engine-prefixed series on
 // /v1/metrics name it (the proxy 404s /server_info on every profile) — and
 // delegates to that engine, so the tests pin the detection, the delegation
-// and the NIM paths (/v1/health/ready, /v1/metrics, /v1/version).
+// and the NIM paths (/v1/health/ready, /v1/metrics, /v1/version). Detection
+// runs only in WaitForReady, after /v1/health/ready answers 200; the
+// delegating methods never probe, so every test that checks a delegate runs
+// WaitForReady first.
 package agent_test
 
 import (
@@ -20,6 +23,8 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"hivenet_router/internal/agent"
@@ -73,13 +78,11 @@ func nimSGLangBackend(t *testing.T, h http.HandlerFunc) (string, *http.Client) {
 	})
 }
 
-// nimProfileOf detects the profile against the fixture, then reports the
-// delegate through the engine-named discovery error from a dead backend.
-func nimProfileOf(t *testing.T, e *agent.NIMEngine, baseURL string, cl *http.Client) string {
+// nimDelegateOf reports which engine NIMEngine currently delegates to,
+// through the engine-named discovery error from a dead backend. It runs no
+// detection: call WaitForReady first.
+func nimDelegateOf(t *testing.T, e *agent.NIMEngine, cl *http.Client) string {
 	t.Helper()
-	if err := e.WaitForReady(context.Background(), baseURL, cl); err != nil {
-		t.Fatalf("WaitForReady on profile fixture: %v", err)
-	}
 	_, err := e.DiscoverModels(context.Background(), "http://127.0.0.1:1", cl)
 	if err == nil {
 		t.Fatal("DiscoverModels on a dead backend = nil error, want the engine's error")
@@ -95,71 +98,338 @@ func nimProfileOf(t *testing.T, e *agent.NIMEngine, baseURL string, cl *http.Cli
 	}
 }
 
-// TestNIM_ProfileDetection pins profile detection against the signals the NIM
-// proxy actually serves (verified on NIM 2.1.7): GET /version answers with a
-// version only on the vLLM profile; otherwise the first engine-prefixed
-// sample on /v1/metrics names the profile; with neither signal the vLLM
-// profile is assumed and logged once. /server_info is never used — the proxy
-// 404s it on every profile, so probing it would loop the agent forever.
+// nimProfileOf runs WaitForReady against the fixture, which detects the
+// profile, then reports the delegate.
+func nimProfileOf(t *testing.T, e *agent.NIMEngine, baseURL string, cl *http.Client) string {
+	t.Helper()
+	if err := e.WaitForReady(context.Background(), baseURL, cl); err != nil {
+		t.Fatalf("WaitForReady on profile fixture: %v", err)
+	}
+	return nimDelegateOf(t, e, cl)
+}
+
+// nimReqLog counts the requests a fake NIM backend received. It is safe for
+// the server goroutines that record and the test goroutine that reads.
+type nimReqLog struct {
+	mu    sync.Mutex
+	paths []string
+}
+
+func (l *nimReqLog) add(r *http.Request) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.paths = append(l.paths, r.Method+" "+r.URL.Path)
+}
+
+// count returns the number of requests received for the method and path.
+func (l *nimReqLog) count(method, path string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, p := range l.paths {
+		if p == method+" "+path {
+			n++
+		}
+	}
+	return n
+}
+
+// nimPhasedBackend is a fake NIM whose phase the test flips with atomics:
+//   - not ready (the container is loading): /v1/health/ready answers 503 and
+//     every other path, /version and /v1/metrics included, answers 502;
+//   - ready: /v1/health/ready answers 200, /version answers the vLLM version
+//     when versionOK is set and 404 otherwise, and /v1/metrics serves the
+//     body stored in metrics.
+//
+// log records every request, so a test can prove which probes ran.
+type nimPhasedBackend struct {
+	log       nimReqLog
+	ready     atomic.Bool
+	versionOK atomic.Bool
+	metrics   atomic.Value // string
+}
+
+func newNIMPhasedBackend(t *testing.T, metrics string) (*nimPhasedBackend, string, *http.Client) {
+	t.Helper()
+	b := &nimPhasedBackend{}
+	b.metrics.Store(metrics)
+	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		b.log.add(r)
+		if !b.ready.Load() {
+			if r.URL.Path == "/v1/health/ready" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		switch r.URL.Path {
+		case "/version":
+			if b.versionOK.Load() {
+				io.WriteString(w, `{"version":"0.9.2"}`) //nolint:errcheck
+				return
+			}
+			http.NotFound(w, r)
+		case "/v1/metrics":
+			io.WriteString(w, b.metrics.Load().(string)) //nolint:errcheck
+		default: // /v1/health/ready and anything else: 200, empty body
+		}
+	})
+	return b, url, cl
+}
+
+// probes returns how many GET /version and GET /v1/metrics requests the
+// backend received: the requests profile detection makes.
+func (b *nimPhasedBackend) probes() (version, metrics int) {
+	return b.log.count(http.MethodGet, "/version"), b.log.count(http.MethodGet, "/v1/metrics")
+}
+
+// nimNoSignalMetrics is a /v1/metrics body with no vllm: or sglang: series.
+const nimNoSignalMetrics = "# HELP python_gc_objects_collected_total Objects collected during GC\n" +
+	"# TYPE python_gc_objects_collected_total counter\n" +
+	"python_gc_objects_collected_total{generation=\"0\"} 1\n" +
+	"process_start_time_seconds 1.735e+09\n"
+
+// TestNIM_ProfileDetection pins profile detection, run by WaitForReady once
+// /v1/health/ready answers, against the signals the NIM proxy serves: GET
+// /version answers with a version only on the vLLM profile; otherwise the
+// first engine-prefixed sample on /v1/metrics names the profile; with neither
+// signal the vLLM profile is assumed for that call, logged once and not
+// cached. /server_info is never used — the proxy 404s it on every profile, so
+// probing it would loop the agent forever.
 func TestNIM_ProfileDetection(t *testing.T) {
 	t.Run("version answers, vLLM profile", func(t *testing.T) {
-		var gets []string
-		url, cl := nimVLLMBackend(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet {
-				gets = append(gets, r.URL.Path)
-			}
-		})
-		if got := nimProfileOf(t, &agent.NIMEngine{}, url, cl); got != "vllm" {
+		var log nimReqLog
+		url, cl := nimVLLMBackend(t, func(w http.ResponseWriter, r *http.Request) { log.add(r) })
+		e := &agent.NIMEngine{}
+		if got := nimProfileOf(t, e, url, cl); got != "vllm" {
 			t.Errorf("profile = %q, want vllm", got)
 		}
-		if !strings.Contains(strings.Join(gets, " "), "/version") {
-			t.Errorf("detection never probed /version on the fixture: %v", gets)
+		if n := log.count(http.MethodGet, "/version"); n != 1 {
+			t.Errorf("GET /version count = %d, want 1 (detection probed it)", n)
 		}
-		if got := strings.Join(gets, " "); strings.Contains(got, "/server_info") {
-			t.Errorf("detection requested /server_info: %v", gets)
+		if n := log.count(http.MethodGet, "/server_info"); n != 0 {
+			t.Errorf("detection requested /server_info %d times", n)
+		}
+		// A positive detection is cached: the next successful readiness check
+		// does not probe again.
+		if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+			t.Fatalf("second WaitForReady: %v", err)
+		}
+		if n := log.count(http.MethodGet, "/version"); n != 1 {
+			t.Errorf("GET /version count after a second ready check = %d, want 1 (cached)", n)
 		}
 	})
 	t.Run("version 404 with an sglang sample, SGLang profile", func(t *testing.T) {
-		var gets []string
-		url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet {
-				gets = append(gets, r.URL.Path)
-			}
-		})
-		if got := nimProfileOf(t, &agent.NIMEngine{}, url, cl); got != "sglang" {
+		var log nimReqLog
+		url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) { log.add(r) })
+		e := &agent.NIMEngine{}
+		if got := nimProfileOf(t, e, url, cl); got != "sglang" {
 			t.Errorf("profile = %q, want sglang", got)
 		}
-		if !strings.Contains(strings.Join(gets, " "), "/version") {
-			t.Errorf("detection never probed /version on the fixture: %v", gets)
+		if n := log.count(http.MethodGet, "/version"); n != 1 {
+			t.Errorf("GET /version count = %d, want 1 (detection probed it)", n)
 		}
-		if got := strings.Join(gets, " "); strings.Contains(got, "/server_info") {
-			t.Errorf("detection requested /server_info: %v", gets)
+		if n := log.count(http.MethodGet, "/v1/metrics"); n != 1 {
+			t.Errorf("GET /v1/metrics count = %d, want 1 (detection scanned it)", n)
 		}
-		if got := strings.Join(gets, " "); !strings.Contains(got, "/v1/metrics") {
-			t.Errorf("detection never scanned /v1/metrics: %v", gets)
+		if n := log.count(http.MethodGet, "/server_info"); n != 0 {
+			t.Errorf("detection requested /server_info %d times", n)
+		}
+		if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+			t.Fatalf("second WaitForReady: %v", err)
+		}
+		if n := log.count(http.MethodGet, "/v1/metrics"); n != 1 {
+			t.Errorf("GET /v1/metrics count after a second ready check = %d, want 1 (cached)", n)
 		}
 	})
-	t.Run("no signal, vLLM assumed", func(t *testing.T) {
+	t.Run("no signal, vLLM assumed and not cached", func(t *testing.T) {
+		var log nimReqLog
 		url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/metrics" {
-				io.WriteString(w, "# HELP python_gc_objects_collected_total GC\npython_gc_objects_collected_total{generation=\"0\"} 1\ngo_goroutines 42\n") //nolint:errcheck
-			} else if r.URL.Path != "/v1/health/ready" {
+			log.add(r)
+			switch r.URL.Path {
+			case "/v1/metrics":
+				io.WriteString(w, nimNoSignalMetrics) //nolint:errcheck
+			case "/v1/health/ready":
+			default:
 				http.NotFound(w, r)
 			}
 		})
 		e := &agent.NIMEngine{}
 		// Detection does not fail: the agent registers as the vLLM profile.
-		if err := e.WaitForReady(context.Background(), url, cl); err != nil {
-			t.Fatalf("WaitForReady with no detection signal: %v", err)
-		}
 		if got := nimProfileOf(t, e, url, cl); got != "vllm" {
 			t.Errorf("profile = %q, want vllm (assumed)", got)
+		}
+		// The assumption is not cached: the next ready check probes again.
+		if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+			t.Fatalf("second WaitForReady: %v", err)
+		}
+		if n := log.count(http.MethodGet, "/v1/metrics"); n != 2 {
+			t.Errorf("GET /v1/metrics count after two ready checks = %d, want 2 (assumed profile not cached)", n)
 		}
 	})
 }
 
-// TestNIM_NameReadyAndDiscovery pins profile detection (vLLM profile), the
-// NIM readiness path and delegated model discovery.
+// TestNIM_WaitForReady_NoDetectionBeforeReady pins the order of events when
+// the agent starts before the container is ready (the normal sidecar order).
+// While NIM loads, /v1/health/ready answers 503 and /version and /v1/metrics
+// answer 502: WaitForReady must fail without running detection, because
+// detection run then would find no signal and lock in the vLLM profile, so an
+// SGLang container would never get its SGLang delegate or warm-up. Once NIM is
+// ready, the same engine detects the SGLang profile. Against the engine that
+// detected before checking readiness, the phase-1 assertions fail: it probed
+// /version and /v1/metrics, and cached vLLM.
+func TestNIM_WaitForReady_NoDetectionBeforeReady(t *testing.T) {
+	b, url, cl := newNIMPhasedBackend(t, nimSGLangMetricsFixture)
+	e := &agent.NIMEngine{}
+
+	// Phase 1: the container is loading.
+	for i := 0; i < 3; i++ {
+		err := e.WaitForReady(context.Background(), url, cl)
+		if err == nil || err.Error() != "NIM health check failed: status 503" {
+			t.Fatalf("WaitForReady while loading = %v, want NIM health check failed: status 503", err)
+		}
+	}
+	if v, m := b.probes(); v != 0 || m != 0 {
+		t.Errorf("detection ran before NIM was ready: GET /version = %d, GET /v1/metrics = %d, want 0 and 0", v, m)
+	}
+	if n := b.log.count(http.MethodGet, "/v1/health/ready"); n != 3 {
+		t.Errorf("GET /v1/health/ready count = %d, want 3", n)
+	}
+
+	// Phase 2: ready, SGLang profile (/version 404, sglang: series).
+	b.ready.Store(true)
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady once ready: %v", err)
+	}
+	if got := nimDelegateOf(t, e, cl); got != "sglang" {
+		t.Errorf("delegate after the container became ready = %q, want sglang", got)
+	}
+	// The SGLang profile reports no engine version, without error; the vLLM
+	// delegate would GET /version, get a 404 and fail.
+	got, err := e.EngineVersion(context.Background(), url, cl)
+	if err != nil || got != "" {
+		t.Errorf("EngineVersion() = %q, %v; want \"\", nil (SGLang profile)", got, err)
+	}
+	if v, m := b.probes(); v != 1 || m != 1 {
+		t.Errorf("probes after detection: GET /version = %d, GET /v1/metrics = %d, want 1 and 1", v, m)
+	}
+
+	// A further successful check does not probe again.
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady after detection: %v", err)
+	}
+	if v, m := b.probes(); v != 1 || m != 1 {
+		t.Errorf("probes after another ready check: GET /version = %d, GET /v1/metrics = %d, want 1 and 1 (cached)", v, m)
+	}
+}
+
+// TestNIM_WaitForReady_NoSignalNotCached pins that a ready NIM with no
+// detection signal yet runs on the assumed vLLM profile without caching it:
+// the next WaitForReady retries detection and switches to SGLang as soon as
+// the sglang: series appear.
+func TestNIM_WaitForReady_NoSignalNotCached(t *testing.T) {
+	b, url, cl := newNIMPhasedBackend(t, nimNoSignalMetrics)
+	b.ready.Store(true)
+	e := &agent.NIMEngine{}
+
+	for i := 1; i <= 2; i++ {
+		if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+			t.Fatalf("WaitForReady %d with no detection signal: %v", i, err)
+		}
+		if got := nimDelegateOf(t, e, cl); got != "vllm" {
+			t.Errorf("delegate with no signal (check %d) = %q, want vllm (assumed)", i, got)
+		}
+		if v, m := b.probes(); v != i || m != i {
+			t.Errorf("probes after check %d: GET /version = %d, GET /v1/metrics = %d, want %d each (detection retried, nothing cached)", i, v, m, i)
+		}
+	}
+
+	b.metrics.Store(nimSGLangMetricsFixture)
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady once the sglang: series appeared: %v", err)
+	}
+	if got := nimDelegateOf(t, e, cl); got != "sglang" {
+		t.Errorf("delegate once the sglang: series appeared = %q, want sglang", got)
+	}
+	// Now cached: no further probes.
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady after detection: %v", err)
+	}
+	if v, m := b.probes(); v != 3 || m != 3 {
+		t.Errorf("probes after detection and one more check: GET /version = %d, GET /v1/metrics = %d, want 3 each", v, m)
+	}
+}
+
+// TestNIM_WaitForReady_RedetectsAfterRestart pins that a failed readiness
+// check marks the profile for re-detection, so a container restarted with
+// another profile is detected again, cheaply: only the first successful
+// check after a failure probes, and a recovery without a signal keeps the
+// previous delegate and keeps the re-detection pending.
+func TestNIM_WaitForReady_RedetectsAfterRestart(t *testing.T) {
+	b, url, cl := newNIMPhasedBackend(t, nimNoSignalMetrics)
+	e := &agent.NIMEngine{}
+
+	// The vLLM profile: /version answers.
+	b.ready.Store(true)
+	b.versionOK.Store(true)
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady: %v", err)
+	}
+	if got := nimDelegateOf(t, e, cl); got != "vllm" {
+		t.Fatalf("delegate = %q, want vllm", got)
+	}
+	// Successful ticks do not probe again.
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady: %v", err)
+	}
+	if v, m := b.probes(); v != 1 || m != 0 {
+		t.Fatalf("probes: GET /version = %d, GET /v1/metrics = %d, want 1 and 0", v, m)
+	}
+
+	// The container restarts: readiness fails once. The cached delegate keeps
+	// serving during the blip.
+	b.ready.Store(false)
+	if err := e.WaitForReady(context.Background(), url, cl); err == nil {
+		t.Fatal("WaitForReady while the container restarts = nil error")
+	}
+	if got := nimDelegateOf(t, e, cl); got != "vllm" {
+		t.Errorf("delegate during the blip = %q, want the cached vllm", got)
+	}
+
+	// It comes back with no signal: nothing replaces the cached delegate and
+	// the re-detection stays pending.
+	b.ready.Store(true)
+	b.versionOK.Store(false)
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady after the restart: %v", err)
+	}
+	if got := nimDelegateOf(t, e, cl); got != "vllm" {
+		t.Errorf("delegate after a restart with no signal = %q, want the previous vllm", got)
+	}
+	if v, m := b.probes(); v != 2 || m != 1 {
+		t.Errorf("probes after the first check following the restart: GET /version = %d, GET /v1/metrics = %d, want 2 and 1", v, m)
+	}
+
+	// The SGLang series appear: the pending re-detection switches the profile.
+	b.metrics.Store(nimSGLangMetricsFixture)
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady with the sglang: series: %v", err)
+	}
+	if got := nimDelegateOf(t, e, cl); got != "sglang" {
+		t.Errorf("delegate after the restart onto the SGLang profile = %q, want sglang", got)
+	}
+	// Positive result clears the flag: further ticks do not probe.
+	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
+		t.Fatalf("WaitForReady: %v", err)
+	}
+	if v, m := b.probes(); v != 3 || m != 2 {
+		t.Errorf("probes at the end: GET /version = %d, GET /v1/metrics = %d, want 3 and 2", v, m)
+	}
+}
+
+// TestNIM_NameReadyAndDiscovery pins the NIM readiness path, profile
+// detection after it (vLLM profile) and delegated model discovery.
 func TestNIM_NameReadyAndDiscovery(t *testing.T) {
 	e := &agent.NIMEngine{}
 	var gets []string
@@ -181,9 +451,9 @@ func TestNIM_NameReadyAndDiscovery(t *testing.T) {
 	if err := e.WaitForReady(context.Background(), url, cl); err != nil {
 		t.Fatalf("WaitForReady: %v", err)
 	}
-	joined := strings.Join(gets, " ")
-	if !strings.Contains(joined, "/version") || !strings.Contains(joined, "/v1/health/ready") {
-		t.Errorf("WaitForReady requests = %v, want /version then /v1/health/ready", gets)
+	// Readiness comes first; detection (/version) only after it answered.
+	if len(gets) < 2 || gets[0] != "/v1/health/ready" || gets[1] != "/version" {
+		t.Errorf("WaitForReady requests = %v, want /v1/health/ready then /version", gets)
 	}
 	for _, p := range gets {
 		if p == "/health" {
@@ -238,9 +508,8 @@ func TestNIM_WaitForReady_SGLangProfile(t *testing.T) {
 		t.Fatalf("WaitForReady: %v", err)
 	}
 	// Delegation to SGLangEngine: its discovery error names SGLang.
-	_, err := e.DiscoverModels(context.Background(), "http://127.0.0.1:1", cl)
-	if err == nil || !strings.Contains(err.Error(), "SGLang") {
-		t.Errorf("DiscoverModels on a dead backend = %v, want an SGLang error (delegated)", err)
+	if got := nimDelegateOf(t, e, cl); got != "sglang" {
+		t.Errorf("delegate = %q, want sglang", got)
 	}
 }
 
@@ -256,7 +525,11 @@ func TestNIM_EngineVersion(t *testing.T) {
 				io.WriteString(w, `{"release":"2.1.7","openapi_spec":"..."}`) //nolint:errcheck
 			}
 		})
-		got, err := (&agent.NIMEngine{}).EngineVersion(context.Background(), url, cl)
+		e := &agent.NIMEngine{}
+		if got := nimProfileOf(t, e, url, cl); got != "vllm" {
+			t.Fatalf("profile = %q, want vllm", got)
+		}
+		got, err := e.EngineVersion(context.Background(), url, cl)
 		if err != nil {
 			t.Fatalf("EngineVersion: %v", err)
 		}
@@ -265,28 +538,36 @@ func TestNIM_EngineVersion(t *testing.T) {
 		}
 	})
 	t.Run("sglang profile reports none", func(t *testing.T) {
-		var gets []string
-		url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet {
-				gets = append(gets, r.URL.Path)
-			}
-		})
-		got, err := (&agent.NIMEngine{}).EngineVersion(context.Background(), url, cl)
+		var log nimReqLog
+		url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) { log.add(r) })
+		e := &agent.NIMEngine{}
+		// The profile must be detected first: without it the vLLM delegate
+		// would read /version, get a 404 and fail.
+		if got := nimProfileOf(t, e, url, cl); got != "sglang" {
+			t.Fatalf("profile = %q, want sglang", got)
+		}
+		versionReads := log.count(http.MethodGet, "/version")
+		got, err := e.EngineVersion(context.Background(), url, cl)
 		if err != nil {
 			t.Fatalf("EngineVersion: %v", err)
 		}
 		if got != "" {
 			t.Errorf("EngineVersion() = %q, want an unknown (empty) version — the proxy exposes no /server_info", got)
 		}
-		if joined := strings.Join(gets, " "); strings.Contains(joined, "/server_info") {
-			t.Errorf("EngineVersion requested /server_info: %v", gets)
+		if n := log.count(http.MethodGet, "/version"); n != versionReads {
+			t.Errorf("EngineVersion read /version (%d requests after %d from detection); the SGLang profile has no engine version to read", n, versionReads)
+		}
+		if n := log.count(http.MethodGet, "/server_info"); n != 0 {
+			t.Errorf("EngineVersion requested /server_info %d times", n)
 		}
 	})
 }
 
-// nimVLLMMetricsFixture reproduces the ordering a real vLLM /v1/metrics body
-// has (verified on NIM 2.1.7): leading # HELP/# TYPE comments, python_gc_*
-// and go_* series first, the first vllm: sample only around line 39.
+// nimVLLMMetricsFixture is a representative reconstruction of a vLLM-profile
+// /v1/metrics body, not a capture. It has leading # HELP/# TYPE comments and
+// python_gc_* series before the first vllm: sample
+// (vllm:estimated_flops_per_gpu_total, which the parser ignores), so the
+// engine scan has to read past unrelated families.
 const nimVLLMMetricsFixture = `# HELP python_gc_objects_collected_total Objects collected during GC
 # TYPE python_gc_objects_collected_total counter
 python_gc_objects_collected_total{generation="0"} 226
@@ -297,32 +578,15 @@ python_gc_objects_collected_total{generation="2"} 8
 python_gc_uncollectable_objects{generation="0"} 0
 python_gc_uncollectable_objects{generation="1"} 3
 python_gc_uncollectable_objects{generation="2"} 0
-# HELP go_goroutines Number of goroutines
-# TYPE go_goroutines gauge
-go_goroutines 128
-# HELP go_info Information about the Go environment
-# TYPE go_info gauge
-go_info{version="go1.24.1"} 1
-# HELP go_threads Number of OS threads created
-# TYPE go_threads gauge
-go_threads 31
-# HELP go_gc_duration_seconds A summary of the pause duration of garbage collection cycles
-# TYPE go_gc_duration_seconds summary
-go_gc_duration_seconds{quantile="0"} 0
-go_gc_duration_seconds{quantile="0.25"} 0
-go_gc_duration_seconds{quantile="0.5"} 0
-go_gc_duration_seconds{quantile="0.75"} 0
-go_gc_duration_seconds{quantile="1"} 0
-go_gc_duration_seconds_sum 3.45
-go_gc_duration_seconds_count 200
 # HELP python_info Python platform information
 # TYPE python_info gauge
 python_info{implementation="CPython",major="3",minor="12",patchlevel="3"} 1
 # HELP process_start_time_seconds Start time of the process
 # TYPE process_start_time_seconds gauge
 process_start_time_seconds 1.735e+09
-# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use
-go_memstats_alloc_bytes 1.5e+09
+# HELP vllm:estimated_flops_per_gpu_total Estimated floating point operations per GPU
+# TYPE vllm:estimated_flops_per_gpu_total counter
+vllm:estimated_flops_per_gpu_total 1.2e+12
 # HELP vllm:num_requests_running Number of requests currently running
 # TYPE vllm:num_requests_running gauge
 vllm:num_requests_running 3
@@ -340,23 +604,13 @@ vllm:time_to_first_token_seconds_sum 3.0
 vllm:time_to_first_token_seconds_count 10
 `
 
-// nimSGLangMetricsFixture reproduces the same real ordering for the SGLang
-// profile (comments, python_gc_*, go_* first), with the is_streaming-variant
-// TTFT histogram from engine_sglang_test.go: merged, le=0.5→3, le=1.0→7, sum
-// 4.2, count 7; decode tokens 800−7 and decode seconds 9.8−4.2 = 5.6.
-const nimSGLangMetricsFixture = `# HELP python_gc_objects_collected_total Objects collected during GC
-# TYPE python_gc_objects_collected_total counter
-python_gc_objects_collected_total{generation="0"} 226
-# HELP go_goroutines Number of goroutines
-# TYPE go_goroutines gauge
-go_goroutines 96
-# HELP go_threads Number of OS threads created
-# TYPE go_threads gauge
-go_threads 24
-# HELP process_resident_memory_bytes Resident memory size
-# TYPE process_resident_memory_bytes gauge
-process_resident_memory_bytes 4.5e+09
-# HELP sglang:token_usage The fraction of the KV/token cache in use
+// nimSGLangMetricsFixture is a representative reconstruction of an
+// SGLang-profile /v1/metrics body, not a capture. It opens with # HELP/# TYPE
+// comments and the first sglang: sample on line 3, and carries the
+// is_streaming-variant TTFT histogram from engine_sglang_test.go: merged,
+// le=0.5→3, le=1.0→7, sum 4.2, count 7; decode tokens 800−7 and decode
+// seconds 9.8−4.2 = 5.6.
+const nimSGLangMetricsFixture = `# HELP sglang:token_usage The fraction of the KV/token cache in use
 # TYPE sglang:token_usage gauge
 sglang:token_usage 0.5
 sglang:max_total_num_tokens 100000
@@ -382,9 +636,8 @@ sglang:num_requests_total{is_streaming="false"} 3
 
 // TestNIM_ScrapeMetrics_VLLMProfile pins that a NIM container backed by the
 // vLLM profile yields the same BackendMetrics as the vLLM engine itself: the
-// scrape hits /v1/metrics and delegates to the vLLM parser. The fixture has
-// the real body ordering — the first vllm: sample sits behind python_gc_* and
-// go_* series, around line 39.
+// scrape hits /v1/metrics and delegates to the vLLM parser. In the fixture the
+// first vllm: sample sits behind python_gc_* series.
 func TestNIM_ScrapeMetrics_VLLMProfile(t *testing.T) {
 	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/metrics" {
@@ -403,7 +656,7 @@ func TestNIM_ScrapeMetrics_VLLMProfile(t *testing.T) {
 	assertF := func(name string, got *float64, want float64) {
 		if got == nil {
 			t.Errorf("%s is nil", name)
-		} else if *got != want {
+		} else if math.Abs(*got-want) > 1e-9 {
 			t.Errorf("%s = %v, want %v", name, *got, want)
 		}
 	}
@@ -425,7 +678,7 @@ func TestNIM_ScrapeMetrics_VLLMProfile(t *testing.T) {
 
 // TestNIM_ScrapeMetrics_SGLangProfile pins that the SGLang profile's metrics
 // are parsed too, with the is_streaming variants merged like the SGLang
-// engine does, despite the real body ordering (python_gc_* and go_* first).
+// engine does.
 func TestNIM_ScrapeMetrics_SGLangProfile(t *testing.T) {
 	url, cl := vllmBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/metrics" {
@@ -619,12 +872,12 @@ func TestNIM_ScrapeMetrics_RequestsNIMPath(t *testing.T) {
 // TestNIM_Tokenize_SGLangProfileProxyPath pins that the SGLang profile's
 // tokenization reaches the path the NIM proxy serves. The proxy 404s SGLang's
 // /v1/tokenize; its /tokenize takes messages and applies the chat template.
-// The handler records what it was asked and answers the way the real proxy
-// does.
+// The handler records what it was asked and answers like that proxy.
 func TestNIM_Tokenize_SGLangProfileProxyPath(t *testing.T) {
 	e := &agent.NIMEngine{}
+	var mu sync.Mutex
 	var posts []string
-	var sawV1Tokenize bool
+	var sawV1Tokenize, sawAddGenerationPrompt bool
 	url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			return
@@ -637,15 +890,21 @@ func TestNIM_Tokenize_SGLangProfileProxyPath(t *testing.T) {
 		if r.URL.Path != "/tokenize" {
 			return
 		}
-		posts = append(posts, r.URL.Path)
 		var req struct {
-			Model    string              `json:"model"`
-			Messages []map[string]string `json:"messages"`
+			Model               string              `json:"model"`
+			Messages            []map[string]string `json:"messages"`
+			AddGenerationPrompt *bool               `json:"add_generation_prompt"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) == 0 {
 			http.Error(w, `{"error":"messages required"}`, http.StatusBadRequest)
 			return
 		}
+		mu.Lock()
+		posts = append(posts, r.URL.Path)
+		if req.AddGenerationPrompt != nil {
+			sawAddGenerationPrompt = true
+		}
+		mu.Unlock()
 		// Chat template applied: one message renders two tokens, and each
 		// further message adds three (the message's own tokens plus the
 		// opening token the probe looks for).
@@ -657,8 +916,12 @@ func TestNIM_Tokenize_SGLangProfileProxyPath(t *testing.T) {
 		}
 	})
 
-	// The profile resolves through the same backend (no /version), then the
-	// tokenization POSTs land on /tokenize.
+	// WaitForReady detects the SGLang profile (no /version, sglang: series):
+	// the delegating methods never probe, so without it they would use the
+	// vLLM delegate, which also posts to /tokenize on NIM.
+	if got := nimProfileOf(t, e, url, cl); got != "sglang" {
+		t.Fatalf("profile = %q, want sglang", got)
+	}
 	toks, err := e.TokenizeChat(context.Background(), url, cl, "m", []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatalf("TokenizeChat: %v", err)
@@ -675,6 +938,13 @@ func TestNIM_Tokenize_SGLangProfileProxyPath(t *testing.T) {
 	}
 	if sawV1Tokenize {
 		t.Error("a tokenize request reached /v1/tokenize, which the NIM proxy 404s")
+	}
+	// The vLLM delegate's MessageStartToken sends add_generation_prompt:false;
+	// the SGLang delegate's does not.
+	mu.Lock()
+	defer mu.Unlock()
+	if sawAddGenerationPrompt {
+		t.Error("a tokenize request carried add_generation_prompt, which only the vLLM delegate sends")
 	}
 	// TokenizeChat posts once; MessageStartToken renders one and three
 	// messages, so it posts twice.
@@ -693,6 +963,9 @@ func TestNIM_ForwardChat(t *testing.T) {
 			io.WriteString(w, `{"id":"c1","object":"chat.completion"}`) //nolint:errcheck
 		}
 	})
+	if got := nimProfileOf(t, e, url, cl); got != "vllm" {
+		t.Fatalf("profile = %q, want vllm", got)
+	}
 	body, hdr, err := e.ForwardChat(context.Background(), url, cl, "m", req)
 	if err != nil {
 		t.Fatalf("ForwardChat: %v", err)
@@ -716,19 +989,44 @@ func TestNIM_ForwardChat(t *testing.T) {
 }
 
 // TestNIM_Warm_SGLangProfile pins that the SGLang profile's warm-up (a
-// one-token chat completion) runs through the NIM engine.
+// one-token chat completion) runs through the NIM engine. The vLLM profile
+// needs no warm-up, so a warm-up request proves the SGLang delegate ran.
 func TestNIM_Warm_SGLangProfile(t *testing.T) {
 	e := &agent.NIMEngine{}
+	var log nimReqLog
 	url, cl := nimSGLangBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
 		if r.URL.Path == "/v1/chat/completions" {
 			fmt.Fprint(w, `{"id":"c1"}`)
 		}
 	})
+	if got := nimProfileOf(t, e, url, cl); got != "sglang" {
+		t.Fatalf("profile = %q, want sglang", got)
+	}
 	w, ok := any(e).(agent.Warmer)
 	if !ok {
 		t.Fatal("NIMEngine does not implement Warmer")
 	}
 	if err := w.Warm(context.Background(), url, cl, "m"); err != nil {
 		t.Errorf("Warm: %v", err)
+	}
+	if n := log.count(http.MethodPost, "/v1/chat/completions"); n != 1 {
+		t.Errorf("POST /v1/chat/completions count = %d, want 1 (the SGLang warm-up)", n)
+	}
+}
+
+// TestNIM_Warm_VLLMProfile pins that the vLLM profile needs no warm-up.
+func TestNIM_Warm_VLLMProfile(t *testing.T) {
+	e := &agent.NIMEngine{}
+	var log nimReqLog
+	url, cl := nimVLLMBackend(t, func(w http.ResponseWriter, r *http.Request) { log.add(r) })
+	if got := nimProfileOf(t, e, url, cl); got != "vllm" {
+		t.Fatalf("profile = %q, want vllm", got)
+	}
+	if err := e.Warm(context.Background(), url, cl, "m"); err != nil {
+		t.Errorf("Warm: %v", err)
+	}
+	if n := log.count(http.MethodPost, "/v1/chat/completions"); n != 0 {
+		t.Errorf("POST /v1/chat/completions count = %d, want 0 (no warm-up on the vLLM profile)", n)
 	}
 }
