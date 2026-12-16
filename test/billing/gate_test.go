@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,6 +38,7 @@ type fakeService struct {
 	prices map[string]billing.Price
 
 	down atomic.Bool // every endpoint answers 503 (push stream closes)
+	hang atomic.Bool // POST /usage never answers (until the client gives up)
 }
 
 func newFakeService(t testing.TB) *fakeService {
@@ -84,6 +86,13 @@ func newFakeService(t testing.TB) *fakeService {
 		_ = json.NewEncoder(w).Encode(out)
 	})
 	mux.HandleFunc("POST /usage", func(w http.ResponseWriter, r *http.Request) {
+		if f.hang.Load() {
+			// The server only notices a client that gave up after it has
+			// read the request body.
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			return
+		}
 		if f.down.Load() {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return

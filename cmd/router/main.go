@@ -17,10 +17,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -448,11 +450,7 @@ func main() {
 	// This does NOT start listening yet — that happens in r.Start().
 	r, err := router.New(cfg)
 	if err != nil {
-		log.Errorf("Failed to create router: %v", err)
-		// Flush the bounded log writers: os.Exit skips them, and the error
-		// line would otherwise be lost.
-		logger.Close()
-		os.Exit(1)
+		fatalExit(err, "Failed to create router")
 	}
 
 	// Set up graceful shutdown handler.
@@ -478,10 +476,15 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
 		r.ShutdownHTTP(shutdownCtx)
 		cancel()
-		r.Close()
+		exitCode := 0
+		if err := closeRouter(r); errors.Is(err, router.ErrCloseTimeout) {
+			// A close stage was abandoned: say so in the exit status too, so
+			// an abandoned close is visible without reading the log.
+			exitCode = 1
+		}
 		api.SyncAuditLog()
 		logger.Close()
-		os.Exit(0)
+		os.Exit(exitCode)
 	}()
 
 	// Start the router. This is a blocking call that:
@@ -492,10 +495,67 @@ func main() {
 	// 5. Starts the HTTP API server in a goroutine
 	// 6. Blocks forever with select{}
 	if err := r.Start(); err != nil {
-		log.Errorf("Router error: %v", err)
-		// Flush the bounded log writers: os.Exit skips them, and the error
-		// line would otherwise be lost.
-		logger.Close()
-		os.Exit(1)
+		// Start fails only while the libp2p host is being set up, before
+		// anything is served; closing still releases the stores cleanly
+		// (a drain of nothing). closeRouter runs the close once, so a SIGTERM
+		// that lands in the same window does not close the router twice.
+		closeRouter(r) //nolint:errcheck // exiting with the start error anyway
+		fatalExit(err, "Router error")
 	}
+}
+
+// storageCloseBudget bounds each of the three disk-bound stages of the router
+// close (counter flush, side-store close, storage close; see
+// Router.CloseWithTimeout): a faulted volume must never hold the process past
+// the container's termination grace, or the container sits "Terminating" until
+// the thaw and is then SIGKILLed with 137.
+//
+// The full worst case has to fit inside terminationGracePeriodSeconds (45s, as
+// the audit-logging docs ask for), counted from SIGTERM:
+//
+//	preStop sleep (a few seconds, set in the deployment)    ~ 5s
+//	HTTP shutdown grace (httpShutdownGrace)                   5s
+//	libp2p host close (network, unbounded, normally fast)     ~ 1s
+//	shared-store credit release (own timeout)                 2s
+//	billing close (Gate.CloseBudget: grace 3s + POST 5s + 2s) 10s
+//	counter flush + side stores + storage close (3 × 5s)     15s
+//	                                                       -------
+//	                                                         ~ 38s
+//
+// On a healthy store every step finishes in milliseconds; the budgets only
+// matter when the volume is faulted.
+const storageCloseBudget = 5 * time.Second
+
+var (
+	closeOnce sync.Once
+	closeErr  error
+)
+
+// closeRouter closes r once, within storageCloseBudget per disk-bound stage,
+// logging the outcome. Later calls (the signal path and a failed Start racing)
+// wait for and return the first result.
+func closeRouter(r *router.Router) error {
+	closeOnce.Do(func() {
+		closeErr = r.CloseWithTimeout(storageCloseBudget)
+		if closeErr == nil {
+			return
+		}
+		if errors.Is(closeErr, router.ErrCloseTimeout) {
+			log.Warnf("a close stage exceeded its budget (storage faulted?) — exiting anyway: %v", closeErr)
+		} else {
+			log.Errorf("Error shutting down router: %v", closeErr)
+		}
+	})
+	return closeErr
+}
+
+// fatalExit logs a fatal startup error and exits with status 1. The line goes
+// through the bounded async writer installed by logger.Setup, so the writers
+// must be flushed before the process dies — otherwise the fatal line (the
+// only clue why the container exited 1) never reaches the container log.
+func fatalExit(err error, what string) {
+	log.Errorf("%s: %v", what, err)
+	api.SyncAuditLog() // no-op when the audit log was never opened
+	logger.Close()
+	os.Exit(1)
 }

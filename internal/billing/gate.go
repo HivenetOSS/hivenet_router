@@ -344,12 +344,38 @@ func (g *Gate) Close() {
 			g.finishLocked(t, t.input, t.output, false, outcome, reason)
 		}
 		g.unlock()
+		// Put what has not been shipped on disk before touching the network.
+		// While the drain is healthy the finals live only in memory (the
+		// spool loop skips then, and has stopped), and the POST below can
+		// take up to PostTimeout; a caller that bounds Close and gives up
+		// must not lose billed usage. A successful drainOnce clears the
+		// spool again, and the service stores a final once per request_id,
+		// so a re-send after a crash is safe.
+		g.mu.Lock()
+		for _, rec := range g.collectLocked() {
+			g.bufferLocked(rec, true)
+		}
+		g.capBufferLocked()
+		g.bufGaugeLocked()
+		g.mu.Unlock()
+		g.spoolSync()
 		g.drainOnce()
 		g.spoolSync()
 		if g.spool != nil {
 			g.spool.close()
 		}
 	})
+}
+
+// CloseBudget is how long a caller that bounds Close should allow it: the
+// grace for running requests, one usage POST that is already in flight when
+// Close starts, and a margin. By then the unshipped records are in the spool
+// (see Close), so abandoning Close afterwards — it may still be waiting on
+// the last drain POST — loses nothing the spool does not hold. It is not an
+// unbounded wait on purpose: the spool lives on a volume that may be the
+// faulted one.
+func (g *Gate) CloseBudget() time.Duration {
+	return g.cfg.CloseGrace + g.cfg.PostTimeout + 2*time.Second
 }
 
 // unlock releases g.mu, then runs the cut functions queued while it was
