@@ -59,6 +59,7 @@ Pooling is deliberate: a replica's cost depends on its group's figures, which ev
 | --- | --- | --- |
 | vLLM | `vllm:request_prefill_kv_computed_tokens` and `vllm:request_prefill_time_seconds` (older versions: `prompt_tokens_total` − `prompt_tokens_cached_total`) | `vllm:request_decode_time_seconds` over the generation tokens |
 | SGLang | `sglang:uncached_prompt_tokens_histogram` and `sglang:per_stage_req_latency_seconds{stage="prefill_forward"}` (rank 0) | e2e latency − TTFT over the generation tokens (its inter-token latency histogram covers streamed requests only) |
+| NIM (vLLM or SGLang profile) | As the profile's engine above | As the profile's engine above |
 | llama.cpp, Ollama, custom | Not measured: defaults | Not measured: defaults |
 
 Tested with vLLM 0.31 and SGLang 0.5.23. At start-up the agent logs whether its engine exposes the prefill counters. A `prefill_rate` set in the policy replaces the learned prefill speed.
@@ -69,11 +70,12 @@ Tested with vLLM 0.31 and SGLang 0.5.23. At start-up the agent logs whether its 
 | --- | --- | --- | --- |
 | vLLM | Returned in the response (`return_token_ids`); the agent strips them | KV events, or what was served | Full |
 | SGLang | `/v1/tokenize` after the request, off its path (SGLang returns no token IDs while streaming) | KV events, or what was served | Full; at saturation the memo can lag |
+| NIM (vLLM or SGLang profile) | As the profile's engine above | KV events, or what was served | As the profile's engine above |
 | llama.cpp | `/apply-template` and `/tokenize` after the request | What was served | Good |
 | Ollama, custom | None: the anchors served point to the agent | What was served | Approximate |
 | Embeddings, rerank | — | — | `least-loaded` |
 
-Tokenization after the request runs at most two at a time per agent; more are skipped (they are hints). For vLLM, SGLang and llama.cpp the agent finds the token that opens each message in the model's chat template at start-up, so the router learns each message prefix; a template without such a token reports whole prompts only.
+Tokenization after the request runs at most two at a time per agent; more are skipped (they are hints). For vLLM, SGLang and llama.cpp — and for a NIM container, through its profile's engine — the agent finds the token that opens each message in the model's chat template at start-up, so the router learns each message prefix; a template without such a token reports whole prompts only.
 
 `/v1/messages` requests use what was learned (the top-level `system` counts as a first system message) but do not add to it. If a client sets `return_token_ids` itself, it still gets the token IDs; with `"return_token_ids": false` the agent does not ask for them and reports nothing for that request.
 

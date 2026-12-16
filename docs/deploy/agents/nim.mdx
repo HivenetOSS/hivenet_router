@@ -1,0 +1,118 @@
+---
+title: "NVIDIA NIM agent"
+description: "Connect a self-hosted NVIDIA NIM deployment to Hivenet Router. The agent detects the container's vLLM or SGLang profile and reports full routing metrics for either."
+sidebarTitle: "NIM"
+---
+
+Connect a self-hosted NVIDIA NIM deployment to Hivenet Router by running an agent beside the NIM backend.
+
+The agent uses NIM's OpenAI-compatible API to discover the model and forward chat-completion requests. Hosted `build.nvidia.com` is not an agent backend.
+
+A NIM container runs one of two backend profiles: vLLM or SGLang. Through the NIM proxy, `GET /version` answers only on the vLLM profile (the SGLang process serves it inside the container, not through the proxy), so when `/version` does not answer the agent identifies the profile from the first `vllm:`- or `sglang:`-prefixed series on `GET /v1/metrics`. It detects the profile only once NIM reports ready, then serves the deployment as that engine's agent does. When neither signal is present, the agent assumes the vLLM profile and checks again on the next readiness check. Both profiles report routing metrics.
+
+## Before you start
+
+You need:
+
+- a running Hivenet Router instance
+- a self-hosted NIM container started from an NGC image for your model, on the vLLM or SGLang backend profile
+- network access between the agent, NIM, and router
+- the Hivenet Router agent binary or Docker image
+- the same JWT secret used by the router
+
+NIM public images from version 2.0.10 on can be pulled without an NGC key only with a versioned tag; `:latest` returns unauthorized. Production use of NIM is governed by NVIDIA's own [license terms](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/); check that your deployment complies.
+
+The example below assumes the agent can reach NIM at `http://localhost:8000`. Use the backend address reachable from the agent if NIM runs elsewhere.
+
+## Start the agent
+
+```bash
+./bin/hivenet-agent \
+  --engine nim \
+  --backend-url http://localhost:8000 \
+  --router-grpc 192.168.1.100:50051 \
+  --jwt-secret-file /opt/hivenet-router/jwt.secret
+```
+
+At startup the agent works in this order:
+
+1. It checks readiness on `GET /v1/health/ready`.
+2. Once NIM is ready, it detects the profile: `GET /version`, otherwise the `vllm:` or `sglang:` series on `GET /v1/metrics`.
+3. It discovers the model from `GET /v1/models`.
+
+While NIM is loading, `/v1/health/ready` answers `503` and the agent keeps retrying. It does not lock in a profile before the container is ready, so you can start the agent before the container. If a ready NIM serves no profile signal yet, the agent runs as the vLLM profile and detects again on its next readiness check. After a failed readiness check, such as a container restart, the agent detects the profile again, so a container restarted with another profile is picked up.
+
+Use `--model` to set the model explicitly instead of relying on discovery:
+
+```bash
+--model meta/llama-3.1-8b-instruct
+```
+
+The model registered by the agent must match the model name clients send to Hivenet Router.
+
+<Warning>
+  `--model` skips discovery: the name goes straight to NIM with every request, and a name the container does not serve gets a 404 from NIM.
+</Warning>
+
+Model-free NIMs serve no model list; set `NIM_MODEL_PATH` and `NIM_SERVED_MODEL_NAME` on the container so it serves a model name, and pass that name with `--model`.
+
+## Backend endpoints
+
+The NIM agent uses these endpoints:
+
+| Request | Purpose |
+| --- | --- |
+| `GET /v1/health/ready` | Check that NIM is ready, before any other request |
+| `GET /version` | Detect the vLLM profile (only that profile answers) and read its engine version |
+| `GET /v1/models` | Discover available models |
+| `GET /v1/version` | Read the NIM release; logged, never used as the engine version |
+| `GET /v1/metrics` | Detect the profile and scrape Prometheus metrics for routing |
+
+The proxy does not expose the engines' own endpoints (`/server_info`, `/metrics`, the SGLang profile's `/v1/tokenize`): the agent never probes them.
+
+## Routing metrics
+
+NIM exposes its backend engine's Prometheus series through `/v1/metrics`: `vllm:` series on the vLLM profile, `sglang:` series on the SGLang profile. The agent scans every sample of the body for the first `vllm:`- or `sglang:`-prefixed name, wherever it appears, then parses the body with the matching engine's parser. Both profiles therefore report the full routing metrics — KV cache, queue depth, time to first token, prefill and decode counters. A metrics body in neither family (an unrecognized profile) reports no routing metrics. Missing metrics do not prevent request forwarding.
+
+## Backend authentication
+
+If NIM is behind an authentication proxy, provide the backend key with `--backend-api-key-file`:
+
+```bash
+--backend-api-key-file /opt/hivenet-router/nim-proxy.key
+```
+
+This key is for requests from the agent to the backend. NGC pull keys are used to deploy or pull the NIM image; they are not an agent setting. See [Backend API key](/reference/configuration-reference#backend-api-key) for the agent's backend-key configuration.
+
+## Prefix-cache isolation
+
+NIM isolates the prefix cache per tenant with its engine's `cache_salt` field: requests with different salts share no cached prefix (verified on the vLLM profile). Start the router with `--cache-salt` to have Hivenet Router set the tenant's salt itself.
+
+The router sees only the engine name `nim` and one engine version, so the version floors are the vLLM profile's: chat completions count as isolated from vLLM 0.9.0, `/v1/messages` from 0.27.0, and the embeddings and rerank paths from 0.16.0. The vLLM profile reports its real vLLM version (from `GET /version`), so a new-enough deployment counts as isolated.
+
+The SGLang profile reports no engine version through the NIM proxy, so the router counts its cache-salt isolation as unknown: an unknown version never meets a floor, so every path is reported as a gap. Below any floor, or when no engine version is reported, the router still applies the salt but reports a gap because the backend may ignore it; the gap is logged at registration and counted in `hivenet_cache_isolation_gaps`. See [Isolate tenants in the prefix cache](/deploy/agents/vllm#isolate-tenants-in-the-prefix-cache).
+
+## Verify the connection
+
+On the router, check agent health. Replace `<admin-api-key>` in the admin examples with the router's admin API key.
+
+```bash
+curl http://192.168.1.100:8080/admin/health \
+  -H "Authorization: Bearer <admin-api-key>" \
+  | jq .
+```
+
+List the models available to clients:
+
+```bash
+curl http://192.168.1.100:8080/v1/models \
+  | jq '.data[].id'
+```
+
+Inspect the NIM agent:
+
+```bash
+curl http://192.168.1.100:8080/admin/routing-table \
+  -H "Authorization: Bearer <admin-api-key>" \
+  | jq '.agents[] | select(.metadata.engine == "nim")'
+```
