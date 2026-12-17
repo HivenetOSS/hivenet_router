@@ -94,14 +94,25 @@ var LLMPaths = []string{"/v1/chat/completions", "/v1/messages"}
 //     that reports no version counts as isolated on chat and pooling, which
 //     every vLLM in use supports, but not on /v1/messages, where v0.25 and
 //     v0.26 are still deployed.
+//
 //   - SGLang accepts cache_salt on chat completions and namespaces its radix
 //     cache by it from v0.5.11; older versions accept the field and ignore
 //     it. Its messages endpoint drops the salt in released versions, and its
 //     embedding requests have no salt field.
+//
 //   - llama.cpp has no salt, but cache_prompt=false stops a request from
 //     reusing any cached prefix: on chat completions at the top level, on
 //     /v1/messages through extra_params, which it takes from build b11795.
 //     Its embeddings and rerank never reuse the prompt cache.
+//
+//   - NIM ships vLLM-backed and SGLang-backed profiles, but the router sees
+//     only engine name "nim" and engine version, not the profile. The vLLM
+//     profile reports its real vLLM version, so the rows below carry vLLM's
+//     version floors; the SGLang profile reports NO version through the NIM
+//     proxy (/server_info is not exposed), so an unknown version never meets
+//     any floor and every path is counted as a gap — conservative, no
+//     over-claim. The salt is still applied on every row, whatever the
+//     version.
 //
 // Ollama and custom backends document neither; supporting an engine is a
 // line here.
@@ -115,6 +126,16 @@ func DefaultCapabilities() Capabilities {
 		},
 		"sglang": {
 			"/v1/chat/completions": {Action: Salt, Since: "0.5.11"},
+		},
+		// NIM: the vLLM profile's floors (see the bullet above) — the vLLM
+		// profile reports its real version and meets them when it is new
+		// enough, while the SGLang profile reports no version through the
+		// proxy, so its agents are gaps on every path.
+		"nim": {
+			"/v1/chat/completions": {Action: Salt, Since: "0.9.0"},
+			"/v1/messages":         {Action: Salt, Since: "0.27.0"},
+			"/v1/embeddings":       {Action: Salt, Since: "0.16.0"},
+			"/v1/rerank":           {Action: Salt, Since: "0.16.0"},
 		},
 		"llamacpp": {
 			"/v1/chat/completions": {Action: NoCache},
