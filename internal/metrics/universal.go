@@ -49,13 +49,13 @@ type agentCounterState struct {
 	historyUnread atomic.Bool
 
 	// Baselines loaded from diskDB on Bootstrap — added to atomic values when flushing
-	baseSuccessful      int64
-	baseFailed          int64
-	baseInputTokens     int64
-	baseOutputTokens    int64
-	baseDisconn         int64
-	baseAgentFailures   int64
-	baseBackendFailures int64
+	baseSuccessful      atomic.Int64
+	baseFailed          atomic.Int64
+	baseInputTokens     atomic.Int64
+	baseOutputTokens    atomic.Int64
+	baseDisconn         atomic.Int64
+	baseAgentFailures   atomic.Int64
+	baseBackendFailures atomic.Int64
 
 	// RFC 6298 RTT state — protected by mu
 	mu         sync.Mutex
@@ -107,13 +107,13 @@ func (u *UniversalCounterStore) Bootstrap(peerID peer.ID, model, engine, organiz
 
 	// Load history from diskDB to warm-start RTT and counter baselines.
 	if h, err := u.storage.GetUniversalHistory(peerID); err == nil && h != nil {
-		s.baseSuccessful = h.SuccessfulRequests
-		s.baseFailed = h.FailedRequests
-		s.baseInputTokens = h.InputTokens
-		s.baseOutputTokens = h.OutputTokens
-		s.baseDisconn = h.TotalDisconnections
-		s.baseAgentFailures = h.AgentFailures
-		s.baseBackendFailures = h.BackendFailures
+		s.baseSuccessful.Store(h.SuccessfulRequests)
+		s.baseFailed.Store(h.FailedRequests)
+		s.baseInputTokens.Store(h.InputTokens)
+		s.baseOutputTokens.Store(h.OutputTokens)
+		s.baseDisconn.Store(h.TotalDisconnections)
+		s.baseAgentFailures.Store(h.AgentFailures)
+		s.baseBackendFailures.Store(h.BackendFailures)
 
 		if h.SRTT > 0 {
 			s.srtt = h.SRTT
@@ -167,19 +167,19 @@ func (u *UniversalCounterStore) Bootstrap(peerID peer.ID, model, engine, organiz
 		srtt = s.srtt
 		rttvar = s.rttvar
 	}
-	total := s.baseSuccessful + s.baseFailed
+	total := s.baseSuccessful.Load() + s.baseFailed.Load()
 	if total > 0 {
-		rate = float64(s.baseSuccessful) / float64(total)
+		rate = float64(s.baseSuccessful.Load()) / float64(total)
 	}
 
 	var successSeed, failSeed, inputSeed, outputSeed, disconnSeed int64
 	if firstRegistration {
-		successSeed = s.baseSuccessful
-		failSeed = s.baseFailed
-		inputSeed = s.baseInputTokens
-		outputSeed = s.baseOutputTokens
-		disconnSeed = s.baseDisconn
-		u.m.SeedAgentFailureCounters(peerID.String(), model, engine, organization, machine, s.baseAgentFailures, s.baseBackendFailures)
+		successSeed = s.baseSuccessful.Load()
+		failSeed = s.baseFailed.Load()
+		inputSeed = s.baseInputTokens.Load()
+		outputSeed = s.baseOutputTokens.Load()
+		disconnSeed = s.baseDisconn.Load()
+		u.m.SeedAgentFailureCounters(peerID.String(), model, engine, organization, machine, s.baseAgentFailures.Load(), s.baseBackendFailures.Load())
 	}
 	u.m.AgentUniversalUpdated(peerID.String(), model, engine, organization, machine,
 		successSeed, failSeed,
@@ -388,21 +388,22 @@ func (u *UniversalCounterStore) FlushAll() {
 // loadHistory reads the stored history of an agent whose Bootstrap could not,
 // and installs it as the baselines (the counters of this session are added to
 // them when flushing). It reports whether the history is now known. Called
-// with flushMu held, which is also what serialises every reader of the
-// baselines.
+// with flushMu held, which serialises it against other flushes and resets. The
+// baselines are atomics because the hot path and the stats readers read them
+// without that lock.
 func (u *UniversalCounterStore) loadHistory(peerID peer.ID, s *agentCounterState) bool {
 	h, err := u.storage.GetUniversalHistory(peerID)
 	if err != nil {
 		return false // Bootstrap already logged the first failure
 	}
 	if h != nil {
-		s.baseSuccessful = h.SuccessfulRequests
-		s.baseFailed = h.FailedRequests
-		s.baseInputTokens = h.InputTokens
-		s.baseOutputTokens = h.OutputTokens
-		s.baseDisconn = h.TotalDisconnections
-		s.baseAgentFailures = h.AgentFailures
-		s.baseBackendFailures = h.BackendFailures
+		s.baseSuccessful.Store(h.SuccessfulRequests)
+		s.baseFailed.Store(h.FailedRequests)
+		s.baseInputTokens.Store(h.InputTokens)
+		s.baseOutputTokens.Store(h.OutputTokens)
+		s.baseDisconn.Store(h.TotalDisconnections)
+		s.baseAgentFailures.Store(h.AgentFailures)
+		s.baseBackendFailures.Store(h.BackendFailures)
 		s.mu.Lock()
 		if !s.srttInited && h.SRTT > 0 {
 			s.srtt, s.rttvar, s.srttInited = h.SRTT, h.RTTVAR, true
@@ -506,13 +507,13 @@ func (u *UniversalCounterStore) GetAgentStats(peerID peer.ID) (AgentCounters, bo
 		RTTVARMs:           rttvar,
 		SRTTInited:         inited,
 		SuccessRate:        u.successRate(s),
-		SuccessfulRequests: s.baseSuccessful + s.successfulRequests.Load(),
-		FailedRequests:     s.baseFailed + s.failedRequests.Load(),
-		InputTokens:        s.baseInputTokens + s.inputTokens.Load(),
-		OutputTokens:       s.baseOutputTokens + s.outputTokens.Load(),
-		Disconnections:     s.baseDisconn + s.disconnections.Load(),
-		AgentFailures:      s.baseAgentFailures + s.agentFailures.Load(),
-		BackendFailures:    s.baseBackendFailures + s.backendFailures.Load(),
+		SuccessfulRequests: s.baseSuccessful.Load() + s.successfulRequests.Load(),
+		FailedRequests:     s.baseFailed.Load() + s.failedRequests.Load(),
+		InputTokens:        s.baseInputTokens.Load() + s.inputTokens.Load(),
+		OutputTokens:       s.baseOutputTokens.Load() + s.outputTokens.Load(),
+		Disconnections:     s.baseDisconn.Load() + s.disconnections.Load(),
+		AgentFailures:      s.baseAgentFailures.Load() + s.agentFailures.Load(),
+		BackendFailures:    s.baseBackendFailures.Load() + s.backendFailures.Load(),
 		RejectedRequests:   s.rejectedRequests.Load(),
 	}, true
 }
@@ -582,8 +583,8 @@ func (u *UniversalCounterStore) updateRTT(s *agentCounterState, rttMs float64) {
 // stays continuous across reconnects — session counters alone would reset to 0/0
 // on every reconnect and cause a misleading step-down in Grafana graphs.
 func (u *UniversalCounterStore) successRate(s *agentCounterState) float64 {
-	ok := s.baseSuccessful + s.successfulRequests.Load()
-	fail := s.baseFailed + s.failedRequests.Load()
+	ok := s.baseSuccessful.Load() + s.successfulRequests.Load()
+	fail := s.baseFailed.Load() + s.failedRequests.Load()
 	total := ok + fail
 	if total == 0 {
 		return 0
@@ -619,9 +620,9 @@ func (u *UniversalCounterStore) LiveSnapshot(peerID peer.ID) (successRate, srtt 
 	// contention on every request on the hot path, with no practical routing benefit.
 	s.mu.Lock()
 	consecutiveFails = s.consecutiveFails.Load()
-	total := s.baseSuccessful + s.successfulRequests.Load() +
-		s.baseFailed + s.failedRequests.Load()
-	succeeded := s.baseSuccessful + s.successfulRequests.Load()
+	total := s.baseSuccessful.Load() + s.successfulRequests.Load() +
+		s.baseFailed.Load() + s.failedRequests.Load()
+	succeeded := s.baseSuccessful.Load() + s.successfulRequests.Load()
 	srtt = s.srtt
 	s.mu.Unlock()
 
@@ -655,8 +656,8 @@ func (u *UniversalCounterStore) buildPunctual(s *agentCounterState) *domain.Agen
 
 // buildHistory accumulates in-process counters on top of diskDB baselines.
 func (u *UniversalCounterStore) buildHistory(s *agentCounterState) *domain.AgentUniversalHistory {
-	ok := s.baseSuccessful + s.successfulRequests.Load()
-	fail := s.baseFailed + s.failedRequests.Load()
+	ok := s.baseSuccessful.Load() + s.successfulRequests.Load()
+	fail := s.baseFailed.Load() + s.failedRequests.Load()
 	total := ok + fail
 	var rate float64
 	if total > 0 {
@@ -672,12 +673,12 @@ func (u *UniversalCounterStore) buildHistory(s *agentCounterState) *domain.Agent
 		SuccessfulRequests:  ok,
 		FailedRequests:      fail,
 		SuccessRate:         rate,
-		InputTokens:         s.baseInputTokens + s.inputTokens.Load(),
-		OutputTokens:        s.baseOutputTokens + s.outputTokens.Load(),
-		TotalDisconnections: s.baseDisconn + s.disconnections.Load(),
+		InputTokens:         s.baseInputTokens.Load() + s.inputTokens.Load(),
+		OutputTokens:        s.baseOutputTokens.Load() + s.outputTokens.Load(),
+		TotalDisconnections: s.baseDisconn.Load() + s.disconnections.Load(),
 		SRTT:                srtt,
 		RTTVAR:              rttvar,
-		AgentFailures:       s.baseAgentFailures + s.agentFailures.Load(),
-		BackendFailures:     s.baseBackendFailures + s.backendFailures.Load(),
+		AgentFailures:       s.baseAgentFailures.Load() + s.agentFailures.Load(),
+		BackendFailures:     s.baseBackendFailures.Load() + s.backendFailures.Load(),
 	}
 }

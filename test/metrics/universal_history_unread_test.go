@@ -99,3 +99,37 @@ func TestUniversalCounterStore_UnreadHistoryIsNotOverwritten(t *testing.T) {
 		t.Fatalf("successful requests = %d after one more request, want 104", stor.hist.SuccessfulRequests)
 	}
 }
+
+// FlushAll adopts the stored history (and so rewrites the baselines) while the
+// hot path and the stats readers use them without taking its lock. Run with
+// -race: the baselines must be safe to read during the adoption.
+func TestUniversalCounterStore_HistoryAdoptionIsRaceFree(t *testing.T) {
+	stor := &historyStorage{hist: &domain.AgentUniversalHistory{SuccessfulRequests: 100, FailedRequests: 5, SRTT: 12, RTTVAR: 3}}
+	store := metrics.NewUniversalCounterStore(stor, metrics.NewRouterMetrics())
+	id := peer.ID("agent-history-0002")
+	agent := domain.NewAgent(id, domain.AgentMetadata{Model: "m", Engine: "vllm", Capacity: 10}, "")
+
+	for i := 0; i < 50; i++ {
+		stor.setFailReads(true)
+		store.Bootstrap(id, "m", "vllm", "org", "machine") // history unread again
+		stor.setFailReads(false)
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() { defer wg.Done(); store.FlushAll() }() // adopts the history
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				store.RecordSuccess(agent, 1, 1, 10)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				store.GetAgentStats(id)
+				store.LiveSnapshot(id)
+			}
+		}()
+		wg.Wait()
+	}
+}

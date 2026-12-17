@@ -513,7 +513,7 @@ With `--storage-isolation=process` (the default) the router starts one helper ch
 - `GET /admin/storage` reports `disk_db.state` as `up`, `degraded`, `down`, `closed`, or `inline`
 - the stores recover by themselves once the volume thaws, and a helper that exits is restarted
 - writes run in the order they were sent, so a write the router gave up on and that is applied after the thaw can never replace a newer one
-- on shutdown the router closes each helper within its termination budget and kills one that does not exit (the helpers ignore `SIGTERM` and `SIGINT`: they end when the router closes them)
+- on shutdown the router closes each helper within its termination budget and kills one that does not exit (the helpers ignore `SIGTERM`, `SIGINT` and `SIGHUP`: they end when the router closes them)
 
 The helper inherits only the variables a Go process needs (`PATH`, `TMPDIR`, `TZ`, `LANG`, `LC_ALL`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS`, `GODEBUG`, `GOTRACEBACK`), never the router's secrets. Calls to a helper time out after `HIVENET_ROUTER_STORAGE_CALL_TIMEOUT`; the dynamic key store, which writes the whole registry at once, uses at least 10 seconds. Garbage collection and bulk deletes have a longer fixed timeout and never open the failure circuit. Process isolation is not available on Windows, where the default is `inline`.
 

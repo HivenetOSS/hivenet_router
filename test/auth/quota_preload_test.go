@@ -157,3 +157,99 @@ func TestBadgerLimiter_PreloadStillRestoresUsage(t *testing.T) {
 		t.Fatalf("a flush without new charges changed the stored counter to %d, want 700", got)
 	}
 }
+
+// Reset (SIGHUP) racing with the periodic flush must not merge the stored
+// count twice into one bucket (stored + used is not idempotent). Whatever the
+// interleaving, the stored counter ends at exactly what was charged.
+func TestBadgerLimiter_ResetAndFlushNeverMergeTwice(t *testing.T) {
+	b := keyBudget(1 << 30)
+	for run := 0; run < 100; run++ {
+		store := usedAndFlushed(t, b, 1000)
+		l := auth.NewBadgerLimiter(store)
+		l.AllowOutputTokens(b, 1) //nolint:errcheck // preload: 1001
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { // the periodic flush loop
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					l.Flush()
+				}
+			}
+		}()
+		go func() { // repeated SIGHUPs
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				l.Reset()
+			}
+			close(stop)
+		}()
+		wg.Wait()
+
+		l.Flush()
+		if got := store.stored(); got != 1001 {
+			t.Fatalf("run %d: stored = %d after Resets racing with Flush, want 1001 (1000 + 1 charged once)", run, got)
+		}
+	}
+}
+
+// slowReadStore blocks its first read until released, like the on-disk store
+// while the volume is frozen; the reads after it fail fast, as they do once
+// the first timeout has opened the read circuit.
+type slowReadStore struct {
+	*flakyQuotaStore
+	release chan struct{}
+	reading atomic.Int32
+}
+
+func (s *slowReadStore) GetTokensUsed(key string) (int64, error) {
+	if s.reading.Add(1) > 1 {
+		return 0, errStoreUnavailable
+	}
+	<-s.release
+	return s.flakyQuotaStore.GetTokensUsed(key)
+}
+
+// While one request's read of the stored counter is stuck, the other requests
+// of the bucket must not queue behind it: they go on unmerged, and the count
+// is merged when the read finishes.
+func TestBadgerLimiter_StuckPreloadDoesNotBlockOtherRequests(t *testing.T) {
+	b := keyBudget(2000)
+	inner := usedAndFlushed(t, b, 900)
+	store := &slowReadStore{flakyQuotaStore: inner, release: make(chan struct{})}
+	l := auth.NewBadgerLimiter(store)
+
+	first := make(chan struct{})
+	go func() { // the request carrying the read
+		l.AllowOutputTokens(b, 100) //nolint:errcheck
+		close(first)
+	}()
+	for store.reading.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 5; i++ {
+			l.AllowOutputTokens(b, 10) //nolint:errcheck
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("requests of the bucket queue behind a stuck preload read")
+	}
+
+	close(store.release)
+	<-first
+	// 900 stored + 100 + 5*10 charged, merged once.
+	if got := remaining(t, l, b); got != 2000-1050 {
+		t.Fatalf("remaining = %d, want %d", got, 2000-1050)
+	}
+}
