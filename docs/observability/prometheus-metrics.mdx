@@ -643,7 +643,7 @@ Exported only with `--key-store=badger`.
 | `hivenet_keystore_restored` | gauge | `1` when the registry was warm-started at startup |
 | `hivenet_keystore_restored_keys` | gauge | Keys installed by that restore |
 | `hivenet_keystore_restored_snapshot_age_seconds` | gauge | Age of the restored snapshot |
-| `hivenet_keystore_confirmed` | gauge | `1` once the upstream key-sync service has sent a full replace |
+| `hivenet_keystore_confirmed` | gauge | `1` once the upstream key-sync service has sent a full replace. On a `--multi-tenant` router: once a replace has been applied and every owner restored with keys has been replaced since startup (or has no keys left) |
 | `hivenet_keystore_skipped_entries_total` | counter | Persisted keys skipped at startup |
 
 Suggested alerts:

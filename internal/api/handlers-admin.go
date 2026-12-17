@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 
 	"hivenet_router/internal/auth"
@@ -353,14 +354,26 @@ func writeNotDurable(c *gin.Context, err error) {
 // writeRegistryError translates a registry-level error into a 503 (applied
 // but not persisted), 409 (stale version) or 400 (validation/format)
 // response with a current_version hint where available.
-func (h *Handlers) writeRegistryError(c *gin.Context, err error) {
+//
+// owner is the owner the write was for ("" = none named): with per-owner
+// versions the current_version hint is that owner's. A key registered to
+// another owner is a 409 conflict, a write without the owner a per-owner
+// registry needs a 400.
+func (h *Handlers) writeRegistryError(c *gin.Context, owner string, err error) {
 	if errors.Is(err, auth.ErrNotDurable) {
 		writeNotDurable(c, err)
 		return
 	}
 	if errors.Is(err, auth.ErrStaleVersion) {
 		ver, _ := h.keyRegistry.Version()
+		if h.keyRegistry.PerOwnerVersions() {
+			ver, _ = h.keyRegistry.VersionOf(owner)
+		}
 		c.JSON(http.StatusConflict, gin.H{"error": "stale version", "current_version": ver})
+		return
+	}
+	if errors.Is(err, auth.ErrOwnerMismatch) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -394,9 +407,41 @@ func (h *Handlers) checkPushedEntry(e auth.DynamicKeyEntry) error {
 	return h.validateKeyAdmission(e)
 }
 
+// The ?owner= rule of the key endpoints (documented in security/api-keys,
+// "One version per owner"):
+//   - PUT: the body's owner is the key's owner; ?owner= is optional in both
+//     modes and, when given, must equal it (400 otherwise);
+//   - DELETE: required on a multi-tenant router (per-owner versions), where it
+//     selects the version and must be the key's owner (409 otherwise); on a
+//     single-tenant router it is accepted and ignored, as before per-owner
+//     versions existed: a delete is by ID against the one registry version,
+//     and a key-sync service that always names the owner works on both;
+//   - POST replace: required on a multi-tenant router, refused (400) on a
+//     single-tenant one, where ignoring it would turn a one-owner replace
+//     into a replace of the whole registry;
+//   - GET version: optional; that owner's version (multi-tenant) or the
+//     registry version (single-tenant), and that owner's key count.
+//
+// An owner that is named must pass the owner identifier rules (400).
+
+// queryOwner returns ?owner= and whether it is a valid owner; an invalid one
+// has been answered with 400.
+func queryOwner(c *gin.Context) (string, bool) {
+	owner := c.Query("owner")
+	if owner == "" {
+		return "", true
+	}
+	if err := auth.ValidateOwner(owner); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid owner query parameter: " + err.Error()})
+		return "", false
+	}
+	return owner, true
+}
+
 // UpsertAPIKey handles PUT /admin/api-keys/:id.
 // Adds or updates a single key entry. The :id URL parameter sets the entry ID;
-// field validation is delegated to the registry.
+// field validation is delegated to the registry. ?owner=, if given, must be
+// the body's owner.
 func (h *Handlers) UpsertAPIKey(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
@@ -410,6 +455,14 @@ func (h *Handlers) UpsertAPIKey(c *gin.Context) {
 	}
 	if req.Version == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "version is required"})
+		return
+	}
+	owner, ok := queryOwner(c)
+	if !ok {
+		return
+	}
+	if owner != "" && owner != req.Owner {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("owner query parameter %q differs from the body's owner %q", owner, req.Owner)})
 		return
 	}
 	entry, err := apiKeyEntryRequest{
@@ -438,7 +491,7 @@ func (h *Handlers) UpsertAPIKey(c *gin.Context) {
 		return
 	}
 	if err := h.keyRegistry.Upsert(req.Version, entry); err != nil {
-		h.writeRegistryError(c, err)
+		h.writeRegistryError(c, entry.Owner, err)
 		return
 	}
 	log.Infof("API key %q upserted via PUT /admin/api-keys/%s", entry.ID, entry.ID)
@@ -446,7 +499,10 @@ func (h *Handlers) UpsertAPIKey(c *gin.Context) {
 }
 
 // DeleteAPIKey handles DELETE /admin/api-keys/:id.
-// Revokes a key by ID. Idempotent — 200 even if key doesn't exist.
+// Revokes a key by ID. Idempotent — 200 even if key doesn't exist. A
+// multi-tenant router (per-owner versions) requires ?owner=: the version is
+// checked against that owner's and a key registered to another owner is
+// refused (409). A single-tenant router ignores ?owner= (see the rule above).
 func (h *Handlers) DeleteAPIKey(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
@@ -462,8 +518,21 @@ func (h *Handlers) DeleteAPIKey(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "key id must not be empty"})
 		return
 	}
-	if err := h.keyRegistry.Delete(version, keyID); err != nil {
-		h.writeRegistryError(c, err)
+	var owner string
+	var err error
+	if h.keyRegistry.PerOwnerVersions() {
+		var ok bool
+		if owner, ok = queryOwner(c); !ok {
+			return
+		}
+	}
+	if owner != "" {
+		err = h.keyRegistry.DeleteOwned(version, owner, keyID)
+	} else {
+		err = h.keyRegistry.Delete(version, keyID) // ErrOwnerRequired (400) with per-owner versions
+	}
+	if err != nil {
+		h.writeRegistryError(c, owner, err)
 		return
 	}
 	log.Infof("API key %q deleted via DELETE /admin/api-keys/%s", keyID, keyID)
@@ -474,6 +543,9 @@ func (h *Handlers) DeleteAPIKey(c *gin.Context) {
 // Atomically replaces the entire key registry. A version below the current
 // one is rejected with 409 (stale), like the single-key endpoints.
 // Body is capped at 16 MB to allow fleet-wide snapshots (~50k keys at 300 B each).
+// With ?owner= only that owner's keys are replaced, against that owner's
+// version; every key in the body must belong to it. A multi-tenant router
+// (per-owner versions) refuses a replace without an owner.
 func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
@@ -489,6 +561,21 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "version is required"})
 		return
 	}
+	// The owner rule is checked before the entries: a request refused for
+	// its owner is not a push with an invalid entry (no rejection warning,
+	// no hivenet_api_key_push_rejected_total).
+	owner, ok := queryOwner(c)
+	if !ok {
+		return
+	}
+	switch perOwner := h.keyRegistry.PerOwnerVersions(); {
+	case perOwner && owner == "":
+		c.JSON(http.StatusBadRequest, gin.H{"error": auth.ErrOwnerRequired.Error()})
+		return
+	case !perOwner && owner != "":
+		c.JSON(http.StatusBadRequest, gin.H{"error": "owner query parameter: a replace for one owner needs a multi-tenant router (per-owner versions); without it the replace covers the whole registry"})
+		return
+	}
 	entries := make([]auth.DynamicKeyEntry, 0, len(req.Keys))
 	for i, k := range req.Keys {
 		entry, err := k.toEntry()
@@ -502,15 +589,28 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		}
 		entries = append(entries, entry)
 	}
-	if err := h.keyRegistry.ReplaceAll(req.Version, entries); err != nil {
+	var err error
+	if owner != "" {
+		err = h.keyRegistry.ReplaceOwner(req.Version, owner, entries)
+	} else {
+		err = h.keyRegistry.ReplaceAll(req.Version, entries)
+	}
+	if err != nil {
 		// What every entry passes on its own but the set fails (one key_hash
-		// or ID twice) is refused here, like an invalid entry; a stale
-		// version (409) or a save that failed (503) is not a refused push.
-		if !errors.Is(err, auth.ErrStaleVersion) && !errors.Is(err, auth.ErrNotDurable) {
+		// or ID twice, an entry of another owner than ?owner=) is refused
+		// here, like an invalid entry; a stale version (409), a key
+		// registered to another owner (409), a missing owner (400) or a save
+		// that failed (503) is not a refused push.
+		if !errors.Is(err, auth.ErrStaleVersion) && !errors.Is(err, auth.ErrNotDurable) && !errors.Is(err, auth.ErrOwnerMismatch) && !errors.Is(err, auth.ErrOwnerRequired) {
 			h.rejectKeyPush(c, "replace", "", err)
 			return
 		}
-		h.writeRegistryError(c, err) // 503 not durable, 409 stale
+		h.writeRegistryError(c, owner, err) // 503 not durable, 409 stale or another owner's key
+		return
+	}
+	if owner != "" {
+		log.Infof("API keys of owner %q replaced via POST /admin/api-keys/replace (%d keys)", owner, len(entries))
+		c.JSON(http.StatusOK, gin.H{"ok": true, "count": len(entries)})
 		return
 	}
 	log.Infof("API key registry replaced via POST /admin/api-keys/replace (%d keys)", len(entries))
@@ -553,21 +653,101 @@ func (h *Handlers) GetAPIKey(c *gin.Context) {
 // state: restored (warm-started from the key store at startup), confirmed
 // (the upstream key-sync service has sent a full replace since startup) and
 // dirty (the key store lags memory). A drift check upstream compares version
-// against its own revision and re-pushes when they differ.
+// against its own revision and re-pushes when they differ. With ?owner= the
+// version and count are that owner's; a multi-tenant router (per_owner: true)
+// has no registry-wide version, so the drift check asks per owner.
 func (h *Handlers) GetAPIKeyVersion(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
 		return
 	}
+	owner, ok := queryOwner(c)
+	if !ok {
+		return
+	}
 	ver, count := h.keyRegistry.Version()
+	perOwner := h.keyRegistry.PerOwnerVersions()
 	st := h.keyRegistry.KeyStoreStatus()
-	c.JSON(http.StatusOK, gin.H{
+	confirmed := st.Confirmed
+	if owner != "" {
+		ver, count = h.keyRegistry.VersionOf(owner)
+		if perOwner {
+			confirmed = h.keyRegistry.OwnerConfirmed(owner)
+		}
+	} else if perOwner {
+		ver = "" // no registry-wide version: ask per owner
+	}
+	out := gin.H{
 		"version":    ver,
 		"count":      count,
+		"per_owner":  perOwner,
 		"persistent": st.Persistent,
 		"degraded":   st.Degraded,
 		"restored":   st.Restored,
-		"confirmed":  st.Confirmed,
+		"confirmed":  confirmed,
 		"dirty":      st.Dirty,
-	})
+	}
+	if perOwner && owner == "" {
+		out["unconfirmed_owners"] = st.UnconfirmedOwners
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+// reconcileOwnersRequest is the body of POST /admin/api-keys/owners.
+type reconcileOwnersRequest struct {
+	// Owners is the complete list of live owners upstream.
+	Owners []string `json:"owners"`
+	// AllowEmpty lets an empty list through (it removes every owner's keys).
+	AllowEmpty bool `json:"allow_empty"`
+}
+
+// removedOwner is one owner a reconcile removed, with its key count.
+type removedOwner struct {
+	Owner string `json:"owner"`
+	Keys  int    `json:"keys"`
+}
+
+// ReconcileAPIKeyOwners handles POST /admin/api-keys/owners (multi-tenant
+// routers): the body lists every live owner upstream; the keys, version and
+// confirmation state of every other owner are removed. The upstream key-sync
+// service calls it after each full sync cycle, so an owner it no longer
+// replaces (deleted upstream, a lost delete) does not keep its keys forever.
+// 400 on a single-tenant router, for an invalid owner, and for an empty list
+// without "allow_empty": true; 503 when applied but not persisted.
+func (h *Handlers) ReconcileAPIKeyOwners(c *gin.Context) {
+	if h.keyRegistry == nil {
+		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
+		return
+	}
+	if !h.keyRegistry.PerOwnerVersions() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "reconciling owners needs a multi-tenant router (per-owner versions); on a single-tenant router the full replace removes keys no longer sent"})
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<20)
+	var req reconcileOwnersRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body: " + err.Error()})
+		return
+	}
+	removed, err := h.keyRegistry.ReconcileOwners(req.Owners, req.AllowEmpty)
+	if err != nil && !errors.Is(err, auth.ErrNotDurable) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	list := make([]removedOwner, 0, len(removed))
+	total := 0
+	for o, n := range removed {
+		list = append(list, removedOwner{Owner: o, Keys: n})
+		total += n
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Owner < list[j].Owner })
+	for _, r := range list {
+		log.Warnf("API keys of owner %q removed via POST /admin/api-keys/owners: not in the live owner list (%d keys)", r.Owner, r.Keys)
+	}
+	if err != nil {
+		writeNotDurable(c, err)
+		return
+	}
+	log.Infof("API key owners reconciled via POST /admin/api-keys/owners (%d live, %d removed, %d keys removed)", len(req.Owners), len(list), total)
+	c.JSON(http.StatusOK, gin.H{"ok": true, "removed_owners": list, "removed_keys": total})
 }

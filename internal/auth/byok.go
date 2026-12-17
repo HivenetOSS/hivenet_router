@@ -58,10 +58,12 @@ func looksLikePreview(v string) bool {
 // keepStoredCredential gives e the credential stored for its key when e's
 // external fallback names the same provider and leaves api_key out, or sends
 // back the preview a read returned: a read-modify-write of a key keeps its
-// provider credential, which reads never show.
+// provider credential, which reads never show. Only a stored entry of the
+// same owner hands its credential over: a key ID re-created under another
+// owner must never inherit the previous owner's provider account.
 func keepStoredCredential(e *DynamicKeyEntry, stored *DynamicKeyEntry) {
 	fb := e.ExternalFallback
-	if fb == nil || stored == nil || stored.ExternalFallback == nil {
+	if fb == nil || stored == nil || stored.ExternalFallback == nil || stored.Owner != e.Owner {
 		return
 	}
 	old := stored.ExternalFallback
