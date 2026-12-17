@@ -114,7 +114,9 @@ var (
 	// auditOpened reports whether the audit logger exists yet.
 	auditOpened atomic.Bool
 	// auditRouterID names this router on every audit line (SetAuditRouterID).
-	auditRouterID string
+	// It is an atomic.Value because Router.New writes it while the request
+	// goroutines of an earlier router may still read it.
+	auditRouterID atomic.Value // string
 )
 
 // auditLogger returns the audit logger, opening the file on first use.
@@ -138,7 +140,7 @@ func OpenAuditLog() error {
 // SetAuditRouterID names this router (--router-id) on every audit line, so
 // the lines of several routers writing to one log can be told apart. Call
 // before serving.
-func SetAuditRouterID(id string) { auditRouterID = id }
+func SetAuditRouterID(id string) { auditRouterID.Store(id) }
 
 func newAuditLogger() *zap.Logger {
 	cfg := zap.NewProductionEncoderConfig()
@@ -342,8 +344,8 @@ func AuditMiddleware() gin.HandlerFunc {
 				zap.String("source_ip", c.ClientIP()),
 				zap.Time("ts", start.In(cetLocation)),
 			}
-			if auditRouterID != "" {
-				fields = append(fields, zap.String("router_id", auditRouterID))
+			if id, _ := auditRouterID.Load().(string); id != "" {
+				fields = append(fields, zap.String("router_id", id))
 			}
 			// Inference requests only: what was asked for, and whether the
 			// token counts are the backend's or the router's estimate.
