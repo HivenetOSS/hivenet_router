@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -251,6 +252,22 @@ type Config struct {
 	// Env: HIVENET_ROUTER_ADVERTISE_GRPC_ADDR  Flag: --advertise-grpc-addr
 	AdvertiseGRPCAddr string
 
+	// StorageIsolation selects where the on-disk BadgerDB instances (history,
+	// quota counters, dynamic key store) run:
+	//   - "process" (default): in a helper child process of the router, so a
+	//     hung or frozen volume makes the stores unavailable but cannot stall
+	//     the router itself (BadgerDB writes through memory-mapped files, and a
+	//     blocked page fault would otherwise stop the whole Go runtime,
+	//     including the liveness endpoint).
+	//   - "inline": inside the router process, as before this option existed.
+	// Flag: --storage-isolation   Env: HIVENET_ROUTER_STORAGE_ISOLATION
+	StorageIsolation string
+
+	// StorageCallTimeout bounds each call to a storage helper before the store
+	// is reported unavailable (process isolation only). Default 3s.
+	// Env: HIVENET_ROUTER_STORAGE_CALL_TIMEOUT
+	StorageCallTimeout time.Duration
+
 	// KeyStoreBackend selects the persistence backend for the dynamic API key
 	// registry (dynamic auth mode only; static keys live in auth.yaml).
 	//   "memory" (default) — the registry is RAM-only; state is lost on
@@ -402,6 +419,8 @@ func DefaultConfig() *Config {
 		QueueSize:                    100,
 		MaxConcurrentForwards:        50,
 		DiskDBPath:                   "./badger_disk",
+		StorageIsolation:             "inline", // LoadFromEnv (the router binary) switches this to "process"
+		StorageCallTimeout:           3 * time.Second,
 		KeyStoreBackend:              "memory",
 		KeyStorePath:                 "./badger_keystore",
 		KeyStoreMaxAge:               15 * time.Minute,
@@ -439,6 +458,12 @@ func DefaultConfig() *Config {
 // This allows runtime customization without code changes.
 func LoadFromEnv() *Config {
 	cfg := DefaultConfig()
+	// The router binary isolates its on-disk databases in a helper process by
+	// default. DefaultConfig stays "inline" so tests and library users, whose
+	// executable is not the router, never try to re-execute themselves.
+	if runtime.GOOS != "windows" { // process isolation passes descriptors 3 and 4 to the helper
+		cfg.StorageIsolation = "process"
+	}
 
 	if v := os.Getenv("HIVENET_ROUTER_HTTP_PORT"); v != "" {
 		cfg.HTTPPort = v
@@ -662,6 +687,26 @@ func LoadFromEnv() *Config {
 	}
 	if v := os.Getenv("HIVENET_ROUTER_KEY_STORE"); v != "" {
 		cfg.KeyStoreBackend = v
+	}
+	// Strict, like the key-store values: a typo must stop startup, not
+	// silently fall back to a different isolation mode.
+	if v := os.Getenv("HIVENET_ROUTER_STORAGE_ISOLATION"); v != "" {
+		if v != "process" && v != "inline" {
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("HIVENET_ROUTER_STORAGE_ISOLATION=%q: must be \"process\" or \"inline\"", v))
+		} else {
+			cfg.StorageIsolation = v
+		}
+	}
+	if v := os.Getenv("HIVENET_ROUTER_STORAGE_CALL_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(v)
+		switch {
+		case err != nil:
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("HIVENET_ROUTER_STORAGE_CALL_TIMEOUT=%q: %w", v, err))
+		case d <= 0:
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("HIVENET_ROUTER_STORAGE_CALL_TIMEOUT=%q: must be > 0", v))
+		default:
+			cfg.StorageCallTimeout = d
+		}
 	}
 	if v := os.Getenv("HIVENET_ROUTER_KEY_STORE_PATH"); v != "" {
 		cfg.KeyStorePath = v

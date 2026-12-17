@@ -498,6 +498,26 @@ An unparsable boolean value stops startup.
 | `--key-store-secret-file` | `HIVENET_ROUTER_KEY_STORE_SECRET` | — | Router-only secret for the key store's record MACs; required with `badger`, at least 32 bytes, different from the JWT secret |
 | `--key-store-max-age` | `HIVENET_ROUTER_KEY_STORE_MAX_AGE` | `15m` | Discard a persisted key registry whose last write or last key-sync confirmation is older than this; `0` disables the bound; invalid values stop startup |
 | `--reset-key-store` | `HIVENET_ROUTER_RESET_KEY_STORE` | `false` | Delete the key-store directory before startup |
+| `--storage-isolation` | `HIVENET_ROUTER_STORAGE_ISOLATION` | `process` | Where the on-disk databases run: `process` (in a helper child process of the router) or `inline` (inside the router process); anything else stops startup |
+| — | `HIVENET_ROUTER_STORAGE_CALL_TIMEOUT` | `3s` | How long a call to the storage helper may take before the store is reported unavailable (`process` only); must be greater than `0` |
+
+### Storage isolation
+
+BadgerDB writes through memory-mapped files. When the volume under a router freezes or hangs (for example during a storage-system recovery), a write to those files blocks inside the kernel, and the Go runtime of the process doing it stops: every goroutine halts, including the HTTP server that answers `/health`, so a liveness probe fails and the container is restarted.
+
+With `--storage-isolation=process` (the default) the router starts one helper child process per on-disk database, from the same binary, and talks to it over a pipe. A frozen volume then blocks only the helper:
+
+- the router keeps serving and keeps answering `/health`
+- calls to a stalled store fail fast with an unavailable error instead of waiting; once the cooldown ends one call is let through as a probe, and the others keep failing fast until it answers
+- reads of data the helper already holds in memory can keep working while writes are blocked, but this is not guaranteed: if the stall also stops the helper itself, or too many requests are stuck in it, every call fails until it recovers
+- `GET /admin/storage` reports `disk_db.state` as `up`, `degraded`, `down`, `closed`, or `inline`
+- the stores recover by themselves once the volume thaws, and a helper that exits is restarted
+- writes run in the order they were sent, so a write the router gave up on and that is applied after the thaw can never replace a newer one
+- on shutdown the router closes each helper within its termination budget and kills one that does not exit (the helpers ignore `SIGTERM`, `SIGINT` and `SIGHUP`: they end when the router closes them)
+
+The helper inherits only the variables a Go process needs (`PATH`, `TMPDIR`, `TZ`, `LANG`, `LC_ALL`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS`, `GODEBUG`, `GOTRACEBACK`), never the router's secrets. Calls to a helper time out after `HIVENET_ROUTER_STORAGE_CALL_TIMEOUT`; the dynamic key store, which writes the whole registry at once, uses at least 10 seconds. Garbage collection and bulk deletes have a longer fixed timeout and never open the failure circuit. Process isolation is not available on Windows, where the default is `inline`.
+
+`inline` keeps the previous behaviour (the databases run inside the router process) and exists as a fallback. The helper uses the router's memory and CPU limits, and the data on disk is unchanged between the two modes.
 
 The persistent database can contain:
 
@@ -793,6 +813,7 @@ The complete current router flag set is:
 | `--key-store-secret-file` | `HIVENET_ROUTER_KEY_STORE_SECRET` | Empty (required with `badger`) |
 | `--key-store-max-age` | `HIVENET_ROUTER_KEY_STORE_MAX_AGE` | `15m` |
 | `--reset-key-store` | `HIVENET_ROUTER_RESET_KEY_STORE` | `false` |
+| `--storage-isolation` | `HIVENET_ROUTER_STORAGE_ISOLATION` | `process` |
 | `--multi-tenant` | `HIVENET_ROUTER_MULTI_TENANT` | `false` |
 | `--require-model-allowlist` | `HIVENET_ROUTER_REQUIRE_MODEL_ALLOWLIST` | `false` |
 | `--hide-agent-identity` | `HIVENET_ROUTER_HIDE_AGENT_IDENTITY` | `false` |

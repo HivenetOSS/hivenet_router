@@ -5,6 +5,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
+	"hivenet_router/internal/diskkv"
 )
 
 const internalTestSecret = "internal-test-jwt-secret-0123456789abcdef"
@@ -34,8 +35,23 @@ func openTestStore(t testing.TB, dir string) *BadgerKeyStore {
 
 func rawSet(t testing.TB, ks *BadgerKeyStore, key, val []byte) {
 	t.Helper()
-	if err := ks.db.Update(func(txn *badger.Txn) error { return txn.Set(key, val) }); err != nil {
+	if err := ks.kv.Apply(context.Background(), []diskkv.Op{{Key: key, Value: val}}, true); err != nil {
 		t.Fatalf("raw set: %v", err)
+	}
+}
+
+func dropAll(t testing.TB, ks *BadgerKeyStore) {
+	t.Helper()
+	all, err := ks.kv.Scan(context.Background(), nil, true)
+	if err != nil {
+		t.Fatalf("dropAll scan: %v", err)
+	}
+	ops := make([]diskkv.Op, 0, len(all))
+	for _, rec := range all {
+		ops = append(ops, diskkv.Op{Key: rec.Key, Delete: true})
+	}
+	if err := ks.kv.Apply(context.Background(), ops, false); err != nil {
+		t.Fatalf("dropAll: %v", err)
 	}
 }
 
@@ -54,20 +70,15 @@ func liveIDs(t testing.TB, snap *PersistedRegistry) (ok []string, bad []string) 
 func countPrefix(t testing.TB, ks *BadgerKeyStore, prefix string) int {
 	t.Helper()
 	n := 0
-	_ = ks.db.View(func(txn *badger.Txn) error {
-		it := txn.NewIterator(badger.IteratorOptions{Prefix: []byte(prefix)})
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			n++
-		}
-		return nil
-	})
+	if c, err := ks.kv.Count(context.Background(), []byte(prefix)); err == nil {
+		n = int(c)
+	}
 	return n
 }
 
 func TestBadgerKeyStore_SyncWritesEnabled(t *testing.T) {
 	ks := openTestStore(t, t.TempDir())
-	if !ks.db.Opts().SyncWrites {
+	if l, ok := ks.kv.(*diskkv.Local); !ok || !l.SyncWrites() {
 		t.Fatal("the key store must fsync every write (SyncWrites)")
 	}
 }
@@ -127,14 +138,7 @@ func TestBadgerKeyStore_IntegrityPerRecord(t *testing.T) {
 	rawSet(t, ks, recordKey(gen, "evil"), append(make([]byte, sha256.Size), payload...))
 	// 2. Valid record for "a" copied under id "copy".
 	var aVal []byte
-	_ = ks.db.View(func(txn *badger.Txn) error {
-		it, err := txn.Get(recordKey(gen, "a"))
-		if err != nil {
-			return err
-		}
-		aVal, err = it.ValueCopy(nil)
-		return err
-	})
+	aVal, _ = ks.kv.Get(context.Background(), recordKey(gen, "a"))
 	rawSet(t, ks, recordKey(gen, "copy"), aVal)
 	// 3. Record "b" with one payload byte flipped.
 	_, bVal, _ := ks.sealEntry(gen, ksEntry("b"))
@@ -277,7 +281,7 @@ func FuzzBadgerKeyStoreLoad(f *testing.F) {
 
 	ks := openTestStore(f, f.TempDir())
 	f.Fuzz(func(t *testing.T, metaPayload, recordVal []byte, sealMeta bool) {
-		_ = ks.db.DropAll()
+		dropAll(t, ks)
 		ks.gen = 0
 		metaVal := metaPayload
 		if sealMeta {
@@ -345,17 +349,12 @@ func TestBadgerKeyStore_ExternalFallbackSealed(t *testing.T) {
 	if err := ks.ReplaceAll("v1", []DynamicKeyEntry{e}, now, now); err != nil {
 		t.Fatalf("ReplaceAll: %v", err)
 	}
-	_ = ks.db.View(func(txn *badger.Txn) error {
-		it := txn.NewIterator(badger.DefaultIteratorOptions)
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			v, _ := it.Item().ValueCopy(nil)
-			if bytes.Contains(v, []byte("secret-0123456789")) {
-				t.Errorf("credential stored in clear under %q", it.Item().Key())
-			}
+	all, _ := ks.kv.Scan(context.Background(), nil, false)
+	for _, rec := range all {
+		if bytes.Contains(rec.Value, []byte("secret-0123456789")) {
+			t.Errorf("credential stored in clear under %q", rec.Key)
 		}
-		return nil
-	})
+	}
 	snap, err := ks.Load()
 	if err != nil || len(snap.Keys) != 1 || snap.Keys[0].Err != nil {
 		t.Fatalf("Load: %v %+v", err, snap)

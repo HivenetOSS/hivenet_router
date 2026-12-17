@@ -27,6 +27,7 @@ import (
 	"hivenet_router/internal/billing"
 	"hivenet_router/internal/cachesalt"
 	"hivenet_router/internal/config"
+	"hivenet_router/internal/diskkv"
 	"hivenet_router/internal/domain"
 	boundedlog "hivenet_router/internal/logging"
 	"hivenet_router/internal/metrics"
@@ -286,7 +287,11 @@ func wireKeyStore(cfg *config.Config, keyRegistry *auth.DynamicKeyProvider, admi
 				return degrade(fmt.Errorf("key store: reset: %w", err))
 			}
 		}
-		ks, err := auth.OpenBadgerKeyStore(cfg.KeyStorePath, []byte(cfg.KeyStoreSecret))
+		ks, err := auth.OpenBadgerKeyStoreVia(cfg.KeyStorePath, []byte(cfg.KeyStoreSecret), func(path string) (diskkv.Store, error) {
+			// Key-store writes are whole-registry batches with synchronous
+			// writes; give them more room than a counter update.
+			return openDiskStore(cfg, "keystore", path, true, max(cfg.StorageCallTimeout, 10*time.Second))
+		})
 		if err != nil {
 			return degrade(err)
 		}
@@ -412,8 +417,13 @@ func New(cfg *config.Config) (*Router, error) {
 	}
 
 	diskTTL := time.Duration(cfg.DiskDBTTLDays) * 24 * time.Hour
-	store, err := storage.NewBadgerStorage(cfg.DiskDBPath, diskTTL)
+	disk, err := openDiskStore(cfg, "disk", cfg.DiskDBPath, false, cfg.StorageCallTimeout)
 	if err != nil {
+		return nil, fmt.Errorf("failed to initialize storage: %w", err)
+	}
+	store, err := storage.NewBadgerStorageWithDisk(disk, diskTTL)
+	if err != nil {
+		disk.Close() //nolint:errcheck
 		return nil, fmt.Errorf("failed to initialize storage: %w", err)
 	}
 

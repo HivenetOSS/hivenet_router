@@ -30,6 +30,7 @@ import (
 
 	"hivenet_router/internal/api"
 	"hivenet_router/internal/config"
+	"hivenet_router/internal/diskkv"
 	"hivenet_router/internal/logger"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/router"
@@ -39,6 +40,13 @@ import (
 var log = logging.Logger("router")
 
 func main() {
+	// The router re-executes itself as the storage helper that hosts the
+	// on-disk BadgerDB instances (see internal/diskkv). It must start before
+	// anything else: no logging, no flag parsing, no listeners.
+	if len(os.Args) > 1 && os.Args[1] == diskkv.HelperCommand {
+		os.Exit(diskkv.RunHelper(os.Args[2:]))
+	}
+
 	// Handle "keygen" subcommand before any other setup.
 	if len(os.Args) > 1 && os.Args[1] == "keygen" {
 		runKeygen(os.Args[2:])
@@ -70,6 +78,7 @@ func main() {
 	heartbeatInterval := flag.Duration("heartbeat-interval", cfg.HeartbeatInterval, "Heartbeat interval")
 	diskDBPath := flag.String("disk-db-path", cfg.DiskDBPath, "Path for persistent BadgerDB (engine history, quota counters)")
 	resetDiskDB := flag.Bool("reset-disk-db", false, "Wipe the persistent disk BadgerDB on startup — engine history and quota counters; the key store (--key-store-path) is not touched (use for testing or schema migrations)")
+	storageIsolation := flag.String("storage-isolation", cfg.StorageIsolation, "Where the on-disk BadgerDB instances run: process (default; in a helper child process, so a frozen volume cannot stall the router) or inline (inside the router process)")
 	keyStoreBackend := flag.String("key-store", cfg.KeyStoreBackend, "Dynamic API key registry persistence: memory (default) or badger (warm-start cache at --key-store-path)")
 	keyStorePath := flag.String("key-store-path", cfg.KeyStorePath, "Directory of the dynamic key-store BadgerDB (separate from --disk-db-path; created with mode 0700)")
 	keyStoreMaxAge := flag.Duration("key-store-max-age", cfg.KeyStoreMaxAge, "Discard a persisted key registry older than this at startup (0 = no limit; only for deployments without an upstream key-sync service)")
@@ -139,6 +148,10 @@ func main() {
 	cfg.HeartbeatInterval = *heartbeatInterval
 	cfg.DiskDBPath = *diskDBPath
 	cfg.ResetDiskDB = *resetDiskDB
+	if *storageIsolation != "process" && *storageIsolation != "inline" {
+		log.Fatalf("--storage-isolation=%q: must be \"process\" or \"inline\"", *storageIsolation)
+	}
+	cfg.StorageIsolation = *storageIsolation
 	cfg.KeyStoreBackend = *keyStoreBackend
 	cfg.KeyStorePath = *keyStorePath
 	cfg.KeyStoreMaxAge = *keyStoreMaxAge
@@ -353,6 +366,7 @@ func main() {
 	log.Infof("  Remove after:        %v", cfg.RemoveAfter)
 	log.Infof("  Heartbeat interval:  %v", cfg.HeartbeatInterval)
 	log.Info("Storage:")
+	log.Infof("  Storage isolation:   %s", cfg.StorageIsolation)
 	log.Infof("  Disk DB path:        %s", cfg.DiskDBPath)
 	if cfg.DiskDBTTLDays == 0 {
 		log.Info("  Disk DB TTL:         disabled")
