@@ -107,8 +107,10 @@ type Agent struct {
 	// engineWindow turns the engine's cumulative counters into figures over
 	// the last EngineWindow (see engine_window.go).
 	engineWindow *engineWindow
-	// prefillCheck logs once whether the engine's prefill speed can be measured.
-	prefillCheck sync.Once
+	// prefillCheckLogged records that the agent has judged whether the
+	// engine's prefill speed can be measured (once, on the first scrape that
+	// carries evidence of completed traffic — see scrapeEngineMetrics).
+	prefillCheckLogged atomic.Bool
 
 	// backendHealthy is the result of the most recent periodic backend health check.
 	// Initialised to true at the start of each session (backend was healthy at registration).
@@ -853,14 +855,35 @@ func (a *Agent) scrapeEngineMetrics(provider MetricsProvider) bool {
 		log.Debugf("engine metrics scrape failed: %v", err)
 		return false
 	}
+	if bm == nil {
+		// (nil, nil) is a valid "no data" scrape — the engine exposes a
+		// metrics endpoint whose body carries no series this agent parses
+		// (see MetricsProvider). Nothing to store: any metrics from an
+		// earlier scrape stay, and the scrape still counts as successful.
+		return true
+	}
+	// Engines that cannot track in-flight work in their own gauges (see
+	// agentInFlightEngine) report the agent's count here, before the window
+	// applies the scrape: busy detection and the policy admission budget then
+	// read a fresh value instead of a gauge that refreshes only when a
+	// request completes.
+	if _, ok := provider.(agentInFlightEngine); ok {
+		n := float64(a.inFlight.Load())
+		bm.RunningRequests = &n
+	}
 	a.engineWindow.apply(bm) // latency figures over the last EngineWindow, not since the engine started
-	a.prefillCheck.Do(func() {
+	// Judge the prefill counters only once the scrape carries evidence of
+	// completed traffic (a decode total or a TTFT histogram): trtllm creates
+	// its prefill histogram only after the first request completes, so a
+	// check on the startup scrape would log "no prefill counters" about an
+	// engine that simply has not served anything yet.
+	if (bm.DecodeTokensTotal != nil || bm.TTFTHistogram != nil) && a.prefillCheckLogged.CompareAndSwap(false, true) {
 		if bm.PrefillComputedTokensTotal == nil || bm.PrefillSecondsTotal == nil {
 			log.Infof("Engine %s exposes no prefill counters: routers cost this agent with their default prefill speed", a.engine.Name())
 		} else {
 			log.Infof("Engine %s exposes prefill counters: routers learn this replica group's prefill speed", a.engine.Name())
 		}
-	})
+	}
 	a.engineMetrics.Store(bm)
 	return true
 }
