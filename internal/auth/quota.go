@@ -1010,8 +1010,11 @@ func (l *InMemoryLimiter) Reset() { l.resetKeeping(nil) }
 
 // resetKeeping is Reset except that the daily buckets named in keep stay where
 // they are (BadgerLimiter keeps the ones it could not persist). A dropped
-// bucket is retired under its lock, so a Flush that picked it up before the
-// drop cannot write its count over what its replacement merges and writes.
+// bucket is retired under its lock BEFORE it leaves the map: a Flush holding it
+// (a slow write keeps b.mu) finishes first, and one that comes later sees
+// `retired` and skips it. Removing it first would let a request create the
+// replacement, merge and flush it while that Flush was still to write the old,
+// lower count over it, losing the charge.
 func (l *InMemoryLimiter) resetKeeping(keep map[string]*dailyBucket) {
 	l.leases.reset()
 	if l.fleet != nil {
@@ -1022,11 +1025,11 @@ func (l *InMemoryLimiter) resetKeeping(keep map[string]*dailyBucket) {
 		if _, kept := keep[k.(string)]; kept {
 			return true
 		}
-		l.dailyBuckets.Delete(k)
 		b := v.(*dailyBucket)
 		b.mu.Lock()
 		b.retired = true
 		b.mu.Unlock()
+		l.dailyBuckets.Delete(k)
 		return true
 	})
 }
