@@ -39,6 +39,13 @@ func writeCert(t *testing.T, dir string, serial int64) (certFile, keyFile string
 // writeCertUntil is writeCert for a certificate that expires at notAfter.
 func writeCertUntil(t *testing.T, dir string, serial int64, notAfter time.Time) (certFile, keyFile string, cert *x509.Certificate) {
 	t.Helper()
+	return writeCertValid(t, dir, serial, notAfter.Add(-48*time.Hour), notAfter)
+}
+
+// writeCertValid is writeCert for a certificate valid from notBefore to
+// notAfter.
+func writeCertValid(t *testing.T, dir string, serial int64, notBefore, notAfter time.Time) (certFile, keyFile string, cert *x509.Certificate) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +53,7 @@ func writeCertUntil(t *testing.T, dir string, serial int64, notAfter time.Time) 
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(serial),
 		Subject:               pkix.Name{CommonName: "router-admin"},
-		NotBefore:             notAfter.Add(-48 * time.Hour),
+		NotBefore:             notBefore,
 		NotAfter:              notAfter,
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
@@ -516,10 +523,9 @@ func TestCertReloader_RefusesBrokenPairAtStart(t *testing.T) {
 }
 
 // TestCertReloader_RefusesExpiredOrOlder: an expired pair refuses the start;
-// on a reload an expired pair, or one that expires before the certificate in
-// use (an older certificate put back), is refused and the certificate in use
-// is kept, and reported once rather than at every read; a newer pair after
-// it is picked up.
+// on a reload an expired pair, or one issued before the certificate in use (an
+// older certificate put back), is refused at every read and the certificate in
+// use is kept; a newer pair after it is picked up, also when it expires sooner.
 func TestCertReloader_RefusesExpiredOrOlder(t *testing.T) {
 	dir := t.TempDir()
 	certFile, keyFile, _ := writeCertUntil(t, dir, 1, time.Now().Add(-time.Minute))
@@ -551,13 +557,22 @@ func TestCertReloader_RefusesExpiredOrOlder(t *testing.T) {
 		if serving().Cmp(current.SerialNumber) != 0 || !r.NotAfter().Equal(current.NotAfter) {
 			t.Fatalf("%s: the certificate in use must be kept", tc.name)
 		}
-		if changed, err := r.Reload(); changed || err != nil {
-			t.Fatalf("%s, read again unchanged: changed=%v err=%v, want reported once", tc.name, changed, err)
+		if changed, err := r.Reload(); changed || err == nil {
+			t.Fatalf("%s, read again unchanged: changed=%v err=%v, want refused again", tc.name, changed, err)
 		}
 	}
 	_, _, newer := writeCert(t, dir, 20)
 	if changed, err := r.Reload(); !changed || err != nil || serving().Cmp(newer.SerialNumber) != 0 {
 		t.Fatalf("a newer pair after a refused one: changed=%v err=%v", changed, err)
+	}
+
+	// Issued later but expiring sooner: a rotation to a shorter-lived one.
+	_, _, shorter := writeCertValid(t, dir, 30, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
+	if !shorter.NotBefore.After(newer.NotBefore) || !shorter.NotAfter.Before(newer.NotAfter) {
+		t.Fatal("the test certificate must be issued later and expire sooner")
+	}
+	if changed, err := r.Reload(); !changed || err != nil || serving().Cmp(shorter.SerialNumber) != 0 {
+		t.Fatalf("a shorter-lived certificate issued later: changed=%v err=%v, want served", changed, err)
 	}
 }
 

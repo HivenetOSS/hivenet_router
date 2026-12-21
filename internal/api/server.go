@@ -131,6 +131,10 @@ type Server struct {
 	adminCerts  *CertReloader
 	stopReload  chan struct{}
 	stopOnce    sync.Once
+	// adminDown is set when the admin listener stops while the router runs:
+	// /ready then answers 503, since key pushes and revocations no longer
+	// reach this router.
+	adminDown *atomic.Bool
 
 	// httpLn and adminLn are the bound listeners (Listen), nil before.
 	lnMu            sync.Mutex
@@ -171,6 +175,7 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	// cannot keep up and the router is rejecting audited requests, so a load
 	// balancer can stop sending traffic to this replica. It is registered
 	// before the middleware, like /health, so it is neither gated nor audited.
+	adminDown := &atomic.Bool{}
 	engine.GET("/ready", func(c *gin.Context) {
 		if draining.Load() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "shutting down"})
@@ -178,6 +183,10 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 		}
 		if !AuditReady() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "audit log unavailable"})
+			return
+		}
+		if adminDown.Load() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "admin API unavailable"})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "ready"})
@@ -241,6 +250,7 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 		// does not cut a long request body or a streamed response.
 		httpServer: &http.Server{Addr: port, Handler: engine, ReadHeaderTimeout: readHeaderTimeout},
 		inflight:   inflight,
+		adminDown:  adminDown,
 	}
 
 	// Register all HTTP routes/endpoints (Keep routing logic separate from startup).
@@ -633,7 +643,8 @@ func (s *Server) serveAdmin(ln net.Listener) {
 		err = s.adminServer.Serve(ln)
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Errorf("admin API server error: %v", err)
+		s.adminDown.Store(true)
+		log.Errorf("admin API server error: %v; reporting not ready", err)
 	}
 }
 

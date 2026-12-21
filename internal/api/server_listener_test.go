@@ -4,8 +4,11 @@
 package api
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"hivenet_router/internal/metrics"
 )
@@ -28,6 +31,53 @@ func TestServerTimeouts(t *testing.T) {
 	}
 	if srv.adminServer.IdleTimeout != adminIdleTimeout {
 		t.Errorf("admin: IdleTimeout %v, want %v", srv.adminServer.IdleTimeout, adminIdleTimeout)
+	}
+}
+
+// TestReady_AdminListenerDown: a router whose admin listener stops while it
+// runs reports not ready; a graceful shutdown of it does not count.
+func TestReady_AdminListenerDown(t *testing.T) {
+	ready := func(srv *Server) int {
+		w := httptest.NewRecorder()
+		srv.httpServer.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ready", nil))
+		return w.Code
+	}
+	start := func() *Server {
+		srv := NewServer(&Handlers{}, "127.0.0.1:0", nil, nil, nil, metrics.NewRouterMetrics(), nil, 0)
+		t.Cleanup(srv.Close)
+		srv.SetAdminListener("127.0.0.1:0", nil)
+		if err := srv.Listen(); err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+
+	srv := start()
+	done := make(chan struct{})
+	go func() { srv.serveAdmin(srv.adminLn); close(done) }()
+	if got := ready(srv); got != http.StatusOK {
+		t.Fatalf("/ready with the admin listener up = %d, want 200", got)
+	}
+	_ = srv.adminLn.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveAdmin did not return")
+	}
+	if got := ready(srv); got != http.StatusServiceUnavailable {
+		t.Fatalf("/ready with the admin listener down = %d, want 503", got)
+	}
+	_ = srv.httpLn.Close()
+
+	srv = start()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	srv.serveAdmin(srv.adminLn)
+	if srv.adminDown.Load() {
+		t.Fatal("a graceful shutdown must not count as a failure")
 	}
 }
 

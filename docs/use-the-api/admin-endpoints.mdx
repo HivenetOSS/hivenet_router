@@ -164,6 +164,7 @@ It returns HTTP `503` in two cases:
 | --- | --- |
 | The process received `SIGTERM` | `{"status": "unready", "reason": "shutting down"}` |
 | The audit log cannot keep up, so the router is rejecting requests | `{"status": "unready", "reason": "audit log unavailable"}` |
+| The admin listener (`--admin-addr`) stopped while the router was running | `{"status": "unready", "reason": "admin API unavailable"}` |
 
 For the audit threshold, the recommended probe, `preStop` and `terminationGracePeriodSeconds` settings, and the metrics to alert on, see [Delivery guarantees](/observability/audit-logging#delivery-guarantees).
 

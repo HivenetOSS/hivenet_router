@@ -275,12 +275,14 @@ Both ports are bound before the router starts serving: when either cannot be bou
 
 The admin listener closes a connection that has not sent its request headers (and, with TLS, finished its handshake) within 10 seconds, and an idle keep-alive connection after 120 seconds. It sets no read or write timeout, so `/admin/registration-stream` stays open. The HTTP API port applies the same 10-second limit to request headers.
 
+If the admin listener stops while the router is running, [`/ready`](/use-the-api/admin-endpoints) answers `503` with the reason `admin API unavailable`, so a load balancer takes the router out: it would no longer receive key pushes and revocations.
+
 To probe the admin listener, call `GET /admin/health` on it with the admin key, or use a TCP check on the port: it answers no unauthenticated path.
 
 With `--admin-tls-cert-file` and `--admin-tls-key-file` the admin listener serves **HTTPS** (TLS 1.2 minimum; plain HTTP is refused), so the admin key never crosses the network in clear when a service calls the router directly, without a TLS-terminating proxy in between.
 
 - The router re-reads both files every minute and switches to a renewed certificate without a restart, which suits short-lived certificates such as those cert-manager writes into a Kubernetes Secret volume.
-- A pair that fails to load at a later read (a key that does not match, a corrupt file), has expired, or expires before the certificate in use (an older certificate put back) is logged once and the certificate in use is kept. A certificate and key that do not match are read a second time first, so a renewal caught between its two writes is not reported.
+- A pair that fails to load at a later read (a key that does not match, a corrupt file), has expired, or was issued before the certificate in use (an older certificate put back) is logged at every read until it is replaced, and the certificate in use is kept. A certificate issued later is picked up even when it expires sooner, for example when moving to a shorter-lived one. A certificate and key that do not match are read a second time first, so a renewal caught between its two writes is not reported.
 - At startup a pair that does not load, or has expired, refuses the start.
 - The router logs a warning, and starts, when the key file is readable by its group or by others: give it mode `0400` or `0600` (for a Kubernetes Secret volume, `defaultMode: 0400`).
 - The expiry of the certificate in use is exported as [`hivenet_admin_tls_cert_expiry_timestamp_seconds`](/observability/prometheus-metrics#admin-listener-certificate): alert on it to catch a renewal that is not picked up.

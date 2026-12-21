@@ -22,8 +22,8 @@ const CertReloadInterval = time.Minute
 
 // CertReloader serves a TLS certificate from a PEM certificate and key file
 // and picks up a renewed pair without a restart. A pair that fails to load,
-// has expired, or expires before the certificate in use is logged and the
-// certificate in use is kept.
+// has expired, or was issued before the certificate in use is logged at every
+// read until it is replaced, and the certificate in use is kept.
 type CertReloader struct {
 	certFile, keyFile string
 
@@ -32,9 +32,6 @@ type CertReloader struct {
 	certPEM  []byte
 	keyPEM   []byte
 	notAfter time.Time
-	// refusedCert and refusedKey are the last pair refused for its expiry,
-	// so an unchanged refused pair is not parsed and reported every minute.
-	refusedCert, refusedKey []byte
 }
 
 // NewCertReloader loads the pair once: an unreadable, invalid or expired
@@ -70,20 +67,19 @@ func (r *CertReloader) readPair() (certPEM, keyPEM []byte, cert tls.Certificate,
 	}
 }
 
-// unchanged reports whether the pair is the one in use or the last one
-// refused for its expiry.
+// unchanged reports whether the pair is the one in use.
 func (r *CertReloader) unchanged(certPEM, keyPEM []byte) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return (bytes.Equal(certPEM, r.certPEM) && bytes.Equal(keyPEM, r.keyPEM)) ||
-		(bytes.Equal(certPEM, r.refusedCert) && bytes.Equal(keyPEM, r.refusedKey))
+	return bytes.Equal(certPEM, r.certPEM) && bytes.Equal(keyPEM, r.keyPEM)
 }
 
 // Reload re-reads both files and swaps the certificate when they changed.
 // It reports whether a new certificate was loaded. On error the certificate
 // in use (if any) is kept: a pair that does not load, one that has expired,
-// and one that expires before the certificate in use (an older certificate
-// put back by mistake) are refused.
+// and one issued before the certificate in use (an older certificate put back
+// by mistake) are refused. The issue date decides, not the expiry: a rotation
+// to a shorter-lived certificate must be picked up.
 func (r *CertReloader) Reload() (bool, error) {
 	certPEM, keyPEM, cert, err := r.readPair()
 	if err != nil {
@@ -101,15 +97,12 @@ func (r *CertReloader) Reload() (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !now.Before(leaf.NotAfter) {
-		r.refusedCert, r.refusedKey = certPEM, keyPEM
 		return false, fmt.Errorf("admin TLS certificate %s: expired at %s", r.certFile, leaf.NotAfter.UTC().Format(time.RFC3339))
 	}
-	if r.cert != nil && leaf.NotAfter.Before(r.notAfter) {
-		r.refusedCert, r.refusedKey = certPEM, keyPEM
-		return false, fmt.Errorf("admin TLS certificate %s: expires at %s, before the certificate in use (%s)", r.certFile, leaf.NotAfter.UTC().Format(time.RFC3339), r.notAfter.UTC().Format(time.RFC3339))
+	if r.cert != nil && leaf.NotBefore.Before(r.cert.Leaf.NotBefore) {
+		return false, fmt.Errorf("admin TLS certificate %s: issued at %s, before the certificate in use (%s)", r.certFile, leaf.NotBefore.UTC().Format(time.RFC3339), r.cert.Leaf.NotBefore.UTC().Format(time.RFC3339))
 	}
 	r.cert, r.certPEM, r.keyPEM, r.notAfter = &cert, certPEM, keyPEM, leaf.NotAfter
-	r.refusedCert, r.refusedKey = nil, nil
 	return true, nil
 }
 
