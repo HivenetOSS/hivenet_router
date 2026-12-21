@@ -1025,7 +1025,7 @@ func (p *RequestProcessor) drainStream(
 		// the request's dialect (the write fails harmlessly if it went away).
 		log.Infof("Stream for request %s stopped by billing (%s)", pending.ID, billingCut)
 		_, _ = pw.Write([]byte(out.eventBoundary() + billingCutFrame(pending.Path, billingCut)))
-	case srcErr != nil && !pending.Deadline.IsZero() && !time.Now().Before(pending.Deadline):
+	case (srcErr != nil || (!clientGone && meter.SawEvents() && !meter.SawTerminal())) && deadlineReached(pending):
 		truncReason = truncDeadline
 	case srcErr != nil:
 		truncReason = "upstream_error"
@@ -1204,6 +1204,16 @@ func deadlineFrame(path string) string {
 		return "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"request_timeout: " + msg + "\"}}\n\n"
 	}
 	return "data: {\"error\":{\"code\":\"request_timeout\",\"message\":\"" + msg + "\",\"type\":\"server_error\"}}\n\n"
+}
+
+// deadlineSlack is how early before the request deadline a stream may end and
+// still count as cut by it: the agent enforces the same deadline from the
+// X-Hivenet-Timeout-Ms header, on its own clock, and closes the stream cleanly.
+const deadlineSlack = 2 * time.Second
+
+// deadlineReached reports whether the request's deadline has passed, or is about to.
+func deadlineReached(pending *domain.PendingRequest) bool {
+	return !pending.Deadline.IsZero() && time.Until(pending.Deadline) <= deadlineSlack
 }
 
 // truncDeadline is the StreamTruncated reason for a stream the request deadline

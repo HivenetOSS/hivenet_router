@@ -432,6 +432,37 @@ func TestDrainStream_DeadlineCutIsReportedAsDeadline(t *testing.T) {
 		{"deadline passed", time.Now().Add(-time.Second), truncDeadline},
 		{"deadline ahead", time.Now().Add(time.Hour), "upstream_error"},
 	}
+	t.Run("agent closes cleanly at the deadline", func(t *testing.T) {
+		agent := drainTestAgent(t)
+		p := newTestProcessor(t)
+		pending := newDrainPending()
+		pending.Deadline = time.Now().Add(500 * time.Millisecond) // the agent's timer fired just before ours
+		body := io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+		pr, pw := io.Pipe()
+		go p.drainStream(agent, pending, pw, newStreamingResponse(body), func() {}, NewSSETokenMeter(),
+			"EU-France", "vllm", "test-model", 5.0, func() { agent.DecrementLoad() })
+		out, _ := io.ReadAll(pr)
+		if got, _ := pending.StreamTruncated.Load().(string); got != truncDeadline {
+			t.Fatalf("StreamTruncated = %q, want %q", got, truncDeadline)
+		}
+		if !strings.Contains(string(out), "request_timeout") {
+			t.Fatalf("client frame does not say the deadline was reached: %q", out)
+		}
+	})
+	t.Run("clean early end far from the deadline stays missing_terminal", func(t *testing.T) {
+		agent := drainTestAgent(t)
+		p := newTestProcessor(t)
+		pending := newDrainPending()
+		pending.Deadline = time.Now().Add(time.Hour)
+		body := io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+		pr, pw := io.Pipe()
+		go p.drainStream(agent, pending, pw, newStreamingResponse(body), func() {}, NewSSETokenMeter(),
+			"EU-France", "vllm", "test-model", 5.0, func() { agent.DecrementLoad() })
+		_, _ = io.ReadAll(pr)
+		if got, _ := pending.StreamTruncated.Load().(string); got != "missing_terminal" {
+			t.Fatalf("StreamTruncated = %q, want missing_terminal", got)
+		}
+	})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := drainTestAgent(t)
