@@ -596,7 +596,7 @@ func (s *Server) Start() error {
 	httpLn, adminLn := s.httpLn, s.adminLn
 	s.lnMu.Unlock()
 	if adminLn != nil {
-		go s.serveAdmin(adminLn)
+		go s.ServeAdmin(adminLn)
 	}
 	log.Infof("HTTP API starting on %s", httpLn.Addr())
 	err := s.httpServer.Serve(httpLn)
@@ -632,7 +632,10 @@ func addrOf(ln net.Listener) net.Addr {
 	return ln.Addr()
 }
 
-func (s *Server) serveAdmin(ln net.Listener) {
+// ServeAdmin serves the admin API (SetAdminListener) on ln until Shutdown or
+// until ln fails, which makes /ready answer 503. Start calls it with the
+// listener Listen bound.
+func (s *Server) ServeAdmin(ln net.Listener) {
 	var err error
 	if s.adminCerts != nil {
 		go s.adminCerts.Run(CertReloadInterval, s.stopReload)

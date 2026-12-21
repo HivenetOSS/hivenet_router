@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -158,7 +160,9 @@ func TestAdminListener_ServesHTTPS(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s2.Start() }()
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// net/http waits 5 seconds for a connection that never sent a request
+		// (a dial the client raced and left unused): allow more than that.
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := s2.Shutdown(ctx); err != nil {
 			t.Errorf("Shutdown: %v", err)
@@ -319,6 +323,9 @@ func TestAdminListener_RefusesPathTraversal(t *testing.T) {
 		{"client route under an admin prefix", http.MethodGet, "/admin/../v1/models", admin},
 		{"client route under an admin prefix, encoded", http.MethodGet, "/admin/%2e%2e/v1/models", admin},
 		{"empty segment", http.MethodGet, "/admin//health", admin},
+		{"empty first segment", http.MethodGet, "//admin/health", admin},
+		{"trailing double dot", http.MethodGet, "/admin/..", admin},
+		{"trailing dot", http.MethodGet, "/admin/.", admin},
 		{"dot segment", http.MethodGet, "/admin/./health", admin},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -336,6 +343,125 @@ func TestAdminListener_RefusesPathTraversal(t *testing.T) {
 	if w := serve(admin, http.MethodGet, "/%61dmin/health"); w.Code == http.StatusNotFound {
 		t.Error("GET /%61dmin/health on the admin listener: 404, want the admin route")
 	}
+}
+
+// TestAdminListener_DotsInASegmentPass: dots inside a longer segment do not
+// make a path non-canonical, so it reaches its route.
+func TestAdminListener_DotsInASegmentPass(t *testing.T) {
+	s := newIsoServer(t)
+	s.srv.SetAdminListener(":0", nil)
+	r := httptest.NewRequest(http.MethodGet, "/v1/models/a..b", nil)
+	w := httptest.NewRecorder()
+	s.srv.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("GET /v1/models/a..b without a key: %d, want 401 from the route", w.Code)
+	}
+}
+
+// TestReady_AdminListenerDown: a router whose admin listener stops while it
+// runs reports not ready; a graceful shutdown of it does not count.
+func TestReady_AdminListenerDown(t *testing.T) {
+	ready := func(s *api.Server) (int, string) {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ready", nil))
+		return w.Code, w.Body.String()
+	}
+	serve := func(stop func(*api.Server, net.Listener)) *api.Server {
+		t.Helper()
+		s := newIsoServer(t).srv
+		s.SetAdminListener("127.0.0.1:0", nil)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { s.ServeAdmin(ln); close(done) }()
+		if resp, err := http.Get("http://" + ln.Addr().String() + "/admin/health"); err != nil {
+			t.Fatal(err)
+		} else {
+			resp.Body.Close() //nolint:errcheck
+		}
+		if code, body := ready(s); code != http.StatusOK {
+			t.Fatalf("/ready with the admin listener up: %d %s, want 200", code, body)
+		}
+		stop(s, ln)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ServeAdmin did not return")
+		}
+		return s
+	}
+
+	down := serve(func(_ *api.Server, ln net.Listener) { _ = ln.Close() })
+	if code, body := ready(down); code != http.StatusServiceUnavailable || !strings.Contains(body, "admin API unavailable") {
+		t.Errorf("/ready with the admin listener down: %d %s, want 503", code, body)
+	}
+	graceful := serve(func(s *api.Server, _ net.Listener) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	if code, body := ready(graceful); code != http.StatusOK {
+		t.Errorf("/ready after a graceful shutdown: %d %s, want no admin failure", code, body)
+	}
+}
+
+// TestServer_HeaderTimeout: both listeners close a connection that sends no
+// request headers, after about 10 seconds, but not a request whose body takes
+// longer than that: there is no read timeout, which would also cut a
+// long-lived stream.
+func TestServer_HeaderTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for the 10-second header timeout")
+	}
+	t.Parallel()
+	s := newIsoServer(t).srv
+	s.SetAdminListener("127.0.0.1:0", nil)
+	if err := s.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	go s.Start() //nolint:errcheck
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Shutdown(ctx)
+	})
+	_, port, _ := net.SplitHostPort(s.HTTPAddr().String())
+	var wg sync.WaitGroup
+	for name, addr := range map[string]string{"HTTP API": net.JoinHostPort("127.0.0.1", port), "admin": s.AdminAddr().String()} {
+		dial := func() net.Conn {
+			c, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { c.Close() }) //nolint:errcheck
+			_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+			return c
+		}
+		silent, slow := dial(), dial()
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			begin := time.Now()
+			_, err := io.ReadAll(silent)
+			if d := time.Since(begin); err != nil || d < 8*time.Second || d > 15*time.Second {
+				t.Errorf("%s: a silent connection ended after %s (%v), want closed after about 10s", name, d, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			fmt.Fprint(slow, "POST /admin/api-keys/replace HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "+isoAdminKey+"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n") //nolint:errcheck
+			time.Sleep(11 * time.Second)
+			fmt.Fprint(slow, "{}") //nolint:errcheck
+			if b, err := io.ReadAll(slow); err != nil || !strings.HasPrefix(string(b), "HTTP/1.1 ") {
+				t.Errorf("%s: a request with a slow body got %q, %v; want an answer", name, b, err)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // TestAdminPolicyName_RefusesDotSegments: a named policy cannot be given a
