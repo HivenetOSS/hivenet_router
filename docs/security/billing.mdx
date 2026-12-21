@@ -40,6 +40,7 @@ Every finished request has one final record. Its `outcome` says whether it is bi
 | `aborted` | `outage_cap` | Yes, the tokens served | The service was unreachable and this router's share of the balance was spent |
 | `aborted` | any other reason the service sends with `cut` (`cut` when it sends none) | Yes, the tokens served | The service cut the account |
 | `aborted` | `client_gone` | Yes, the tokens the client received | The client disconnected (stopping a stream does not make it free). The router waits up to 5 s for the stream's totals first |
+| `aborted` | `timeout` | Yes, the tokens delivered | The request deadline (`--request-timeout`, default 10 minutes) cut the stream. The client receives a `request_timeout` error frame |
 | `interrupted` | `shutdown` | No | The router stopped while the request ran |
 | `interrupted` | `router_restart` | No | The router died while the request ran; closed on its next start |
 | `interrupted` | `upstream_error`, `missing_terminal` | No | The backend's stream broke mid-generation |

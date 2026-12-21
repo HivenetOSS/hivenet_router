@@ -420,3 +420,44 @@ func TestDrainStream_UnterminatedFinalLineNotTruncated(t *testing.T) {
 		t.Fatalf("stream_truncated_total = %v, want 0", got)
 	}
 }
+
+// A stream the request deadline cut is its own reason (it is billed), apart from
+// a backend that broke while the deadline was still ahead (not billed).
+func TestDrainStream_DeadlineCutIsReportedAsDeadline(t *testing.T) {
+	cases := []struct {
+		name     string
+		deadline time.Time
+		want     string
+	}{
+		{"deadline passed", time.Now().Add(-time.Second), truncDeadline},
+		{"deadline ahead", time.Now().Add(time.Hour), "upstream_error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := drainTestAgent(t)
+			p := newTestProcessor(t)
+			pending := newDrainPending()
+			pending.Deadline = tc.deadline
+			body := &failingReader{
+				data: "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+				fail: errors.New("i/o deadline reached"),
+			}
+			pr, pw := io.Pipe()
+			go p.drainStream(agent, pending, pw, newStreamingResponse(body), func() {}, NewSSETokenMeter(),
+				"EU-France", "vllm", "test-model", 5.0, func() { agent.DecrementLoad() })
+			out, err := io.ReadAll(pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := pending.StreamTruncated.Load().(string); got != tc.want {
+				t.Fatalf("StreamTruncated = %q, want %q", got, tc.want)
+			}
+			if tc.want == truncDeadline && !strings.Contains(string(out), "request_timeout") {
+				t.Fatalf("client frame does not say the deadline was reached: %q", out)
+			}
+			if tc.want != truncDeadline && !strings.Contains(string(out), truncatedFrameMarker) {
+				t.Fatalf("expected the usual truncation frame: %q", out)
+			}
+		})
+	}
+}

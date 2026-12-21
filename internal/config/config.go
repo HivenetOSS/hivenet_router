@@ -411,7 +411,7 @@ func DefaultConfig() *Config {
 		P2PListenAddr:    "127.0.0.1",
 		P2PMaxConnsPerIP: 32, // > libp2p's default of 8; see field doc for the >= 2x fleet-size rule
 
-		RequestTimeout:               60 * time.Second,
+		RequestTimeout:               10 * time.Minute,
 		HealthCheckInterval:          5 * time.Second,
 		UnhealthyAfter:               15 * time.Second, // 3× HeartbeatInterval — tolerates one missed heartbeat
 		RemoveAfter:                  30 * time.Second, // 6× HeartbeatInterval — removes after ~5 missed heartbeats

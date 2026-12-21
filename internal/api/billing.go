@@ -31,6 +31,10 @@ const ctxKeyBillingTicket = "billing_ticket"
 // broke, for the billing outcome (set by the handler after the stream).
 const ctxKeyStreamTruncated = "billing_stream_truncated"
 
+// streamCutByDeadline is the router's StreamTruncated reason for a stream the
+// request deadline cut. It must match the router package's truncDeadline.
+const streamCutByDeadline = "deadline"
+
 // streamDoneWait bounds how long the handler waits for the processor to store
 // a stream's totals after the client went away.
 const streamDoneWait = 5 * time.Second
@@ -127,6 +131,7 @@ func billingTicket(c *gin.Context) *billing.Ticket {
 //   - never reached a backend (no agent, no tokens): discarded, nothing billed;
 //   - answered by a provider (the customer's own, BYOK): discarded, the
 //     customer pays that provider;
+//   - a stream the request deadline cut: aborted/timeout, billed for what was served;
 //   - a stream the backend broke (truncated): interrupted, not billed;
 //   - the router force-closed the connection on shutdown: interrupted, not billed;
 //   - the client went away: aborted, billed for what was served;
@@ -159,6 +164,8 @@ func billingOutcome(c *gin.Context) (outcome, reason string) {
 	// Truncation first: drainStream leaves it empty when the client really
 	// left, so a set reason is a platform failure. A client that closes on
 	// the error frame must not turn it into a charge.
+	case c.GetString(ctxKeyStreamTruncated) == streamCutByDeadline:
+		outcome, reason = billing.OutcomeAborted, billing.ReasonTimeout
 	case c.GetString(ctxKeyStreamTruncated) != "":
 		outcome, reason = billing.OutcomeInterrupted, c.GetString(ctxKeyStreamTruncated)
 	case c.Request.Context().Err() != nil && forceClosed.Load():

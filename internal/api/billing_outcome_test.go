@@ -39,3 +39,25 @@ func TestBillingOutcomeCancelledContext(t *testing.T) {
 		})
 	}
 }
+
+func TestBillingOutcomeStreamTruncation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cases := []struct {
+		truncated, outcome, reason string
+	}{
+		{streamCutByDeadline, billing.OutcomeAborted, billing.ReasonTimeout},
+		{"upstream_error", billing.OutcomeInterrupted, "upstream_error"},
+		{"missing_terminal", billing.OutcomeInterrupted, "missing_terminal"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.truncated, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			c.Set(ctxKeyStreamTruncated, tc.truncated)
+			outcome, reason := billingOutcome(c)
+			if outcome != tc.outcome || reason != tc.reason {
+				t.Fatalf("got %s/%s, want %s/%s", outcome, reason, tc.outcome, tc.reason)
+			}
+		})
+	}
+}

@@ -1067,12 +1067,12 @@ See [Error codes](/reference/error-codes) for the complete reference.
 Hivenet Router’s default request deadline is:
 
 ```text
-60 seconds
+10 minutes
 ```
 
 A client timeout cannot extend that deadline.
 
-For a router using its default, set the client timeout slightly above 60 seconds so Hivenet Router can return its structured `504 request_timeout` response before the SDK terminates the connection locally.
+For a router using its default, set the client timeout slightly above 10 minutes so Hivenet Router can return its structured `504 request_timeout` response before the SDK terminates the connection locally.
 
 For example:
 

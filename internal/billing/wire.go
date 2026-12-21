@@ -104,6 +104,7 @@ const (
 	ReasonOutageCap      = "outage_cap"       // aborted: this router's outage share is spent
 	ReasonServiceCut     = "cut"              // aborted: the service set Cut with another reason
 	ReasonClientGone     = "client_gone"      // aborted: the client disconnected
+	ReasonTimeout        = "timeout"          // aborted: the request deadline cut the stream; the tokens served are billed
 	ReasonShutdown       = "shutdown"         // interrupted: the router stopped
 	ReasonRouterRestart  = "router_restart"   // interrupted: the router died; closed on its next start
 	ReasonUpstreamError  = "upstream_error"   // interrupted: the backend stream failed mid-generation
