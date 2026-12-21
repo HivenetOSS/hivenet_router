@@ -475,7 +475,7 @@ Normal admission waiting uses these defaults:
 | `--admission-queue-depth` | Follows `--queue-depth`, normally 30 waiting requests per model |
 | Queue wait limit | Half of `--request-timeout`, within the overall request deadline |
 | `HIVENET_ROUTER_ADMIT_PARK_TIMEOUT` | `250ms` for requests without an admission-queue slot |
-| `--request-timeout` | `60s` for the whole request |
+| `--request-timeout` | `10m` for the whole request |
 
 Configure the admission queue depth:
 

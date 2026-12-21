@@ -1662,7 +1662,9 @@ func (m *RouterMetrics) AgentConnectionReset(model, reason string) {
 // terminal marker (finish_reason / [DONE]) — the client received a partial
 // response and the router injected a terminal SSE error frame. reason is
 // "upstream_error" (the agent stream died mid-generation) or
-// "missing_terminal" (the stream closed cleanly but was incomplete).
+// "missing_terminal" (the stream closed cleanly but was incomplete), or
+// "deadline" (the request deadline cut it; unlike the others this one is billed,
+// so a dashboard that sums every reason as a backend failure should leave it out).
 func (m *RouterMetrics) StreamTruncated(model, reason string) {
 	m.streamTruncatedTotal.With(prometheus.Labels{"model": model, "reason": reason}).Inc()
 }

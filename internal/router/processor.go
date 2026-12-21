@@ -1201,7 +1201,7 @@ func (p *RequestProcessor) chargePoolingTokens(pending *domain.PendingRequest, t
 func deadlineFrame(path string) string {
 	const msg = "the request deadline was reached before the response completed; the tokens delivered are billed"
 	if strings.HasPrefix(path, "/v1/messages") {
-		return "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"request_timeout: " + msg + "\"}}\n\n"
+		return "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"timeout_error\",\"message\":\"request_timeout: " + msg + "\"}}\n\n"
 	}
 	return "data: {\"error\":{\"code\":\"request_timeout\",\"message\":\"" + msg + "\",\"type\":\"server_error\"}}\n\n"
 }
