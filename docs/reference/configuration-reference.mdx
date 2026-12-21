@@ -332,7 +332,7 @@ The additional room covers reconnect overlap during restarts and fleet rollouts.
 | `--queue-depth` | `HIVENET_ROUTER_QUEUE_DEPTH` | `30` | Requests per model that wait for a capacity slot (agents with a declared capacity), and, unless `--admission-queue-depth` is set, for room in the occupancy budget; `0` disables the queue |
 | `--admission-queue-depth` | `HIVENET_ROUTER_ADMISSION_QUEUE_DEPTH` | `-1` | Requests per model that wait for room in the occupancy budget, up to half the request timeout; `0` disables this queue, `-1` uses `--queue-depth`. Requests released by a [model waking from zero](/routing/hold-at-zero#after-the-wake) wait for room until their hold budget ends, beyond this bound |
 | `--max-concurrent` | — | `50` | Maximum simultaneous router-to-agent request forwards |
-| `--request-timeout` | `HIVENET_ROUTER_REQUEST_TIMEOUT` | `60s` | Deadline for the complete router-side request operation, including the wait for room in the occupancy budget. The router sends the agent the time left, and the agent stops the backend call when it runs out, so the engine does not keep generating a response the router has already answered with `504` |
+| `--request-timeout` | `HIVENET_ROUTER_REQUEST_TIMEOUT` | `10m` | Deadline for the complete router-side request operation, including the wait for room in the occupancy budget. The router sends the agent the time left, and the agent stops the backend call when it runs out, so the engine does not keep generating a response the router has already answered with `504` |
 | — | `HIVENET_ROUTER_MAX_REQUEST_BYTES` | `10485760` | Maximum request body size for `/v1/*` endpoints in bytes; `0` disables the limit |
 
 ### Built-in policy
@@ -800,7 +800,7 @@ The complete current router flag set is:
 | `--p2p-announce-addr` | — | Empty |
 | `--p2p-max-conns-per-ip` | `HIVENET_ROUTER_P2P_MAX_CONNS_PER_IP` | `32` |
 | `--queue-size` | `HIVENET_ROUTER_QUEUE_SIZE` | `100` |
-| `--request-timeout` | `HIVENET_ROUTER_REQUEST_TIMEOUT` | `60s` |
+| `--request-timeout` | `HIVENET_ROUTER_REQUEST_TIMEOUT` | `10m` |
 | `--health-check-interval` | — | `5s` |
 | `--unhealthy-after` | — | `15s` |
 | `--remove-after` | — | `30s` |
@@ -867,7 +867,7 @@ The complete current router flag set is:
 | `--health-url` | — | Empty | Health endpoint for a custom engine |
 | `--capability` | — | `llm` | `llm`, `embedding`, or `reranker` |
 | `--capacity` | — | `10` | Deprecated and ignored by routers. Still sent so older routers accept the registration |
-| `--http-timeout` | — | `120s` | Backend HTTP request timeout |
+| `--http-timeout` | — | `120s` | Backend HTTP request timeout. For an inference request that carries the router's deadline, the longest the response body may stay silent once its headers arrive; the router's request deadline bounds the rest. Other requests, and routers that send no deadline, use it as a total timeout |
 | `--stream-write-timeout` | — | `60s` | Rolling timeout for writing each stream chunk to the router |
 | `--backend-api-key-file` | `HIVENET_ROUTER_BACKEND_API_KEY` | Empty | API key sent as `Authorization: Bearer` on every request to the backend (health, model discovery, metrics, inference). The flag reads the key from a file and wins over the environment variable, which holds the raw value. Empty sends no `Authorization` header to the backend. The client's router credentials are never forwarded, with or without a key. See [Backend API key](#backend-api-key) |
 
@@ -930,7 +930,7 @@ The router bounds load instead with the model's [occupancy budget](/routing/admi
 
 ### Backend and router timeouts
 
-The agent’s default backend HTTP timeout is:
+The agent’s default backend HTTP timeout (`--http-timeout`) is:
 
 ```text
 120s
@@ -939,10 +939,10 @@ The agent’s default backend HTTP timeout is:
 The router’s default request timeout is:
 
 ```text
-60s
+10m
 ```
 
-The shorter router deadline usually ends the client operation first.
+The router sends each request’s remaining time to the agent, and the agent applies it to the backend call. A request that carries that deadline is bounded by it, not by `--http-timeout`: a response may run up to the router’s deadline, and `--http-timeout` only limits how long the response body may stay silent after its headers arrive. A request without the deadline, from an older router, keeps `--http-timeout` as its total timeout.
 
 ### Stream write timeout
 
@@ -1315,7 +1315,7 @@ does not produce a valid duration and is ignored.
 The router therefore continues with:
 
 ```text
-60s
+10m
 ```
 
 unless a CLI flag overrides it.

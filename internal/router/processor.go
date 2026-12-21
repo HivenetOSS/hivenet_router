@@ -1025,9 +1025,16 @@ func (p *RequestProcessor) drainStream(
 		// the request's dialect (the write fails harmlessly if it went away).
 		log.Infof("Stream for request %s stopped by billing (%s)", pending.ID, billingCut)
 		_, _ = pw.Write([]byte(out.eventBoundary() + billingCutFrame(pending.Path, billingCut)))
+	case (srcErr != nil || (!clientGone && meter.SawEvents() && !meter.SawTerminal())) && deadlineReached(pending):
+		truncReason = truncDeadline
 	case srcErr != nil:
 		truncReason = "upstream_error"
 	case !clientGone && meter.SawEvents() && !meter.SawTerminal():
+		truncReason = "missing_terminal"
+	case !clientGone && meter.Empty():
+		// The backend sent headers and then nothing, and the agent closed the
+		// stream cleanly (its idle timeout fired). A 200 with no body is a
+		// failed request: the client gets the error frame and pays nothing.
 		truncReason = "missing_terminal"
 	}
 	if billingCut != "" {
@@ -1051,7 +1058,11 @@ func (p *RequestProcessor) drainStream(
 		// an open event is closed first so the frame is parsed on its own. If
 		// the client already went away the write fails — a no-op, the metric
 		// above still records the event.
-		_, _ = pw.Write([]byte(out.eventBoundary() + truncationFrame(pending.Path)))
+		frame := truncationFrame(pending.Path)
+		if truncReason == truncDeadline {
+			frame = deadlineFrame(pending.Path)
+		}
+		_, _ = pw.Write([]byte(out.eventBoundary() + frame))
 	}
 
 	// Stream finished — the token counts are now known. Accounting is
@@ -1067,6 +1078,7 @@ func (p *RequestProcessor) drainStream(
 	pending.StreamedPromptTokens.Store(int64(prompt))
 	pending.StreamedCompletionTokens.Store(int64(completion))
 	pending.StreamedPromptExact.Store(meter.HaveUsage())
+	pending.StreamedCompletionExact.Store(meter.CompletionExact())
 	// Cached input: the engine's count only (OpenAI final usage chunk,
 	// Anthropic message_start / message_delta), bounded to the prompt.
 	rawCached, reported := meter.Cached()
@@ -1189,6 +1201,30 @@ func (p *RequestProcessor) chargePoolingTokens(pending *domain.PendingRequest, t
 		pending.RemainingTokens = remaining
 	}
 }
+
+// deadlineFrame is the terminal error frame for a stream the request deadline
+// cut. The tokens already delivered are billed.
+func deadlineFrame(path string) string {
+	const msg = "the request deadline was reached before the response completed; the tokens delivered are billed"
+	if strings.HasPrefix(path, "/v1/messages") {
+		return "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"timeout_error\",\"message\":\"request_timeout: " + msg + "\"}}\n\n"
+	}
+	return "data: {\"error\":{\"code\":\"request_timeout\",\"message\":\"" + msg + "\",\"type\":\"server_error\"}}\n\n"
+}
+
+// deadlineSlack is how early before the request deadline a stream may end and
+// still count as cut by it: the agent enforces the same deadline from the
+// X-Hivenet-Timeout-Ms header, on its own clock, and closes the stream cleanly.
+const deadlineSlack = 2 * time.Second
+
+// deadlineReached reports whether the request's deadline has passed, or is about to.
+func deadlineReached(pending *domain.PendingRequest) bool {
+	return !pending.Deadline.IsZero() && time.Until(pending.Deadline) <= deadlineSlack
+}
+
+// truncDeadline is the StreamTruncated reason for a stream the request deadline
+// cut: unlike the other reasons it is billed (aborted/timeout), the tokens were served.
+const truncDeadline = "deadline"
 
 // truncationFrame returns the terminal SSE error frame drainStream injects into
 // a truncated stream, shaped for the request's dialect: an Anthropic error

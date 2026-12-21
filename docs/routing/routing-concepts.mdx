@@ -475,7 +475,7 @@ Normal admission waiting uses these defaults:
 | `--admission-queue-depth` | Follows `--queue-depth`, normally 30 waiting requests per model |
 | Queue wait limit | Half of `--request-timeout`, within the overall request deadline |
 | `HIVENET_ROUTER_ADMIT_PARK_TIMEOUT` | `250ms` for requests without an admission-queue slot |
-| `--request-timeout` | `60s` for the whole request |
+| `--request-timeout` | `10m` for the whole request |
 
 Configure the admission queue depth:
 
@@ -491,7 +491,7 @@ Disable queue slots:
 
 This leaves the short park enabled. To remove ordinary occupancy waiting, also set `HIVENET_ROUTER_ADMIT_PARK_TIMEOUT=0`. Setting only `--queue-depth 0` affects admission queue slots when `--admission-queue-depth` has not been set separately.
 
-Waiting consumes the overall request deadline. With the default `60s` request timeout, normal admission waits at most `30s`, leaving the remaining time for admitted work. While waiting, the request does not reserve a particular agent. It can proceed when the occupancy budget and request-count limit allow it.
+Waiting consumes the overall request deadline. With the default `10m` request timeout, normal admission waits at most `5m`, leaving the remaining time for admitted work. While waiting, the request does not reserve a particular agent. It can proceed when the occupancy budget and request-count limit allow it.
 
 Requests released by a [model waking from zero](/routing/hold-at-zero#after-the-wake) use a separate hold budget. They may wait beyond the queue depth and even when the short-park timeout is zero. If that hold budget ends without room, they receive `503 model_waking` with `Retry-After: 30`.
 
