@@ -463,6 +463,9 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := ValidateIsolationProviders(cfg, apiProv, adminProv); err != nil {
 		return nil, err
 	}
+	if err := validateReadiness(cfg, keyRegistry); err != nil {
+		return nil, err
+	}
 	applyKeyVersioning(cfg, keyRegistry) // before the key store is loaded
 	salter, err := newCacheSalter(cfg)
 	if err != nil {
@@ -606,6 +609,7 @@ func New(cfg *config.Config) (*Router, error) {
 				RestoredSnapshotAge: st.RestoredSnapshotAge,
 				Restored:            st.Restored,
 				Confirmed:           st.Confirmed,
+				Complete:            st.Complete,
 				SkippedEntries:      st.SkippedEntries,
 				Degraded:            st.Degraded,
 			}
@@ -1224,6 +1228,9 @@ func (r *Router) newHTTPServer() *api.Server {
 		RequireModelAllowlist: r.cfg.RequireModelAllowlist,
 		HideAgentIdentity:     r.cfg.HideAgentIdentity,
 	})
+	if r.cfg.ReadyWhenSynced {
+		handlers.SetReadiness(r.syncReadiness())
+	}
 	if r.billing != nil {
 		handlers.SetBilling(r.billing)
 	}

@@ -369,6 +369,13 @@ func (m *Map) Version() uint64 {
 	return *m.doc.Version
 }
 
+// Received reports whether a map has been pushed since startup.
+func (m *Map) Received() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.set
+}
+
 // HintsExpired reports whether the router currently ignores every hint:
 // none were pushed, or hints_expire_at has passed.
 func (m *Map) HintsExpired(now time.Time) bool {

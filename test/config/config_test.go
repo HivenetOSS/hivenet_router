@@ -429,8 +429,12 @@ func TestLoadFromEnv_IsolationSwitches(t *testing.T) {
 	t.Setenv("HIVENET_ROUTER_CACHE_SALT_SECRET", "  a-secret  ")
 	t.Setenv("HIVENET_ROUTER_HIDE_AGENT_IDENTITY", "true")
 	t.Setenv("HIVENET_ROUTER_MULTI_TENANT", "true")
+	t.Setenv("HIVENET_ROUTER_READY_WHEN_SYNCED", "true")
 	t.Setenv("HIVENET_ROUTER_METRICS_BEARER_TOKEN", " tok ")
 	c := config.LoadFromEnv()
+	if !c.ReadyWhenSynced {
+		t.Error("HIVENET_ROUTER_READY_WHEN_SYNCED=true not read")
+	}
 	if !c.CacheSalt || !c.CacheSaltSet || c.CacheSaltSecret != "a-secret" || !c.HideAgentIdentity || !c.MultiTenant || c.MetricsBearerToken != "tok" || len(c.EnvErrors) != 0 {
 		t.Errorf("CacheSalt=%v secret=%q HideAgentIdentity=%v MultiTenant=%v token=%q errors=%v, want all set, trimmed, none",
 			c.CacheSalt, c.CacheSaltSecret, c.HideAgentIdentity, c.MultiTenant, c.MetricsBearerToken, c.EnvErrors)

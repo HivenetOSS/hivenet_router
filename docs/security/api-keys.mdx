@@ -900,12 +900,13 @@ The persisted registry is a **warm-start cache**, never a second source of truth
 | `--key-store-path` | `HIVENET_ROUTER_KEY_STORE_PATH` | `./badger_keystore` | Key-store directory, created with mode `0700`. Must not overlap `--disk-db-path` |
 | `--key-store-secret-file` | `HIVENET_ROUTER_KEY_STORE_SECRET` | — | **Required** with `badger`. Router-only secret (at least 32 bytes, different from the JWT secret) used to authenticate stored records |
 | `--key-store-max-age` | `HIVENET_ROUTER_KEY_STORE_MAX_AGE` | `15m` | Discard a snapshot whose last write or last key-sync confirmation (whichever is older) is older than this, or that was never confirmed. `0` disables the bound. An invalid value stops startup |
+| `--ready-when-synced` | `HIVENET_ROUTER_READY_WHEN_SYNCED` | `false` | Answer `503` on `/ready` until the router holds every API key and, with `--site-id`, the sibling map, and, with `--sync-store=valkey`, the other routers' agents are connected to it too (it waits 30 s at most for them). Works with either key store; needs API auth mode `dynamic`. See [Wait for the keys before serving](/use-the-api/admin-endpoints#wait-for-the-keys-before-serving) |
 | `--reset-key-store` | `HIVENET_ROUTER_RESET_KEY_STORE` | `false` | Wipe the key-store directory before startup (one-shot) |
 
 ### What is stored
 
 - one record per key: the SHA-256 key hash and metadata, never the raw bearer key
-- a meta record: schema, registry version, the time of the last write, and the time of the last full replace from key-sync.
+- a meta record: schema, registry version, the time of the last write, the time of the last full replace from key-sync, and whether the registry was still incomplete.
 - on a `--multi-tenant` router, one record per owner: its version and the time of its last replace. An older router ignores these records
 - every record carries an HMAC-SHA256 keyed by a secret derived (HKDF) from the router-only key-store secret; records that do not verify are rejected. The JWT secret is deliberately not used: every agent holds it
 

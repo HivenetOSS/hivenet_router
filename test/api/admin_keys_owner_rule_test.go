@@ -287,3 +287,68 @@ func TestAdminKeys_ReconcileOwners(t *testing.T) {
 		t.Fatalf("registry count = %d", n)
 	}
 }
+
+// TestAdminKeys_ListOwners drives GET /admin/api-keys/owners: every owner's
+// version, key count and confirmation in one answer, and what the router
+// still waits for.
+func TestAdminKeys_ListOwners(t *testing.T) {
+	list := func(a *ownerAPI) (int, string) {
+		w := a.call((*api.Handlers).ListAPIKeyOwners, http.MethodGet, "/admin/api-keys/owners", "", nil)
+		return w.Code, w.Body.String()
+	}
+	if code, body := list(newOwnerAPI(t, false)); code != http.StatusBadRequest {
+		t.Fatalf("single-tenant: %d %s, want 400", code, body)
+	}
+	a := newOwnerAPI(t, true)
+	want := func(when, body string) {
+		t.Helper()
+		if code, got := list(a); code != http.StatusOK || got != body {
+			t.Fatalf("%s: %d %s, want %s", when, code, got, body)
+		}
+	}
+	want("empty", `{"complete":false,"count":0,"owners":[],"pending_owners":[]}`)
+	if w := a.put("b1", "org-b", "", "rev_00000007"); w.Code != http.StatusOK {
+		t.Fatal(w.Body)
+	}
+	if w := a.replace("?owner=org-a", "rev_00000003", ownerEntry("a1", "org-a"), ownerEntry("a2", "org-a")); w.Code != http.StatusOK {
+		t.Fatal(w.Body)
+	}
+	if code, out := a.reconcile(map[string]any{"owners": []string{"org-a", "org-b", "org-c"}}); code != http.StatusOK {
+		t.Fatal(out)
+	}
+	owners := `"owners":[{"owner":"org-a","version":"rev_00000003","count":2,"confirmed":true},{"owner":"org-b","version":"rev_00000007","count":1,"confirmed":false}]`
+	want("pending", `{"complete":false,"count":2,`+owners+`,"pending_owners":["org-b","org-c"]}`)
+
+	// org-b's set is stale: refused, and still waited for. org-c's is invalid:
+	// refused, and no longer waited for.
+	if w := a.replace("?owner=org-b", "rev_00000001", ownerEntry("b1", "org-b")); w.Code != http.StatusConflict {
+		t.Fatalf("stale replace: %d", w.Code)
+	}
+	if w := a.replace("?owner=org-c", "rev_00000001", ownerEntry("c1", "org-c"), ownerEntry("c1", "org-c")); w.Code != http.StatusBadRequest {
+		t.Fatalf("a duplicate id: %d", w.Code)
+	}
+	want("org-c refused", `{"complete":false,"count":2,`+owners+`,"pending_owners":["org-b"]}`)
+	if w := a.replace("?owner=org-b", "rev_00000008"); w.Code != http.StatusOK {
+		t.Fatal(w.Body)
+	}
+	if _, v := a.version(""); v["complete"] != true {
+		t.Fatalf("version = %v, want complete", v)
+	}
+}
+
+// An invalid entry (refused before it reaches the registry) releases its
+// owner too.
+func TestAdminKeys_InvalidEntryIsNotWaitedFor(t *testing.T) {
+	a := newOwnerAPI(t, true)
+	if code, out := a.reconcile(map[string]any{"owners": []string{"org-a"}}); code != http.StatusOK {
+		t.Fatal(out)
+	}
+	bad := ownerEntry("a1", "org-a")
+	bad["key_hash"] = "not-a-hash"
+	if w := a.replace("?owner=org-a", "rev_00000001", bad); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid entry: %d %s", w.Code, w.Body)
+	}
+	if !a.reg.Complete() {
+		t.Fatal("the registry waits for an owner whose keys it refuses")
+	}
+}

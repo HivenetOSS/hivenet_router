@@ -93,6 +93,9 @@ type keyStoreMeta struct {
 	// and writes the same bytes as before the field existed; an older router
 	// ignores it (additive field, no schema bump).
 	PerOwner bool `json:"per_owner,omitempty"`
+	// Incomplete marks a registry that did not hold every key yet when it
+	// was written (OwnerState.Incomplete). Omitted once it does.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // keyStoreOwner is the on-disk shape of an owner record: one per owner of a
@@ -297,7 +300,7 @@ func (b *BadgerKeyStore) open(key, val []byte) ([]byte, error) {
 func (b *BadgerKeyStore) metaFor(gen uint64, version string, savedAt, confirmedAt time.Time) keyStoreMeta {
 	return keyStoreMeta{
 		Schema: keyStoreSchema, Gen: gen, Version: version, SavedAt: savedAt.UTC(), ConfirmedAt: confirmedAt.UTC(),
-		PerOwner: b.owners.PerOwner,
+		PerOwner: b.owners.PerOwner, Incomplete: b.owners.Incomplete,
 	}
 }
 
@@ -462,9 +465,10 @@ func (b *BadgerKeyStore) Load() (*PersistedRegistry, error) {
 		if err != nil {
 			return err
 		}
+		owners.Incomplete = meta.Incomplete
 		orphans = append(orphans, dropOwners...)
 		b.gen, b.confirmedAt = meta.Gen, meta.ConfirmedAt
-		b.owners = OwnerState{PerOwner: meta.PerOwner} // nothing staged
+		b.owners = OwnerState{PerOwner: meta.PerOwner, Incomplete: meta.Incomplete} // no owner staged
 		out = &PersistedRegistry{Version: meta.Version, Owners: owners, SavedAt: meta.SavedAt, ConfirmedAt: meta.ConfirmedAt}
 
 		live := []byte(genPrefix(meta.Gen))

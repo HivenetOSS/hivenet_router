@@ -305,6 +305,10 @@ type Handlers struct {
 	// isolation holds the tenant-isolation switches (see SetIsolation).
 	isolation Isolation
 
+	// waitingFor says what the router still waits for before /ready answers
+	// 200, "" for nothing (SetReadiness; nil = no such condition).
+	waitingFor func() string
+
 	// billing is the billing service client; nil = billing off.
 	billing *billing.Gate
 }
@@ -644,6 +648,10 @@ type Isolation struct {
 
 // SetIsolation sets the tenant-isolation switches. Call before serving.
 func (h *Handlers) SetIsolation(iso Isolation) { h.isolation = iso }
+
+// SetReadiness makes /ready answer 503 with the reason fn returns, while it
+// returns one. fn runs on every probe and must not block.
+func (h *Handlers) SetReadiness(fn func() string) { h.waitingFor = fn }
 
 // ModelACL refuses, with 403, a request for a model its key may not use,
 // before it is charged any quota, wakes a model scaled to zero, is redirected

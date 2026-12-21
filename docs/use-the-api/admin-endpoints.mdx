@@ -17,7 +17,7 @@ Use these endpoints to inspect agents, models, storage, and routing state; updat
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Public process liveness |
-| `GET` | `/ready` | Public readiness: `503` while the audit sink cannot keep up |
+| `GET` | `/ready` | Public readiness: `503` while the router should get no traffic |
 | `GET` | `/admin/health` | Router and agent health summary |
 | `GET` | `/admin/routing-table` | Complete live agent state |
 | `GET` | `/admin/registration-stream` | Server-sent event feed of agent registration changes |
@@ -38,6 +38,7 @@ Use these endpoints to inspect agents, models, storage, and routing state; updat
 | `DELETE` | `/admin/api-keys/{id}` | Revoke a dynamic key |
 | `POST` | `/admin/api-keys/replace` | Replace the dynamic key registry |
 | `GET` | `/admin/api-keys/version` | Read the registry version and key count |
+| `GET` | `/admin/api-keys/owners` | Every owner's version and key count in one answer (`--multi-tenant` only) |
 | `POST` | `/admin/api-keys/owners` | Remove the keys of every owner not in the live owner list (`--multi-tenant` only) |
 | `GET` | `/admin/sibling-map` | Read this router’s site ID and the sibling map (cross-site redirect only; see [Cross-site redirect](/routing/cross-site-redirect)) |
 | `POST` | `/admin/sibling-map` | Replace the sibling map: `409` for a lower version, `400` for an invalid map or a site URL outside `--redirect-allowed-domains` (cross-site redirect only) |
@@ -158,13 +159,34 @@ Response:
 
 It returns HTTP `200` while the router can serve requests. Like `/health`, it runs none of the router's HTTP middleware and is not audited.
 
-It returns HTTP `503` in two cases:
+It returns HTTP `503` in these cases:
 
 | Reason | Response body |
 | --- | --- |
 | The process received `SIGTERM` | `{"status": "unready", "reason": "shutting down"}` |
 | The audit log cannot keep up, so the router is rejecting requests | `{"status": "unready", "reason": "audit log unavailable"}` |
 | The admin listener (`--admin-addr`) stopped while the router was running | `{"status": "unready", "reason": "admin API unavailable"}` |
+| With `--ready-when-synced`: the API keys have not all arrived yet | `{"status": "unready", "reason": "waiting for the API keys"}` |
+| With `--ready-when-synced` and `--site-id`: the sibling map has not arrived yet | `{"status": "unready", "reason": "waiting for the sibling map"}` |
+| With `--ready-when-synced` and `--sync-store=valkey`: agents that other routers of the site serve are not connected to this one yet | `{"status": "unready", "reason": "waiting for the agents"}` |
+
+### Wait for the keys before serving
+
+A router that starts with an empty key registry answers `401` to valid keys until the key-sync service has pushed them. With [`--ready-when-synced`](/reference/configuration-reference) `/ready` answers `503` until the registry is **complete**, so a load balancer keeps sending requests to the other routers. The registry is complete once one of these is true:
+
+- **On a `--multi-tenant` router:** the live-owner list ([`POST /admin/api-keys/owners`](#remove-owners-that-no-longer-exist)) has arrived, and every owner on it has been replaced since startup. An owner whose replace was refused as invalid does not hold the router back.
+- **On a single-tenant router:** a full replace has been applied. One invalid key refuses the whole replace, so the router stays not ready until it is corrected.
+- **With the persistent key store:** the router restored, with no key lost, a registry that was complete when it was saved. It is then ready at once.
+
+A complete registry stays complete until the router stops: a new owner upstream does not take the router out of service.
+
+With several routers sharing a store (`--sync-store=valkey`), the router then waits for the **agents** too. A restarted router has its keys back at once, but its agents need a few seconds to reconnect, and until then it would answer `404 model_not_found`. It becomes ready once every agent the site's other routers serve is connected to it as well. It waits for at most 30 seconds from its start, so an agent that cannot reach it does not keep it out of service: it then becomes ready and logs how many agents are missing. Once ready, losing an agent does not make it unready.
+
+<Warning>
+  The key-sync service must reach routers that are **not ready**. If it pushes through the same load balancer, or through a Kubernetes Service that lists only ready pods, the router never gets its keys and never becomes ready. Use one address per router, for example a headless Service with `publishNotReadyAddresses: true`.
+</Warning>
+
+`GET /admin/api-keys/owners` lists the owners the router still waits for.
 
 For the audit threshold, the recommended probe, `preStop` and `terminationGracePeriodSeconds` settings, and the metrics to alert on, see [Delivery guarantees](/observability/audit-logging#delivery-guarantees).
 
@@ -1150,6 +1172,33 @@ The endpoint answers `400` on a single-tenant router, for an invalid owner, and 
 
 Build the list from the same source as the replaces, after the cycle. An owner created after the list was taken and pushed before this call loses its keys until its next replace.
 
+### List owner versions
+
+```text
+GET /admin/api-keys/owners
+```
+
+`--multi-tenant` only (`400` on a single-tenant router). One answer with every owner that has a version or a key, sorted by owner, so a key-sync service can compare them all with its own revisions and replace only the owners that are behind.
+
+```json
+{
+  "owners": [
+    { "owner": "acme-corp", "version": "rev_00000012", "count": 3, "confirmed": true },
+    { "owner": "globex", "version": "rev_00000004", "count": 1, "confirmed": false }
+  ],
+  "count": 2,
+  "complete": false,
+  "pending_owners": ["globex"]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `version`, `count` | The owner's last applied version and its number of keys |
+| `confirmed` | A replace for that owner has been applied since startup. Replace every owner that is not confirmed, even when its version matches: its keys may have been dropped at a restart |
+| `complete` | The router holds every key it waits for (see [Readiness](#wait-for-the-keys-before-serving)) |
+| `pending_owners` | Owners on the last live-owner list not replaced yet. Empty before the first list, and once `complete` is `true` |
+
 ### Read the registry version
 
 ```text
@@ -1174,7 +1223,8 @@ Response:
   "degraded": false,
   "restored": true,
   "confirmed": false,
-  "dirty": false
+  "dirty": false,
+  "complete": true
 }
 ```
 
@@ -1190,6 +1240,7 @@ On a `--multi-tenant` router the response without `?owner=` also has `unconfirme
 | `confirmed` | A full `POST /admin/api-keys/replace` has been applied since startup. On a `--multi-tenant` router: with `?owner=`, a replace for that owner has been applied since startup; without it, a replace has been applied since startup and every owner restored with keys from the key store has been replaced since (or has no keys left) |
 | `unconfirmed_owners` | `--multi-tenant` only, without `?owner=`: owners restored with keys from the key store that still have them and have not been replaced since startup |
 | `dirty` | The last key-store write failed; a background retry is pending |
+| `complete` | The router holds every key it waits for (see [Readiness](#wait-for-the-keys-before-serving)) |
 
 ### List registry entries
 

@@ -101,6 +101,9 @@ type DynamicKeyProvider struct {
 	anyConfirmed      bool
 	unconfirmedOwners map[string]struct{}
 
+	// comp tracks what the registry waits for to be complete (Complete).
+	comp completeness
+
 	// byOwner indexes the entries by owner (owner → ID → entry), so a write
 	// for one owner costs the size of that owner's key set, not the registry.
 	byOwner map[string]map[string]*DynamicKeyEntry
@@ -139,6 +142,7 @@ func NewDynamicKeyProvider() *DynamicKeyProvider {
 		ownerConfirmedAt:  make(map[string]time.Time),
 		ownerConfirmed:    make(map[string]bool),
 		unconfirmedOwners: make(map[string]struct{}),
+		comp:              completeness{refused: make(map[string]struct{})},
 		now:               time.Now,
 	}
 }
@@ -764,6 +768,7 @@ func (r *DynamicKeyProvider) ReplaceAll(version string, entries []DynamicKeyEntr
 		return ErrStaleVersion
 	}
 	unchanged := r.store != nil && sameEntries(r.byID, byID)
+	r.ks.complete.Store(true)
 	r.byHash = byHash
 	r.byID = byID
 	r.rebuildTenantsLocked()
@@ -897,6 +902,8 @@ func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []Dynam
 	r.anyConfirmed = true
 	delete(r.unconfirmedOwners, owner)
 	r.refreshConfirmedLocked()
+	delete(r.comp.refused, owner)
+	r.ownerSettledLocked(owner) // stored by the write below
 	storeVersion := r.version
 	r.mu.Unlock()
 
@@ -979,6 +986,8 @@ func ownerRemovalRefused(removing, withKeys int) bool {
 // the removal is persisted like any write (ErrNotDurable on failure).
 //
 // An owner removed here that is pushed again starts from version "".
+//
+// The list also says which owners the registry waits for (Complete).
 func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[string]int, error) {
 	if !r.PerOwnerVersions() {
 		return nil, fmt.Errorf("auth: reconciling owners needs per-owner versions (multi-tenant mode)")
@@ -1021,7 +1030,8 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[s
 	for o := range r.ownerConfirmedAt {
 		stateOnly(o)
 	}
-	if len(removed) == 0 {
+	becameComplete := r.ownerListLocked(live)
+	if len(removed) == 0 && !becameComplete {
 		r.mu.Unlock()
 		return removed, nil
 	}
@@ -1048,6 +1058,7 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[s
 		delete(r.ownerConfirmedAt, o)
 		delete(r.ownerConfirmed, o)
 		delete(r.unconfirmedOwners, o)
+		delete(r.comp.refused, o)
 	}
 	sort.Strings(del)
 	r.refreshConfirmedLocked()

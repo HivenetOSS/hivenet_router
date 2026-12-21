@@ -78,6 +78,9 @@ type OwnerState struct {
 	// ConfirmedAt is each owner's last replace from the upstream key-sync
 	// service (an owner missing from it was never confirmed).
 	ConfirmedAt map[string]time.Time
+	// Incomplete says the registry was not complete yet when it was written
+	// (DynamicKeyProvider.Complete); set in either versioning mode.
+	Incomplete bool
 	// Removed lists the owners whose state a write drops (never set by Load).
 	Removed []string
 }
@@ -88,7 +91,7 @@ type OwnerState struct {
 // the store records it in that write's transaction: every owner before a
 // ReplaceAll, only the owners the write changes before any other write, so
 // a write does not grow with the number of owners. Without per-owner
-// versions the zero OwnerState is staged. A store without this interface
+// versions only Incomplete is staged. A store without this interface
 // keeps only the registry-wide version.
 type OwnerVersionStore interface {
 	SetOwnerState(OwnerState)
@@ -191,7 +194,10 @@ type KeyStoreStatus struct {
 	// left); UnconfirmedOwners counts the restored owners still waiting.
 	Confirmed         bool
 	UnconfirmedOwners int
-	SkippedEntries    uint64 // records dropped at load
+	// Complete: the registry holds every key the key-sync service manages
+	// (DynamicKeyProvider.Complete).
+	Complete       bool
+	SkippedEntries uint64 // records dropped at load
 }
 
 // keyStoreState holds the provider's persistence bookkeeping. The atomics are
@@ -205,6 +211,7 @@ type keyStoreState struct {
 	restoredKeys   atomic.Int64
 	restoredAgeNs  atomic.Int64
 	confirmed      atomic.Bool
+	complete       atomic.Bool
 	degraded       atomic.Bool
 	degradedReason atomic.Value // string
 	retrying       bool
@@ -268,6 +275,7 @@ func (r *DynamicKeyProvider) DegradeKeyStore(reason string) {
 	r.rebuildTenantsLocked()
 	r.version = ""
 	r.unconfirmedOwners = make(map[string]struct{})
+	r.ks.complete.Store(false)
 	r.mu.Unlock()
 	r.ks.restored.Store(false)
 	r.ks.restoredKeys.Store(0)
@@ -290,6 +298,7 @@ func (r *DynamicKeyProvider) KeyStoreStatus() KeyStoreStatus {
 		RestoredSnapshotAge: time.Duration(r.ks.restoredAgeNs.Load()),
 		Confirmed:           r.ks.confirmed.Load(),
 		UnconfirmedOwners:   r.UnconfirmedOwners(),
+		Complete:            r.ks.complete.Load(),
 		SkippedEntries:      r.ks.skipped.Load(),
 	}
 	if ns := r.ks.lastPersistOK.Load(); ns != 0 {
@@ -373,6 +382,7 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	byHash := make(map[string]*DynamicKeyEntry, len(snap.Keys))
 	byID := make(map[string]*DynamicKeyEntry, len(snap.Keys))
 	var skipIDs []string
+	damaged := false // a record was lost: its key may still be valid upstream
 	skip := func(id, reason string) {
 		if rep.SkippedReasons == nil {
 			rep.SkippedReasons = make(map[string]string)
@@ -382,6 +392,7 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	}
 	for _, pk := range snap.Keys {
 		if pk.Err != nil {
+			damaged = true
 			skip(pk.ID, pk.Err.Error())
 			continue
 		}
@@ -422,8 +433,21 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	if len(skipIDs) > 0 {
 		r.ks.skipped.Add(uint64(len(skipIDs)))
 	}
+	lost := damaged || len(rep.StaleOwners) > 0
+	complete := !snap.Owners.Incomplete && !snap.ConfirmedAt.IsZero() && !lost
+	drop := append(append([]string(nil), skipIDs...), staleIDs...)
 	var cleanupErr error
-	if drop := append(append([]string(nil), skipIDs...), staleIDs...); len(drop) > 0 {
+	if _, stores := r.store.(OwnerVersionStore); stores && lost && !snap.Owners.Incomplete {
+		// Stored before the records are dropped: once they are gone, the next
+		// start could not tell that keys are missing. When it fails, the
+		// records stay and the next start finds them again.
+		r.stageOwnersLocked(nil)
+		if err := r.store.Touch(snap.Version, now, time.Time{}); err != nil {
+			drop = nil
+			cleanupErr = fmt.Errorf("key store: marking the registry incomplete: %w", err)
+		}
+	}
+	if len(drop) > 0 {
 		// A record left behind is not always skipped again: a stale owner's
 		// keys, or an owner whose record was lost, depend on the owner's
 		// state, which the next replace of that owner changes, and the
@@ -446,6 +470,7 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	} else if snap.Version > r.version {
 		r.version = snap.Version
 	}
+	r.ks.complete.Store(complete)
 	r.mu.Unlock()
 
 	r.ks.restored.Store(true)
@@ -583,21 +608,19 @@ func (r *DynamicKeyProvider) persistLocked(confirm bool, owners []string, write 
 
 // stageOwnersLocked hands the current state of owners to a store that
 // persists it, so the next write records it; an owner without state any more
-// is staged as removed. Without per-owner versions it stages the zero state.
-// Caller holds persistMu.
+// is staged as removed. Without per-owner versions it stages only whether the
+// registry is complete. Caller holds persistMu.
 func (r *DynamicKeyProvider) stageOwnersLocked(owners []string) {
 	ovs, ok := r.store.(OwnerVersionStore)
 	if !ok {
 		return
 	}
-	var st OwnerState
+	st := OwnerState{Incomplete: !r.ks.complete.Load()}
 	r.mu.RLock()
 	if r.perOwner {
-		st = OwnerState{
-			PerOwner:    true,
-			Versions:    make(map[string]string, len(owners)),
-			ConfirmedAt: make(map[string]time.Time, len(owners)),
-		}
+		st.PerOwner = true
+		st.Versions = make(map[string]string, len(owners))
+		st.ConfirmedAt = make(map[string]time.Time, len(owners))
 		for _, o := range owners {
 			v, ok := r.ownerVersions[o]
 			if !ok {

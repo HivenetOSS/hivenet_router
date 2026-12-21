@@ -88,6 +88,7 @@ func main() {
 	cacheSaltSecretFile := flag.String("cache-salt-secret-file", "", "Path to file containing the router-only cache-salt secret (env: HIVENET_ROUTER_CACHE_SALT_SECRET; required with --cache-salt, >= 32 bytes, must differ from every other router secret; the same on every router in front of the same agents)")
 	multiTenant := flag.Bool("multi-tenant", cfg.MultiTenant, "Harden for serving several customers: require model allowlists, isolate the prefix cache per tenant (opt out only with an explicit --cache-salt=false), hide agent identity; refuse auth mode none, insecure admin, a /metrics without a token on anything but a loopback or private address, no --sync-store=valkey with a password (however many routers), and an audit log it cannot open (env: HIVENET_ROUTER_MULTI_TENANT)")
 	hideAgentIdentity := flag.Bool("hide-agent-identity", cfg.HideAgentIdentity, "Leave agent peer IDs, organization, machine, version and last-seen time out of GET /v1/models/:model (the admin view keeps them), and pass on only the backend response headers that describe the body (env: HIVENET_ROUTER_HIDE_AGENT_IDENTITY)")
+	readyWhenSynced := flag.Bool("ready-when-synced", cfg.ReadyWhenSynced, "Report ready on /ready only once the router holds every API key the upstream key-sync service manages and, with --site-id, the sibling map, and, with --sync-store=valkey, the agents of the other routers are connected to it too (for at most 30 s); needs API auth mode dynamic, and a key-sync that reaches routers that are not ready (env: HIVENET_ROUTER_READY_WHEN_SYNCED)")
 	requireModelAllowlist := flag.Bool("require-model-allowlist", cfg.RequireModelAllowlist, "Refuse every model to a key that has no model allowlist (models / allowed_models / quota.per_model), instead of allowing all; for shared multi-tenant routers (env: HIVENET_ROUTER_REQUIRE_MODEL_ALLOWLIST)")
 	resetKeyStore := flag.Bool("reset-key-store", cfg.ResetKeyStore, "Wipe the persisted dynamic API key registry (--key-store-path) on startup (use to recover from an unreadable snapshot; requires --key-store=badger). One-shot: remove it afterwards — a restart with it still set wipes the registry again")
 	diskDBTTLDays := flag.Int("disk-db-ttl", cfg.DiskDBTTLDays, "TTL for diskDB entries in days (0 = no expiry)")
@@ -162,6 +163,7 @@ func main() {
 	cfg.KeyStorePath = *keyStorePath
 	cfg.KeyStoreMaxAge = *keyStoreMaxAge
 	cfg.ResetKeyStore = *resetKeyStore
+	cfg.ReadyWhenSynced = *readyWhenSynced
 	cfg.RequireModelAllowlist = *requireModelAllowlist
 	cfg.CacheSalt = *cacheSalt
 	flag.Visit(func(f *flag.Flag) {
@@ -419,6 +421,10 @@ func main() {
 	}
 	if cfg.RequireModelAllowlist {
 		log.Infof("  Model allowlist:     required (keys without one can use no model)")
+	}
+	if cfg.ReadyWhenSynced {
+		log.Infof("  Ready when synced:   /ready answers 503 until the API keys%s have arrived%s", map[bool]string{true: " and the sibling map"}[cfg.SiteID != ""],
+			map[bool]string{true: " and the other routers' agents are connected"}[cfg.SyncStore == "valkey"])
 	}
 	log.Info("Security:")
 	log.Info("  JWT secret:          configured")

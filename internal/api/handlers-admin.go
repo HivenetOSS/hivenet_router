@@ -612,6 +612,7 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		}
 		if err != nil {
 			h.rejectKeyPush(c, "replace", k.ID, fmt.Errorf("key[%d]: %w", i, err))
+			h.keyRegistry.ReplaceRefused(owner)
 			return
 		}
 		entries = append(entries, entry)
@@ -630,6 +631,7 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		// that failed (503) is not a refused push.
 		if !errors.Is(err, auth.ErrStaleVersion) && !errors.Is(err, auth.ErrNotDurable) && !errors.Is(err, auth.ErrOwnerMismatch) && !errors.Is(err, auth.ErrOwnerRequired) {
 			h.rejectKeyPush(c, "replace", "", err)
+			h.keyRegistry.ReplaceRefused(owner)
 			return
 		}
 		h.writeRegistryError(c, owner, err) // 503 not durable, 409 stale or another owner's key
@@ -713,11 +715,36 @@ func (h *Handlers) GetAPIKeyVersion(c *gin.Context) {
 		"restored":   st.Restored,
 		"confirmed":  confirmed,
 		"dirty":      st.Dirty,
+		"complete":   st.Complete,
 	}
 	if perOwner && owner == "" {
 		out["unconfirmed_owners"] = st.UnconfirmedOwners
 	}
 	c.JSON(http.StatusOK, out)
+}
+
+// ListAPIKeyOwners handles GET /admin/api-keys/owners (multi-tenant routers):
+// every owner with its version, key count and whether it was replaced since
+// startup, in one answer, so key-sync can compare them all with its own
+// revisions and replace only the owners that are behind. pending_owners are
+// the owners of the last live-owner list the router still waits for before
+// its registry is complete. 400 on a single-tenant router.
+func (h *Handlers) ListAPIKeyOwners(c *gin.Context) {
+	if h.keyRegistry == nil {
+		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
+		return
+	}
+	if !h.keyRegistry.PerOwnerVersions() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "listing owners needs a multi-tenant router (per-owner versions); a single-tenant router has one registry version (GET /admin/api-keys/version)"})
+		return
+	}
+	owners, pending := h.keyRegistry.OwnerStatuses()
+	c.JSON(http.StatusOK, gin.H{
+		"owners":         owners,
+		"count":          len(owners),
+		"complete":       h.keyRegistry.Complete(),
+		"pending_owners": pending,
+	})
 }
 
 // reconcileOwnersRequest is the body of POST /admin/api-keys/owners.
