@@ -33,7 +33,13 @@ type SSETokenMeter struct {
 	buf     bytes.Buffer
 	content strings.Builder
 
-	haveUsage       bool
+	haveUsage bool
+	// finalUsage is set once the backend's closing usage arrived: the OpenAI
+	// usage chunk, or the Anthropic message_delta. Anthropic's message_start
+	// carries the exact prompt but only a placeholder output count, so a
+	// stream cut after it has an exact prompt and no exact completion.
+	finalUsage      bool
+	bytesSeen       int
 	usagePrompt     int
 	usageCompletion int
 	usageCached     int
@@ -88,6 +94,7 @@ func (m *SSETokenMeter) SetContentObserver(fn func(delta string)) {
 // Write implements io.Writer. It never returns an error so that the TeeReader
 // forwarding the stream to the client is never disrupted by metering.
 func (m *SSETokenMeter) Write(p []byte) (int, error) {
+	m.bytesSeen += len(p)
 	m.buf.Write(p)
 	data := m.buf.Bytes()
 	for {
@@ -190,6 +197,7 @@ func (m *SSETokenMeter) parseLine(line []byte) {
 	}
 	if c.Usage != nil && (c.Usage.PromptTokens > 0 || c.Usage.CompletionTokens > 0) {
 		m.haveUsage = true
+		m.finalUsage = true
 		m.usagePrompt = c.Usage.PromptTokens
 		m.usageCompletion = c.Usage.CompletionTokens
 		if c.Usage.Details != nil && c.Usage.Details.CachedTokens != nil {
@@ -221,6 +229,9 @@ func (m *SSETokenMeter) parseLine(line []byte) {
 		m.raiseCached(*c.Usage.CacheRead)
 	}
 	// Anthropic message_delta: cumulative output count; the last one wins.
+	if c.Usage != nil && c.Usage.OutputTokens > 0 {
+		m.finalUsage = true
+	}
 	if c.Usage != nil && c.Usage.OutputTokens > m.usageCompletion {
 		m.usageCompletion = c.Usage.OutputTokens
 	}
@@ -252,6 +263,16 @@ func (m *SSETokenMeter) parseLine(line []byte) {
 // not feed back into the learned estimator.
 func (m *SSETokenMeter) HaveUsage() bool { return m.haveUsage }
 
+// CompletionExact reports whether the completion count is the backend's final
+// one. It is false for a stream cut before the closing usage, even when the
+// prompt count is exact (Anthropic message_start).
+func (m *SSETokenMeter) CompletionExact() bool {
+	return m.haveUsage && (m.finalUsage || m.sawTerminal)
+}
+
+// Empty reports whether the stream delivered no bytes at all.
+func (m *SSETokenMeter) Empty() bool { return m.bytesSeen == 0 }
+
 // Cached returns the prompt tokens the engine reported serving from its
 // prefix cache, and whether it reported them.
 func (m *SSETokenMeter) Cached() (int, bool) { return m.usageCached, m.cachedKnown }
@@ -268,15 +289,18 @@ func (m *SSETokenMeter) SawTerminal() bool { return m.sawTerminal }
 // Tokens returns the prompt and completion token counts for the stream. It
 // prefers the backend-reported usage (exact) and otherwise estimates: prompt
 // from the original request messages, completion from the accumulated deltas.
+// Until the closing usage arrives the completion is the larger of the
+// backend's running count and the estimate from the text delivered, so a
+// stream cut early is billed for what the client received.
 func (m *SSETokenMeter) Tokens(req *domain.ChatRequest) (prompt, completion int) {
 	if m.haveUsage {
-		completion = m.usageCompletion
-		if !m.sawTerminal {
-			// A cut stream never reached its final usage: message_start
-			// carries the prompt with a near-zero output count.
-			completion = max(completion, domain.EstimateTokens([]string{m.content.String()}))
+		if m.finalUsage {
+			return m.usagePrompt, m.usageCompletion
 		}
-		return m.usagePrompt, completion
+		if !m.sawTerminal {
+			return m.usagePrompt, max(m.usageCompletion, domain.EstimateTokens([]string{m.content.String()}))
+		}
+		return m.usagePrompt, m.usageCompletion
 	}
 	if req != nil {
 		prompt = domain.EstimateTokens(domain.GetMessageSlice(req.Messages))

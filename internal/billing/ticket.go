@@ -134,6 +134,29 @@ func (t *Ticket) Finish(inputTokens, outputTokens int, exact bool, outcome, reas
 	g.finishLocked(t, inputTokens, outputTokens, exact, outcome, reason)
 }
 
+// FinishUnserved ends a request that reached no output: the deadline passed
+// with no response, or the backend failed before sending anything. The zero
+// counts are real, not an estimate, so nothing is billed and the admission's
+// input estimate is given back. A request the router cut was served up to the
+// cut and goes through Finish as usual.
+func (t *Ticket) FinishUnserved(outcome, reason string) {
+	if t == nil {
+		return
+	}
+	g := t.g
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if t.done {
+		return
+	}
+	if t.cut != "" {
+		// served up to the cut: the counts so far are billed, as in Finish
+		g.finishLocked(t, t.input, t.output, false, OutcomeAborted, t.cut)
+		return
+	}
+	g.finishLocked(t, 0, 0, true, outcome, reason)
+}
+
 // Discard ends a request that was not served by us: never sent to a
 // backend, or answered by the customer's own provider (BYOK). Nothing is
 // billed, the admission's spend is returned, and any running record still

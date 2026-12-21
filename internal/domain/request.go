@@ -120,6 +120,11 @@ type PendingRequest struct {
 	// io.Copy returns (same visibility guarantee as the token totals).
 	StreamedPromptExact atomic.Bool
 
+	// StreamedCompletionExact is true when the completion count is the backend's
+	// closing usage. A stream cut before it has an estimated completion even
+	// when the prompt is exact, and its billing record is not exact.
+	StreamedCompletionExact atomic.Bool
+
 	// StreamTruncated is why the processor ended a stream the backend broke
 	// ("upstream_error", "missing_terminal"), or "" when it was not. Written
 	// with the streamed totals, read by the handler after io.Copy returns
