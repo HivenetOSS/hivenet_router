@@ -146,7 +146,9 @@ func billingTicket(c *gin.Context) *billing.Ticket {
 //   - a stream the backend broke (truncated): interrupted, not billed;
 //   - the router force-closed the connection on shutdown: interrupted, not billed;
 //   - the client went away: aborted, billed for what was served;
-//   - an error after reaching a backend: error, billed for what it reports;
+//   - an error after reaching a backend: error, billed for what it reports (an
+//     error that reports nothing, such as a deadline with no response or a
+//     backend 500, bills nothing);
 //   - otherwise ok.
 //
 // A request billing cut is recorded as aborted by the ticket itself.
@@ -164,6 +166,13 @@ func finishBilling(c *gin.Context, t *billing.Ticket) {
 	outcome, reason := billingOutcome(c)
 	if c.GetString(auditKeyCachedSource) == cachedSourceExact {
 		t.SetCached(auditInt(c, auditKeyCachedInputTokens)) // only what the backend reported
+	}
+	if outcome == billing.OutcomeError && in == 0 && out == 0 {
+		// The request failed before any output, and the handler recorded zero
+		// tokens: the deadline passed with no response, or the backend errored
+		// without usage. Bill nothing: an estimate must not raise those zeros.
+		t.FinishUnserved(outcome, reason)
+		return
 	}
 	t.Finish(in, out, c.GetBool(ctxKeyUsageExact), outcome, reason)
 }
