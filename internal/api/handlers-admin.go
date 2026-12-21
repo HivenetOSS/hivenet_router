@@ -16,6 +16,7 @@ import (
 	"hivenet_router/internal/storage"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 )
 
 // errDynamicNotActive is returned when dynamic key registry endpoints are called
@@ -574,23 +575,10 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<20)
-	var req replaceAPIKeysRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body: " + err.Error()})
-		return
-	}
-	if req.Version == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "version is required"})
-		return
-	}
-	if req.Keys == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": `keys is required: send "keys": [] to remove every key on purpose`})
-		return
-	}
-	// The owner rule is checked before the entries: a request refused for
-	// its owner is not a push with an invalid entry (no rejection warning,
-	// no hivenet_api_key_push_rejected_total).
+	// The owner rule is checked before the body: a request refused for its
+	// owner is not a push with invalid content (no rejection warning, no
+	// hivenet_api_key_push_rejected_total), and a refusal for its content
+	// names the owner.
 	owner, ok := queryOwner(c)
 	if !ok {
 		return
@@ -603,6 +591,35 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "owner query parameter: a replace for one owner needs a multi-tenant router (per-owner versions); without it the replace covers the whole registry"})
 		return
 	}
+	// refuse answers a push that can never be applied as sent. The registry
+	// stops waiting for its owner (Complete).
+	refuse := func(keyID string, err error) {
+		h.rejectKeyPush(c, "replace", keyID, err)
+		h.keyRegistry.ReplaceRefused(owner)
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 16<<20))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if err = fmt.Errorf("invalid request body: %w", err); errors.As(err, &tooLarge) {
+			refuse("", err)
+		} else { // cut off on the way: the same push may pass next time
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		}
+		return
+	}
+	var req replaceAPIKeysRequest
+	if err := binding.JSON.BindBody(body, &req); err != nil {
+		refuse("", fmt.Errorf("invalid request body: %w", err))
+		return
+	}
+	if req.Version == "" {
+		refuse("", errors.New("version is required"))
+		return
+	}
+	if req.Keys == nil {
+		refuse("", errors.New(`keys is required: send "keys": [] to remove every key on purpose`))
+		return
+	}
 	entries := make([]auth.DynamicKeyEntry, 0, len(*req.Keys))
 	for i, k := range *req.Keys {
 		entry, err := k.toEntry()
@@ -611,13 +628,11 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 			err = h.checkPushedEntry(entry)
 		}
 		if err != nil {
-			h.rejectKeyPush(c, "replace", k.ID, fmt.Errorf("key[%d]: %w", i, err))
-			h.keyRegistry.ReplaceRefused(owner)
+			refuse(k.ID, fmt.Errorf("key[%d]: %w", i, err))
 			return
 		}
 		entries = append(entries, entry)
 	}
-	var err error
 	if owner != "" {
 		err = h.keyRegistry.ReplaceOwner(req.Version, owner, entries)
 	} else {
@@ -628,11 +643,15 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		// or ID twice, an entry of another owner than ?owner=) is refused
 		// here, like an invalid entry; a stale version (409), a key
 		// registered to another owner (409), a missing owner (400) or a save
-		// that failed (503) is not a refused push.
+		// that failed (503) is not an invalid push. A key registered to
+		// another owner may stay so, so the registry does not wait for this
+		// owner either.
 		if !errors.Is(err, auth.ErrStaleVersion) && !errors.Is(err, auth.ErrNotDurable) && !errors.Is(err, auth.ErrOwnerMismatch) && !errors.Is(err, auth.ErrOwnerRequired) {
-			h.rejectKeyPush(c, "replace", "", err)
-			h.keyRegistry.ReplaceRefused(owner)
+			refuse("", err)
 			return
+		}
+		if errors.Is(err, auth.ErrOwnerMismatch) {
+			h.keyRegistry.ReplaceRefused(owner)
 		}
 		h.writeRegistryError(c, owner, err) // 503 not durable, 409 stale or another owner's key
 		return
@@ -728,7 +747,8 @@ func (h *Handlers) GetAPIKeyVersion(c *gin.Context) {
 // startup, in one answer, so key-sync can compare them all with its own
 // revisions and replace only the owners that are behind. pending_owners are
 // the owners of the last live-owner list the router still waits for before
-// its registry is complete. 400 on a single-tenant router.
+// its registry is complete, refused_owners those whose last replace was
+// refused. 400 on a single-tenant router.
 func (h *Handlers) ListAPIKeyOwners(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
@@ -738,12 +758,13 @@ func (h *Handlers) ListAPIKeyOwners(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "listing owners needs a multi-tenant router (per-owner versions); a single-tenant router has one registry version (GET /admin/api-keys/version)"})
 		return
 	}
-	owners, pending := h.keyRegistry.OwnerStatuses()
+	rep := h.keyRegistry.OwnerReport()
 	c.JSON(http.StatusOK, gin.H{
-		"owners":         owners,
-		"count":          len(owners),
-		"complete":       h.keyRegistry.Complete(),
-		"pending_owners": pending,
+		"owners":         rep.Owners,
+		"count":          len(rep.Owners),
+		"complete":       rep.Complete,
+		"pending_owners": rep.Pending,
+		"refused_owners": rep.Refused,
 	})
 }
 

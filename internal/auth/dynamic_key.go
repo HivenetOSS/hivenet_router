@@ -987,7 +987,10 @@ func ownerRemovalRefused(removing, withKeys int) bool {
 //
 // An owner removed here that is pushed again starts from version "".
 //
-// The list also says which owners the registry waits for (Complete).
+// The list also says which owners the registry waits for (Complete). A list
+// with an invalid name is refused, and removes nobody, but its valid names
+// are still waited for: one bad name upstream must not keep every router from
+// becoming complete.
 func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[string]int, error) {
 	if !r.PerOwnerVersions() {
 		return nil, fmt.Errorf("auth: reconciling owners needs per-owner versions (multi-tenant mode)")
@@ -996,19 +999,33 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[s
 		return nil, ErrEmptyOwnerList
 	}
 	live := make(map[string]struct{}, len(owners))
+	var invalid error
 	for i, o := range owners {
+		err := ValidateOwner(o)
 		if o == "" {
-			return nil, fmt.Errorf("auth: owners[%d]: owner must not be empty", i)
+			err = errors.New("owner must not be empty")
 		}
-		if err := ValidateOwner(o); err != nil {
-			return nil, fmt.Errorf("auth: owners[%d]: %w", i, err)
+		if err == nil {
+			live[o] = struct{}{}
+		} else if invalid == nil {
+			invalid = fmt.Errorf("auth: owners[%d]: %w", i, err)
 		}
-		live[o] = struct{}{}
+	}
+	if invalid != nil && len(live) == 0 {
+		return nil, invalid
 	}
 
 	unlock := r.lockPersist()
 	defer unlock()
 	r.mu.Lock()
+	if invalid != nil {
+		became, version := r.ownerListLocked(live), r.version
+		r.mu.Unlock()
+		if became {
+			r.persistCompleteLocked(version)
+		}
+		return nil, invalid
+	}
 	removed := make(map[string]int)
 	for o, ids := range r.byOwner {
 		if _, ok := live[o]; !ok {
@@ -1058,7 +1075,6 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[s
 		delete(r.ownerConfirmedAt, o)
 		delete(r.ownerConfirmed, o)
 		delete(r.unconfirmedOwners, o)
-		delete(r.comp.refused, o)
 	}
 	sort.Strings(del)
 	r.refreshConfirmedLocked()

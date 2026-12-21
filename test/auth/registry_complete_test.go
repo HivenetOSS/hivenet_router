@@ -4,6 +4,7 @@
 package auth_test
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -58,7 +59,7 @@ func TestComplete_PerOwner(t *testing.T) {
 		if err := p.Upsert("rev_00000001", persistEntry("k-org-b", "org-b")); err != nil {
 			t.Fatal(err)
 		}
-		if _, pending := p.OwnerStatuses(); fmt.Sprint(pending) != "[org-b org-c]" {
+		if pending := p.OwnerReport().Pending; fmt.Sprint(pending) != "[org-b org-c]" {
 			t.Fatalf("pending = %v: an upsert brings one key, not the owner's set", pending)
 		}
 		// A later list replaces the earlier one.
@@ -133,7 +134,7 @@ func TestComplete_Restart(t *testing.T) {
 		}
 		wantComplete(t, f, false, "org-b never arrived")
 		ownerList(t, f, "org-a", "org-b")
-		if _, pending := f.OwnerStatuses(); fmt.Sprint(pending) != "[org-a org-b]" {
+		if pending := f.OwnerReport().Pending; fmt.Sprint(pending) != "[org-a org-b]" {
 			t.Fatalf("pending = %v: an incomplete store proves nothing about its owners", pending)
 		}
 		syncOwners(t, f, "rev_00000001", "org-a", "org-b")
@@ -258,9 +259,9 @@ func TestComplete_ExpiredKeyIsNotALoss(t *testing.T) {
 	wantComplete(t, f, true, "only an expired key was dropped")
 }
 
-// OwnerStatuses lists every owner with its version, key count and whether it
+// OwnerReport lists every owner with its version, key count and whether it
 // was replaced since startup.
-func TestOwnerStatuses(t *testing.T) {
+func TestOwnerReport(t *testing.T) {
 	dir := t.TempDir()
 	p := newPerOwnerPersistent(t, dir, nil)
 	syncOwners(t, p, "rev_00000003", "org-b", "org-a")
@@ -269,12 +270,259 @@ func TestOwnerStatuses(t *testing.T) {
 	}
 	f, _ := reopen(t, p, dir, nil, true, auth.KeyStoreLoadOptions{})
 	syncOwners(t, f, "rev_00000005", "org-a")
-	owners, pending := f.OwnerStatuses()
+	rep := f.OwnerReport()
+	owners, pending := rep.Owners, rep.Pending
 	want := []auth.OwnerStatus{
 		{Owner: "org-a", Version: "rev_00000005", Count: 1, Confirmed: true},
 		{Owner: "org-b", Version: "rev_00000004", Count: 0, Confirmed: false},
 	}
 	if fmt.Sprint(owners) != fmt.Sprint(want) || len(pending) != 0 {
 		t.Fatalf("owners = %+v pending %v, want %+v", owners, pending, want)
+	}
+}
+
+// Refused owners are reported until a replace is applied or the live-owner
+// list leaves them out.
+func TestOwnerReport_Refused(t *testing.T) {
+	p := perOwnerProvider()
+	want := func(when, refused string) {
+		t.Helper()
+		if got := fmt.Sprint(p.OwnerReport().Refused); got != refused {
+			t.Fatalf("%s: refused = %v, want %v", when, got, refused)
+		}
+	}
+	p.ReplaceRefused("org-b")
+	p.ReplaceRefused("org-gone")
+	want("refused", "[org-b org-gone]")
+	ownerList(t, p, "org-b")
+	want("listed", "[org-b]")
+	wantComplete(t, p, true, "org-b refused")
+	syncOwners(t, p, "rev_00000001", "org-b")
+	want("replaced", "[]")
+	p.ReplaceRefused("org-b") // complete and confirmed: still reported
+	want("refused again", "[org-b]")
+}
+
+// A live-owner list with an invalid name is refused and removes nobody, but
+// its valid owners are the ones waited for.
+func TestComplete_InvalidNameInTheList(t *testing.T) {
+	dir := t.TempDir()
+	p := newPerOwnerPersistent(t, dir, nil)
+	syncOwners(t, p, "rev_00000001", "org-a", "org-old")
+	if _, err := p.ReconcileOwners([]string{"admin"}, false); err == nil {
+		t.Fatal("reserved name accepted")
+	}
+	wantComplete(t, p, false, "a list with no valid name says nothing")
+	if _, err := p.ReconcileOwners([]string{"org-a", "admin", "org-b"}, false); err == nil {
+		t.Fatal("reserved name accepted")
+	}
+	wantComplete(t, p, false, "org-b is missing")
+	syncOwners(t, p, "rev_00000001", "org-b")
+	wantComplete(t, p, true, "org-b replaced")
+	if !authenticates(p, "k-org-old") {
+		t.Fatal("a refused list removed an owner")
+	}
+	// The same list last: it completes the registry, on disk too.
+	dir = t.TempDir()
+	p = newPerOwnerPersistent(t, dir, nil)
+	syncOwners(t, p, "rev_00000001", "org-a")
+	if _, err := p.ReconcileOwners([]string{"org-a", ""}, false); err == nil {
+		t.Fatal("empty name accepted")
+	}
+	f, _ := reopen(t, p, dir, nil, true, auth.KeyStoreLoadOptions{MaxAge: time.Hour})
+	wantComplete(t, f, true, "restored")
+}
+
+// editMeta rewrites the meta record of the (closed) store at dir through a
+// store of its own, as a router that does not track the complete state does.
+func editMeta(t *testing.T, dir string) {
+	t.Helper()
+	s := openStore(t, dir, testSecret)
+	snap, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetOwnerState(auth.OwnerState{PerOwner: snap.Owners.PerOwner})
+	if err := s.Touch(snap.Version, time.Now(), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A store last written by a router that does not track the complete state
+// (an upgrade, or a rollback in between) proves nothing: its keys are
+// restored, but every owner is waited for.
+func TestComplete_StoreOfAnOlderRouter(t *testing.T) {
+	dir := t.TempDir()
+	p := newPerOwnerPersistent(t, dir, nil)
+	syncOwners(t, p, "rev_00000001", "org-a")
+	ownerList(t, p, "org-a")
+	if err := p.CloseKeyStore(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rawMeta(t, dir)["complete"]; !ok {
+		t.Fatal("the complete state is not in the meta record")
+	}
+	editMeta(t, dir)
+	if _, ok := rawMeta(t, dir)["complete"]; ok {
+		t.Fatal("the older router's record has the field")
+	}
+	f := newPerOwnerPersistent(t, dir, nil)
+	if _, err := f.LoadKeyStore(auth.KeyStoreLoadOptions{MaxAge: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if !authenticates(f, "k-org-a") {
+		t.Fatal("org-a not restored")
+	}
+	wantComplete(t, f, false, "no router recorded a complete registry")
+}
+
+// A key the admission check drops at a restore is lost: once the policy is
+// fixed, nothing else would say it is missing.
+func TestComplete_KeyRefusedAtRestore(t *testing.T) {
+	dir := t.TempDir()
+	p := newPerOwnerPersistent(t, dir, nil)
+	syncOwners(t, p, "rev_00000001", "org-a", "org-b")
+	ownerList(t, p, "org-a", "org-b")
+	f, _ := reopen(t, p, dir, nil, true, auth.KeyStoreLoadOptions{MaxAge: time.Hour, Admit: func(e auth.DynamicKeyEntry) error {
+		if e.Owner == "org-b" {
+			return errors.New("policy")
+		}
+		return nil
+	}})
+	wantComplete(t, f, false, "org-b's key was dropped")
+	g, _ := reopen(t, f, dir, nil, true, auth.KeyStoreLoadOptions{MaxAge: time.Hour})
+	wantComplete(t, g, false, "policy fixed, key still missing")
+}
+
+// faultyStore fails the next Touch or DeleteRecords.
+type faultyStore struct {
+	*auth.BadgerKeyStore
+	failTouch, failDelete bool
+}
+
+func (s *faultyStore) Touch(version string, savedAt, confirmedAt time.Time) error {
+	if s.failTouch {
+		s.failTouch = false
+		return errors.New("disk error")
+	}
+	return s.BadgerKeyStore.Touch(version, savedAt, confirmedAt)
+}
+
+func (s *faultyStore) DeleteRecords(ids []string) error {
+	if s.failDelete {
+		s.failDelete = false
+		return errors.New("disk error")
+	}
+	return s.BadgerKeyStore.DeleteRecords(ids)
+}
+
+// When a restore cannot clean the store up, the keys it dropped must not come
+// back: a stale owner's key revoked upstream is not in memory, so the
+// owner's next replace alone would leave it on disk, confirmed again.
+func TestRestore_FailedCleanupDoesNotRevokeInVain(t *testing.T) {
+	opts := auth.KeyStoreLoadOptions{MaxAge: time.Hour}
+	for name, fault := range map[string]faultyStore{"mark": {failTouch: true}, "delete": {failDelete: true}} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+			p := newPerOwnerPersistent(t, dir, clock)
+			syncOwners(t, p, "rev_00000001", "org-a", "org-b")
+			ownerList(t, p, "org-a", "org-b")
+			clock.Add(50 * time.Minute)
+			syncOwners(t, p, "rev_00000002", "org-a")
+			clock.Add(20 * time.Minute) // org-b is stale now
+			if err := p.CloseKeyStore(); err != nil {
+				t.Fatal(err)
+			}
+			open := func() *auth.DynamicKeyProvider {
+				f := auth.NewDynamicKeyProvider()
+				f.SetClock(clock.Now)
+				f.SetPerOwnerVersions(true)
+				f.SetPersistRetryBackoff(time.Hour, time.Hour) // the next write repairs it, not the retry
+				fault := fault
+				fault.BadgerKeyStore = openStore(t, dir, testSecret)
+				f.SetKeyStore(&fault)
+				t.Cleanup(func() { f.CloseKeyStore() }) //nolint:errcheck
+				if _, err := f.LoadKeyStore(opts); err != nil {
+					t.Fatal(err)
+				}
+				return f
+			}
+			// A restart before any repair still finds that keys are missing.
+			f := open()
+			wantComplete(t, f, false, "org-b lost")
+			if !f.KeyStoreStatus().Dirty {
+				t.Fatal("the store lags memory and is not marked dirty")
+			}
+			// Upstream revoked org-b's key: its set is empty.
+			if err := f.ReplaceOwner("rev_00000003", "org-b", nil); err != nil {
+				t.Fatal(err)
+			}
+			g, _ := reopen(t, f, dir, clock, true, opts)
+			if authenticates(g, "k-org-b") {
+				t.Fatal("a revoked key came back")
+			}
+			wantComplete(t, g, false, "org-a was not replaced since the loss")
+		})
+	}
+}
+
+// The records stay on disk when the mark cannot be written, so a crash before
+// the repair still finds them, and knows that keys are missing.
+func TestRestore_FailedMarkKeepsTheEvidence(t *testing.T) {
+	dir := t.TempDir()
+	p := newPerOwnerPersistent(t, dir, nil)
+	syncOwners(t, p, "rev_00000001", "org-a")
+	ownerList(t, p, "org-a")
+	if err := p.CloseKeyStore(); err != nil {
+		t.Fatal(err)
+	}
+	store := &faultyStore{BadgerKeyStore: openStore(t, dir, testSecret), failTouch: true}
+	f := auth.NewDynamicKeyProvider()
+	f.SetPerOwnerVersions(true)
+	f.SetPersistRetryBackoff(time.Hour, time.Hour)
+	f.SetKeyStore(store)
+	refuse := func(auth.DynamicKeyEntry) error { return errors.New("policy") }
+	if _, err := f.LoadKeyStore(auth.KeyStoreLoadOptions{MaxAge: time.Hour, Admit: refuse}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil { // a crash: no final write
+		t.Fatal(err)
+	}
+	if got := storedKeys(t, dir); got != 1 {
+		t.Fatalf("%d key records left, want the one that could not be marked as lost", got)
+	}
+}
+
+func storedKeys(t *testing.T, dir string) int {
+	t.Helper()
+	s := openStore(t, dir, testSecret)
+	defer s.Close() //nolint:errcheck
+	snap, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(snap.Keys)
+}
+
+// A complete store that is discarded is reset to an empty one, which is not
+// complete: with no max age, the next start would restore "nothing" as if it
+// were every key.
+func TestComplete_DiscardedStore(t *testing.T) {
+	dir := t.TempDir()
+	p := newPerOwnerPersistent(t, dir, nil)
+	syncOwners(t, p, "rev_00000001", "org-a")
+	ownerList(t, p, "org-a")
+	f, rep := reopen(t, p, dir, nil, false, auth.KeyStoreLoadOptions{}) // single-tenant now
+	if rep.Discarded == "" {
+		t.Fatalf("report = %+v, want the snapshot discarded", rep)
+	}
+	wantComplete(t, f, false, "discarded")
+	for _, perOwner := range []bool{false, true} {
+		f, _ = reopen(t, f, dir, nil, perOwner, auth.KeyStoreLoadOptions{})
+		wantComplete(t, f, false, fmt.Sprintf("empty store, perOwner=%v", perOwner))
 	}
 }

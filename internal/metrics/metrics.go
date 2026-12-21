@@ -2034,6 +2034,20 @@ func (m *RouterMetrics) RegisterSemanticDecisionLog(dropped, writeErrors func() 
 	)
 }
 
+// RegisterKeysComplete exports whether the dynamic key registry is complete,
+// with either key store. Call once, only when a dynamic registry exists.
+func (m *RouterMetrics) RegisterKeysComplete(complete func() bool) {
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "hivenet_keystore_complete",
+		Help: "1 once the router waits for no more API keys from the upstream key-sync service (multi-tenant: the live-owner list received and every owner on it replaced or refused), or restored a registry that was complete.",
+	}, func() float64 {
+		if complete() {
+			return 1
+		}
+		return 0
+	}))
+}
+
 // KeyStoreSample is a point-in-time view of the persistent dynamic key
 // registry, read on every scrape (see RegisterKeyStore).
 type KeyStoreSample struct {
@@ -2044,7 +2058,6 @@ type KeyStoreSample struct {
 	RestoredSnapshotAge time.Duration
 	Restored            bool
 	Confirmed           bool
-	Complete            bool
 	SkippedEntries      uint64
 	Degraded            bool
 }
@@ -2101,10 +2114,6 @@ func (m *RouterMetrics) RegisterKeyStore(sample func() KeyStoreSample) {
 			Name: "hivenet_keystore_confirmed",
 			Help: "1 once the upstream key-sync service has sent a full replace since startup (multi-tenant: a replace, and every owner restored with keys replaced since).",
 		}, func() float64 { return b(sample().Confirmed) }),
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "hivenet_keystore_complete",
-			Help: "1 once the registry holds every key the upstream key-sync service manages (multi-tenant: the live-owner list received and every owner on it replaced or restored).",
-		}, func() float64 { return b(sample().Complete) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "hivenet_keystore_skipped_entries_total",
 			Help: "Persisted keys skipped at startup (integrity failure, invalid, expired, admission check, duplicate hash).",

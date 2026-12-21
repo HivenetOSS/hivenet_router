@@ -78,9 +78,9 @@ type OwnerState struct {
 	// ConfirmedAt is each owner's last replace from the upstream key-sync
 	// service (an owner missing from it was never confirmed).
 	ConfirmedAt map[string]time.Time
-	// Incomplete says the registry was not complete yet when it was written
+	// Complete says the registry was complete when it was written
 	// (DynamicKeyProvider.Complete); set in either versioning mode.
-	Incomplete bool
+	Complete bool
 	// Removed lists the owners whose state a write drops (never set by Load).
 	Removed []string
 }
@@ -91,7 +91,7 @@ type OwnerState struct {
 // the store records it in that write's transaction: every owner before a
 // ReplaceAll, only the owners the write changes before any other write, so
 // a write does not grow with the number of owners. Without per-owner
-// versions only Incomplete is staged. A store without this interface
+// versions only Complete is staged. A store without this interface
 // keeps only the registry-wide version.
 type OwnerVersionStore interface {
 	SetOwnerState(OwnerState)
@@ -382,17 +382,17 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	byHash := make(map[string]*DynamicKeyEntry, len(snap.Keys))
 	byID := make(map[string]*DynamicKeyEntry, len(snap.Keys))
 	var skipIDs []string
-	damaged := false // a record was lost: its key may still be valid upstream
+	lost := false // a dropped record's key may still be valid upstream
 	skip := func(id, reason string) {
 		if rep.SkippedReasons == nil {
 			rep.SkippedReasons = make(map[string]string)
 		}
 		rep.SkippedReasons[id] = reason
 		skipIDs = append(skipIDs, id)
+		lost = lost || reason != skipExpired
 	}
 	for _, pk := range snap.Keys {
 		if pk.Err != nil {
-			damaged = true
 			skip(pk.ID, pk.Err.Error())
 			continue
 		}
@@ -402,7 +402,7 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 			continue
 		}
 		if e.ExpiresAt != nil && !now.Before(*e.ExpiresAt) {
-			skip(pk.ID, "expired")
+			skip(pk.ID, skipExpired)
 			continue
 		}
 		if opts.Admit != nil {
@@ -433,14 +433,13 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	if len(skipIDs) > 0 {
 		r.ks.skipped.Add(uint64(len(skipIDs)))
 	}
-	lost := damaged || len(rep.StaleOwners) > 0
-	complete := !snap.Owners.Incomplete && !snap.ConfirmedAt.IsZero() && !lost
+	lost = lost || len(rep.StaleOwners) > 0
 	drop := append(append([]string(nil), skipIDs...), staleIDs...)
 	var cleanupErr error
-	if _, stores := r.store.(OwnerVersionStore); stores && lost && !snap.Owners.Incomplete {
+	if lost && snap.Owners.Complete {
 		// Stored before the records are dropped: once they are gone, the next
 		// start could not tell that keys are missing. When it fails, the
-		// records stay and the next start finds them again.
+		// records stay, so a start before the repair below finds them again.
 		r.stageOwnersLocked(nil)
 		if err := r.store.Touch(snap.Version, now, time.Time{}); err != nil {
 			drop = nil
@@ -448,12 +447,6 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 		}
 	}
 	if len(drop) > 0 {
-		// A record left behind is not always skipped again: a stale owner's
-		// keys, or an owner whose record was lost, depend on the owner's
-		// state, which the next replace of that owner changes, and the
-		// replace diffs against memory, where those keys no longer are. So a
-		// failed cleanup marks the store dirty (below, once the registry is
-		// installed): the next write rewrites it from memory.
 		if err := r.store.DeleteRecords(drop); err != nil {
 			cleanupErr = fmt.Errorf("key store: removing %d skipped or stale record(s): %w", len(drop), err)
 		}
@@ -470,7 +463,7 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	} else if snap.Version > r.version {
 		r.version = snap.Version
 	}
-	r.ks.complete.Store(complete)
+	r.ks.complete.Store(snap.Owners.Complete && !lost)
 	r.mu.Unlock()
 
 	r.ks.restored.Store(true)
@@ -479,10 +472,17 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	r.ks.confirmed.Store(false)
 	r.ks.lastPersistOK.Store(snap.SavedAt.UnixNano())
 	if cleanupErr != nil {
+		// Not fatal, but the records left behind must go: a later replace of
+		// their owner compares with memory, where they are not, and would
+		// leave a revoked key on disk with a fresh confirmation. The next
+		// write, or the background retry, rewrites the whole registry.
 		r.markDirtyLocked(cleanupErr)
 	}
 	return rep, nil
 }
+
+// skipExpired is the one reason to skip a persisted key that loses nothing.
+const skipExpired = "expired"
 
 // modeMismatch says why snap cannot be restored into a registry with
 // (perOwner) or without per-owner versions, "" when it can. The meta record
@@ -615,7 +615,7 @@ func (r *DynamicKeyProvider) stageOwnersLocked(owners []string) {
 	if !ok {
 		return
 	}
-	st := OwnerState{Incomplete: !r.ks.complete.Load()}
+	st := OwnerState{Complete: r.ks.complete.Load()}
 	r.mu.RLock()
 	if r.perOwner {
 		st.PerOwner = true

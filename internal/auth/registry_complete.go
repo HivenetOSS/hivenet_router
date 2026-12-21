@@ -13,24 +13,24 @@ import (
 //   - one registry version: a full replace has been applied;
 //   - per-owner versions: the live-owner list (ReconcileOwners) has been
 //     received and every owner on it has been replaced since startup. An
-//     owner whose replace was refused as invalid counts too: the router
-//     cannot hold its keys whatever it waits for, and one bad key must not
-//     keep the router from serving the other owners;
+//     owner whose replace was refused counts too (invalid content, or a key
+//     registered to another owner; not a stale version): the router cannot
+//     hold its keys whatever it waits for, and one owner must not keep the
+//     router from serving the others;
 //   - or the key store restored, with nothing lost, a registry that was
 //     complete when it was written.
 //
 // It never goes back to incomplete while the router runs: a new owner
 // upstream must not take every router out of service until its first replace.
 //
-// The state is stored (OwnerState.Incomplete): a router restarted halfway
+// The state is stored (OwnerState.Complete): a router restarted halfway
 // through its first sync, or one that lost keys at a restore, serves what it
 // restored but is not complete until every owner is replaced again.
 
 // completeness is the bookkeeping of the complete state. Guarded by
 // DynamicKeyProvider.mu, except the flag itself (keyStoreState.complete).
 type completeness struct {
-	// refused holds the owners whose last replace since startup was refused
-	// as invalid.
+	// refused holds the owners whose last replace since startup was refused.
 	refused map[string]struct{}
 	// listed says the live-owner list has been received since startup;
 	// pending holds the owners on it still to be replaced.
@@ -44,12 +44,13 @@ func (r *DynamicKeyProvider) Complete() bool { return r.ks.complete.Load() }
 
 // ReplaceRefused records that a replace for owner was refused because of what
 // it contains (not for a stale version, or a write that failed), so the
-// registry does not wait for that owner to become complete.
+// registry does not wait for that owner to become complete. It lasts until a
+// replace for owner is applied, or a live-owner list leaves owner out.
 func (r *DynamicKeyProvider) ReplaceRefused(owner string) {
 	unlock := r.lockPersist()
 	defer unlock()
 	r.mu.Lock()
-	if !r.perOwner || r.ks.complete.Load() || r.ownerConfirmed[owner] {
+	if !r.perOwner {
 		r.mu.Unlock()
 		return
 	}
@@ -58,12 +59,18 @@ func (r *DynamicKeyProvider) ReplaceRefused(owner string) {
 	version := r.version
 	r.mu.Unlock()
 	if became {
-		// A failed write marks the store dirty and is retried in the
-		// background; the push was refused anyway.
-		_ = r.persistLocked(false, nil, func(s KeyStore, now time.Time) error {
-			return s.Touch(version, now, time.Time{})
-		})
+		r.persistCompleteLocked(version)
 	}
+}
+
+// persistCompleteLocked stores that the registry became complete through a
+// push that was refused. A failed write marks the store dirty and is retried
+// in the background; the push is answered with its own error anyway. Caller
+// holds persistMu.
+func (r *DynamicKeyProvider) persistCompleteLocked(version string) {
+	_ = r.persistLocked(false, nil, func(s KeyStore, now time.Time) error {
+		return s.Touch(version, now, time.Time{})
+	})
 }
 
 // ownerSettledLocked takes owner off the pending list and reports whether
@@ -76,6 +83,11 @@ func (r *DynamicKeyProvider) ownerSettledLocked(owner string) bool {
 // ownerListLocked records the live-owner list and reports whether that made
 // the registry complete. Caller holds r.mu for writing.
 func (r *DynamicKeyProvider) ownerListLocked(live map[string]struct{}) bool {
+	for o := range r.comp.refused {
+		if _, ok := live[o]; !ok {
+			delete(r.comp.refused, o)
+		}
+	}
 	if r.ks.complete.Load() {
 		return false
 	}
@@ -107,24 +119,40 @@ type OwnerStatus struct {
 	Confirmed bool `json:"confirmed"`
 }
 
-// OwnerStatuses returns every owner with a version or a key, sorted, and the
-// owners of the live-owner list the registry still waits for, sorted. Both
-// are read under one lock, so they describe the same moment. Empty without
-// per-owner versions.
-func (r *DynamicKeyProvider) OwnerStatuses() (owners []OwnerStatus, pending []string) {
+// OwnerReport is the state of a per-owner registry at one moment.
+type OwnerReport struct {
+	Owners   []OwnerStatus // every owner with a version or a key, sorted
+	Pending  []string      // owners of the live-owner list still waited for, sorted
+	Refused  []string      // owners whose last replace was refused, sorted
+	Complete bool
+}
+
+// OwnerReport returns the state of every owner, read under one lock. Its
+// lists are empty without per-owner versions.
+func (r *DynamicKeyProvider) OwnerReport() OwnerReport {
 	r.mu.RLock()
-	owners = make([]OwnerStatus, 0, len(r.ownerVersions))
+	rep := OwnerReport{
+		Owners:   make([]OwnerStatus, 0, len(r.ownerVersions)),
+		Pending:  names(r.comp.pending),
+		Refused:  names(r.comp.refused),
+		Complete: r.ks.complete.Load(),
+	}
 	// Every write of a per-owner registry records its owner's version, so
 	// ownerVersions names every owner that has keys.
 	for o, v := range r.ownerVersions {
-		owners = append(owners, OwnerStatus{Owner: o, Version: v, Count: len(r.byOwner[o]), Confirmed: r.ownerConfirmed[o]})
-	}
-	pending = make([]string, 0, len(r.comp.pending))
-	for o := range r.comp.pending {
-		pending = append(pending, o)
+		rep.Owners = append(rep.Owners, OwnerStatus{Owner: o, Version: v, Count: len(r.byOwner[o]), Confirmed: r.ownerConfirmed[o]})
 	}
 	r.mu.RUnlock()
-	sort.Slice(owners, func(i, j int) bool { return owners[i].Owner < owners[j].Owner })
-	sort.Strings(pending)
-	return owners, pending
+	sort.Slice(rep.Owners, func(i, j int) bool { return rep.Owners[i].Owner < rep.Owners[j].Owner })
+	sort.Strings(rep.Pending)
+	sort.Strings(rep.Refused)
+	return rep
+}
+
+func names(set map[string]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for o := range set {
+		out = append(out, o)
+	}
+	return out
 }

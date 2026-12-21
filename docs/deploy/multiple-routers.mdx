@@ -144,9 +144,13 @@ HIVENET_ROUTER_JWT_SECRET=<site-secret> hivenet-agent \
   --routers router-0:50051,router-1:50051,router-2:50051
 ```
 
-The agent keeps one independent session with each router: authentication, registration, heartbeat, routing signals and re-authentication. It reconnects each session on its own, with exponential backoff from 1 s up to 30 s, with jitter. A connection attempt gives up after 3 s and the next one resolves the name again, so an agent soon finds a router that came back at another address (a Kubernetes pod).
+The agent keeps one independent session with each router: authentication, registration, heartbeat, routing signals and re-authentication. It reconnects each session on its own, with exponential backoff from 1 s up to 30 s, with jitter. A connection attempt gives up after 3 s and the next one resolves the name again (a router whose TCP and TLS handshakes always take longer than that cannot be reached), so an agent soon finds a router that came back at another address (a Kubernetes pod).
 
 Start the routers with [`--ready-when-synced`](/use-the-api/admin-endpoints#wait-for-the-keys-before-serving) so that a restarted one gets requests only once it has its keys and its agents again, and a rolling restart does not move on to the next router before that.
+
+<Warning>
+  With `--ready-when-synced`, agents must be able to reach a router that is **not ready yet**. In Kubernetes, set `publishNotReadyAddresses: true` on the headless Service they use: without it a router that is not ready has no DNS record, its agents cannot reconnect, and every restart waits 30 seconds and then serves without them.
+</Warning>
 
 - A router that is down or restarting does not affect the agent's sessions with the other routers.
 - A router that comes up later is picked up automatically.

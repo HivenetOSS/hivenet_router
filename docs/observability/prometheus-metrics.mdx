@@ -667,7 +667,7 @@ Alert on any refused push:
 
 ## Dynamic key store metrics
 
-Exported only with `--key-store=badger`.
+Exported only with `--key-store=badger`, except `hivenet_keystore_complete`, exported whenever the API auth mode is `dynamic`.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
@@ -679,7 +679,7 @@ Exported only with `--key-store=badger`.
 | `hivenet_keystore_restored_keys` | gauge | Keys installed by that restore |
 | `hivenet_keystore_restored_snapshot_age_seconds` | gauge | Age of the restored snapshot |
 | `hivenet_keystore_confirmed` | gauge | `1` once the upstream key-sync service has sent a full replace. On a `--multi-tenant` router: once a replace has been applied and every owner restored with keys has been replaced since startup (or has no keys left) |
-| `hivenet_keystore_complete` | gauge | `1` once the router holds every key it waits for (see [Readiness](/use-the-api/admin-endpoints#wait-for-the-keys-before-serving)) |
+| `hivenet_keystore_complete` | gauge | `1` once the router waits for no more API keys (see [Readiness](/use-the-api/admin-endpoints#wait-for-the-keys-before-serving)) |
 | `hivenet_keystore_skipped_entries_total` | counter | Persisted keys skipped at startup |
 
 Suggested alerts:

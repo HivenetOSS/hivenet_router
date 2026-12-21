@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -306,7 +308,7 @@ func TestAdminKeys_ListOwners(t *testing.T) {
 			t.Fatalf("%s: %d %s, want %s", when, code, got, body)
 		}
 	}
-	want("empty", `{"complete":false,"count":0,"owners":[],"pending_owners":[]}`)
+	want("empty", `{"complete":false,"count":0,"owners":[],"pending_owners":[],"refused_owners":[]}`)
 	if w := a.put("b1", "org-b", "", "rev_00000007"); w.Code != http.StatusOK {
 		t.Fatal(w.Body)
 	}
@@ -317,7 +319,7 @@ func TestAdminKeys_ListOwners(t *testing.T) {
 		t.Fatal(out)
 	}
 	owners := `"owners":[{"owner":"org-a","version":"rev_00000003","count":2,"confirmed":true},{"owner":"org-b","version":"rev_00000007","count":1,"confirmed":false}]`
-	want("pending", `{"complete":false,"count":2,`+owners+`,"pending_owners":["org-b","org-c"]}`)
+	want("pending", `{"complete":false,"count":2,`+owners+`,"pending_owners":["org-b","org-c"],"refused_owners":[]}`)
 
 	// org-b's set is stale: refused, and still waited for. org-c's is invalid:
 	// refused, and no longer waited for.
@@ -327,7 +329,7 @@ func TestAdminKeys_ListOwners(t *testing.T) {
 	if w := a.replace("?owner=org-c", "rev_00000001", ownerEntry("c1", "org-c"), ownerEntry("c1", "org-c")); w.Code != http.StatusBadRequest {
 		t.Fatalf("a duplicate id: %d", w.Code)
 	}
-	want("org-c refused", `{"complete":false,"count":2,`+owners+`,"pending_owners":["org-b"]}`)
+	want("org-c refused", `{"complete":false,"count":2,`+owners+`,"pending_owners":["org-b"],"refused_owners":["org-c"]}`)
 	if w := a.replace("?owner=org-b", "rev_00000008"); w.Code != http.StatusOK {
 		t.Fatal(w.Body)
 	}
@@ -336,19 +338,70 @@ func TestAdminKeys_ListOwners(t *testing.T) {
 	}
 }
 
-// An invalid entry (refused before it reaches the registry) releases its
-// owner too.
-func TestAdminKeys_InvalidEntryIsNotWaitedFor(t *testing.T) {
-	a := newOwnerAPI(t, true)
-	if code, out := a.reconcile(map[string]any{"owners": []string{"org-a"}}); code != http.StatusOK {
-		t.Fatal(out)
+// cutBody fails halfway, as a connection that drops does.
+type cutBody struct{ io.Reader }
+
+func (b cutBody) Read(p []byte) (int, error) {
+	if n, err := b.Reader.Read(p); err == nil {
+		return n, nil
 	}
-	bad := ownerEntry("a1", "org-a")
-	bad["key_hash"] = "not-a-hash"
-	if w := a.replace("?owner=org-a", "rev_00000001", bad); w.Code != http.StatusBadRequest {
-		t.Fatalf("invalid entry: %d %s", w.Code, w.Body)
+	return 0, io.ErrUnexpectedEOF
+}
+
+// A replace that can never be applied as sent releases its owner, whatever is
+// wrong with it; one that may pass next time does not.
+func TestAdminKeys_WhichRefusalsAreNotWaitedFor(t *testing.T) {
+	entry := func(field string, v any) map[string]any {
+		e := ownerEntry("a1", "org-a")
+		e[field] = v
+		return e
 	}
-	if !a.reg.Complete() {
-		t.Fatal("the registry waits for an owner whose keys it refuses")
+	body := func(version string, keys ...any) string {
+		b, _ := json.Marshal(map[string]any{"version": version, "keys": keys})
+		return string(b)
+	}
+	for name, tc := range map[string]struct {
+		body     string
+		cut      bool
+		code     int
+		complete bool
+	}{
+		"invalid hash":            {body: body("rev_00000005", entry("key_hash", "x")), code: 400, complete: true},
+		"wrong JSON type":         {body: body("rev_00000005", entry("allowed_models", "m")), code: 400, complete: true},
+		"malformed JSON":          {body: `{"version":"rev_00000005","keys":[}`, code: 400, complete: true},
+		"no version":              {body: body(""), code: 400, complete: true},
+		"too large":               {body: `{"version":"` + strings.Repeat("v", 16<<20) + `"}`, code: 400, complete: true},
+		"key of another owner":    {body: body("rev_00000005", map[string]any{"id": "b1", "key_hash": tokenHash("tok-b1"), "owner": "org-a", "name": "n", "enabled": true}), code: 409, complete: true},
+		"stale version":           {body: body("rev_00000001"), code: 409},
+		"connection cut mid-body": {body: body("rev_00000005", entry("name", "n")), cut: true, code: 400},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newOwnerAPI(t, true)
+			for _, id := range []string{"a0", "b1"} {
+				if w := a.put(id, "org-"+id[:1], "", "rev_00000002"); w.Code != http.StatusOK {
+					t.Fatal(w.Body)
+				}
+			}
+			if code, out := a.reconcile(map[string]any{"owners": []string{"org-a", "org-b"}}); code != http.StatusOK {
+				t.Fatal(out)
+			}
+			if w := a.replace("?owner=org-b", "rev_00000003", ownerEntry("b1", "org-b")); w.Code != http.StatusOK {
+				t.Fatal(w.Body)
+			}
+			var r io.Reader = strings.NewReader(tc.body)
+			if tc.cut {
+				r = cutBody{io.LimitReader(r, int64(len(tc.body)/2))}
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/admin/api-keys/replace?owner=org-a", r)
+			a.h.ReplaceAPIKeys(c)
+			if w.Code != tc.code {
+				t.Fatalf("%d %.200s, want %d", w.Code, w.Body, tc.code)
+			}
+			if got := a.reg.Complete(); got != tc.complete {
+				t.Fatalf("complete = %v, want %v", got, tc.complete)
+			}
+		})
 	}
 }

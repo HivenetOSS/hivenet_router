@@ -598,6 +598,9 @@ func New(cfg *config.Config) (*Router, error) {
 			keyRegistry.CloseKeyStore() //nolint:errcheck
 		}
 	}()
+	if keyRegistry != nil {
+		routerMetrics.RegisterKeysComplete(keyRegistry.Complete)
+	}
 	if keyRegistry != nil && cfg.KeyStoreBackend == "badger" {
 		routerMetrics.RegisterKeyStore(func() metrics.KeyStoreSample {
 			st := keyRegistry.KeyStoreStatus()
@@ -609,7 +612,6 @@ func New(cfg *config.Config) (*Router, error) {
 				RestoredSnapshotAge: st.RestoredSnapshotAge,
 				Restored:            st.Restored,
 				Confirmed:           st.Confirmed,
-				Complete:            st.Complete,
 				SkippedEntries:      st.SkippedEntries,
 				Degraded:            st.Degraded,
 			}

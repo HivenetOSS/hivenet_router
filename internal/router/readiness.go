@@ -31,14 +31,13 @@ func (r *Router) syncReadiness() func() string {
 	var agentsHere atomic.Bool
 	var last atomic.Pointer[string]
 	return func() string {
-		reason, missing := "", 0
+		reason, missing, known := "", 0, true
 		switch {
 		case !r.keyRegistry.Complete():
 			reason = "waiting for the API keys"
 		case r.redirect != nil && !r.redirect.Map.Received():
 			reason = "waiting for the sibling map"
 		case r.shared != nil && !agentsHere.Load():
-			var known bool
 			if missing, known = r.missingAgents(); (missing > 0 || !known) && time.Now().Before(deadline) {
 				reason = "waiting for the agents"
 			} else {
@@ -49,6 +48,8 @@ func (r *Router) syncReadiness() func() string {
 			switch {
 			case reason != "":
 				log.Infof("Not ready: %s", reason)
+			case !known:
+				log.Warnf("Ready, but the shared store did not say within %v which agents the other routers of the site serve: some may not be connected to this one yet", r.cfg.ReadyAgentWait)
 			case missing > 0:
 				log.Warnf("Ready, but %d agent(s) that other routers of the site serve did not connect to this one within %v", missing, r.cfg.ReadyAgentWait)
 			default:
@@ -60,7 +61,8 @@ func (r *Router) syncReadiness() func() string {
 }
 
 // missingAgents counts the agents that other routers of the site serve and
-// this one does not. known is false until the shared store has answered.
+// this one does not. known is false while the shared store cannot
+// tell (see shared.Store.PeerAgents).
 func (r *Router) missingAgents() (n int, known bool) {
 	peers, known := r.shared.PeerAgents()
 	here := map[string]bool{}

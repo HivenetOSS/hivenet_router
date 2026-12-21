@@ -30,6 +30,7 @@ const (
 type syncedRouter struct {
 	t    *testing.T
 	base string
+	r    *router.Router
 	stop func()
 }
 
@@ -41,8 +42,8 @@ func startSyncedRouter(t *testing.T, mutate ...func(*config.Config)) *syncedRout
 			m(c)
 		}
 	}})
-	base, _, stop := launchRouter(t, cfg)
-	return &syncedRouter{t: t, base: base, stop: stop}
+	base, rt, stop := launchRouter(t, cfg)
+	return &syncedRouter{t: t, base: base, r: rt, stop: stop}
 }
 
 // ready returns what /ready answers: "" when ready, else the reason.
@@ -190,10 +191,51 @@ func TestReadyWhenSynced_WaitsForTheAgents(t *testing.T) {
 		t.Fatal("r1 is ready but cannot serve the model r0 serves")
 	}
 
+	// A later agent that r1 never gets does not take it out of service.
+	startMultiHomeAgent(t, nil, startStubBackend(t).URL, 10, fmt.Sprintf("127.0.0.1:%d", port0))
+	waitFor(t, 20*time.Second, "the second agent on r0", func() bool { return len(r0.r.GetRoutingTable()) == 2 })
+	time.Sleep(500 * time.Millisecond) // r1 has read r0's new list
+	r1.wantUnready("")
+
 	// r2 is unknown to the agent.
 	r2 := start("r2", freePort(t), 4*time.Second)
 	waitFor(t, 3*time.Second, "r2 waiting for the agent", func() bool { return r2.ready() == waitAgents })
 	waitFor(t, 10*time.Second, "r2 ready without the agent", func() bool { return r2.ready() == "" })
+}
+
+// TestReadyWhenSynced_StoreDown: without the shared store the router cannot
+// know the other routers' agents; it waits ReadyAgentWait, then serves.
+func TestReadyWhenSynced_StoreDown(t *testing.T) {
+	var metricsPort string
+	r := startSyncedRouter(t, multiTenantOn(t), func(c *config.Config) {
+		c.SyncValkeyAddrs = fmt.Sprintf("127.0.0.1:%d", freePort(t))
+		c.ReadyAgentWait = 4 * time.Second
+		metricsPort = c.MetricsPort
+	})
+	complete := func() string { // exported with the memory key store too
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1"+metricsPort+"/metrics", nil)
+		req.Header.Set("Authorization", "Bearer "+mtMetricsToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close() //nolint:errcheck
+		b, _ := io.ReadAll(resp.Body)
+		_, v, _ := strings.Cut(string(b), "\nhivenet_keystore_complete ")
+		v, _, _ = strings.Cut(v, "\n")
+		return v
+	}
+	if got := complete(); got != "0" {
+		t.Fatalf("hivenet_keystore_complete = %q before the keys", got)
+	}
+	r.replace("org-a")
+	r.push("/admin/api-keys/owners", `{"owners":["org-a"]}`)
+	if got := complete(); got != "1" {
+		t.Fatalf("hivenet_keystore_complete = %q with the keys", got)
+	}
+	r.wantUnready(waitAgents)
+	waitFor(t, 10*time.Second, "ready without the store", func() bool { return r.ready() == "" })
 }
 
 // TestReadyWhenSynced_NeedsDynamicKeys: with static keys nothing is pushed,

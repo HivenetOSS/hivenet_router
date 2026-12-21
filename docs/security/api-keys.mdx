@@ -906,7 +906,7 @@ The persisted registry is a **warm-start cache**, never a second source of truth
 ### What is stored
 
 - one record per key: the SHA-256 key hash and metadata, never the raw bearer key
-- a meta record: schema, registry version, the time of the last write, the time of the last full replace from key-sync, and whether the registry was still incomplete.
+- a meta record: schema, registry version, the time of the last write, the time of the last full replace from key-sync, and whether the registry was complete.
 - on a `--multi-tenant` router, one record per owner: its version and the time of its last replace. An older router ignores these records
 - every record carries an HMAC-SHA256 keyed by a secret derived (HKDF) from the router-only key-store secret; records that do not verify are rejected. The JWT secret is deliberately not used: every agent holds it
 

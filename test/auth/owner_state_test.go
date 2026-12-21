@@ -379,8 +379,8 @@ func TestOwnerState_MultiToSingleTenantDiscardsSnapshot(t *testing.T) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	if fmt.Sprint(keys) != "[confirmed_at gen saved_at schema version]" {
-		t.Fatalf("single-tenant meta record fields = %v, want the pre-per-owner shape", keys)
+	if fmt.Sprint(keys) != "[complete confirmed_at gen saved_at schema version]" {
+		t.Fatalf("single-tenant meta record fields = %v, want the pre-per-owner shape and complete", keys)
 	}
 }
 

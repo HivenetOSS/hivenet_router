@@ -36,7 +36,7 @@ func TestAuthClient_GivesUpOnASilentAddress(t *testing.T) {
 	if _, err := c.AuthenticateWithTimeout("token", &pb.AgentMetadata{}, 30*time.Second); err == nil {
 		t.Fatal("authenticated against a silent address")
 	}
-	if d := time.Since(start); d > 8*time.Second {
+	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("gave up after %v, want about 3 s", d)
 	}
 }
