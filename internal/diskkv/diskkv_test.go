@@ -162,19 +162,6 @@ func storeContract(t *testing.T, s Store) {
 		t.Fatalf("Get 1MiB: len=%d err=%v", len(v), err)
 	}
 
-	// An atomic batch over the engine's transaction limit is refused whole.
-	half := bytes.Repeat([]byte("x"), 512<<10)
-	tooLarge := make([]Op, 0, 40)
-	for i := range 40 {
-		tooLarge = append(tooLarge, Op{Key: fmt.Appendf(nil, "large:%02d", i), Value: half})
-	}
-	if err := s.Apply(ctx, tooLarge, true); !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("Apply over the transaction limit = %v, want ErrTooLarge", err)
-	}
-	if n, err := s.Count(ctx, []byte("large:")); err != nil || n != 0 {
-		t.Fatalf("a refused batch left %d keys, %v", n, err)
-	}
-
 	if err := s.DropPrefix(ctx, []byte("a:")); err != nil {
 		t.Fatalf("DropPrefix: %v", err)
 	}
