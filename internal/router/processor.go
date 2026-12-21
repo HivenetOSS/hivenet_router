@@ -1031,6 +1031,11 @@ func (p *RequestProcessor) drainStream(
 		truncReason = "upstream_error"
 	case !clientGone && meter.SawEvents() && !meter.SawTerminal():
 		truncReason = "missing_terminal"
+	case !clientGone && meter.Empty():
+		// The backend sent headers and then nothing, and the agent closed the
+		// stream cleanly (its idle timeout fired). A 200 with no body is a
+		// failed request: the client gets the error frame and pays nothing.
+		truncReason = "missing_terminal"
 	}
 	if billingCut != "" {
 		// frame written above
@@ -1073,6 +1078,7 @@ func (p *RequestProcessor) drainStream(
 	pending.StreamedPromptTokens.Store(int64(prompt))
 	pending.StreamedCompletionTokens.Store(int64(completion))
 	pending.StreamedPromptExact.Store(meter.HaveUsage())
+	pending.StreamedCompletionExact.Store(meter.CompletionExact())
 	// Cached input: the engine's count only (OpenAI final usage chunk,
 	// Anthropic message_start / message_delta), bounded to the prompt.
 	rawCached, reported := meter.Cached()
