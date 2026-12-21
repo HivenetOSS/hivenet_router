@@ -100,15 +100,13 @@ func (r *CertReloader) Reload() (bool, error) {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	refuse := func(format string, args ...any) (bool, error) {
-		r.refusedCert, r.refusedKey = certPEM, keyPEM
-		return false, fmt.Errorf("admin TLS certificate %s: "+format, append([]any{r.certFile}, args...)...)
-	}
 	if !now.Before(leaf.NotAfter) {
-		return refuse("expired at %s", leaf.NotAfter.UTC().Format(time.RFC3339))
+		r.refusedCert, r.refusedKey = certPEM, keyPEM
+		return false, fmt.Errorf("admin TLS certificate %s: expired at %s", r.certFile, leaf.NotAfter.UTC().Format(time.RFC3339))
 	}
 	if r.cert != nil && leaf.NotAfter.Before(r.notAfter) {
-		return refuse("expires at %s, before the certificate in use (%s)", leaf.NotAfter.UTC().Format(time.RFC3339), r.notAfter.UTC().Format(time.RFC3339))
+		r.refusedCert, r.refusedKey = certPEM, keyPEM
+		return false, fmt.Errorf("admin TLS certificate %s: expires at %s, before the certificate in use (%s)", r.certFile, leaf.NotAfter.UTC().Format(time.RFC3339), r.notAfter.UTC().Format(time.RFC3339))
 	}
 	r.cert, r.certPEM, r.keyPEM, r.notAfter = &cert, certPEM, keyPEM, leaf.NotAfter
 	r.refusedCert, r.refusedKey = nil, nil
