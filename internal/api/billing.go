@@ -128,6 +128,7 @@ func billingTicket(c *gin.Context) *billing.Ticket {
 //   - answered by a provider (the customer's own, BYOK): discarded, the
 //     customer pays that provider;
 //   - a stream the backend broke (truncated): interrupted, not billed;
+//   - the router force-closed the connection on shutdown: interrupted, not billed;
 //   - the client went away: aborted, billed for what was served;
 //   - an error after reaching a backend: error, billed for what it reports;
 //   - otherwise ok.
@@ -144,22 +145,30 @@ func finishBilling(c *gin.Context, t *billing.Ticket) {
 		t.Discard()
 		return
 	}
-	outcome, reason := billing.OutcomeOK, ""
+	outcome, reason := billingOutcome(c)
+	if c.GetString(auditKeyCachedSource) == cachedSourceExact {
+		t.SetCached(auditInt(c, auditKeyCachedInputTokens)) // only what the backend reported
+	}
+	t.Finish(in, out, c.GetBool(ctxKeyUsageExact), outcome, reason)
+}
+
+// billingOutcome classifies how the request ended, in the order finishBilling documents.
+func billingOutcome(c *gin.Context) (outcome, reason string) {
+	outcome = billing.OutcomeOK
 	switch status := c.Writer.Status(); {
 	// Truncation first: drainStream leaves it empty when the client really
 	// left, so a set reason is a platform failure. A client that closes on
 	// the error frame must not turn it into a charge.
 	case c.GetString(ctxKeyStreamTruncated) != "":
 		outcome, reason = billing.OutcomeInterrupted, c.GetString(ctxKeyStreamTruncated)
+	case c.Request.Context().Err() != nil && forceClosed.Load():
+		outcome, reason = billing.OutcomeInterrupted, billing.ReasonShutdown
 	case c.Request.Context().Err() != nil:
 		outcome, reason = billing.OutcomeAborted, billing.ReasonClientGone
 	case status >= 400 && c.GetString(auditKeyErrorCode) != "":
 		outcome = billing.OutcomeError
 	}
-	if c.GetString(auditKeyCachedSource) == cachedSourceExact {
-		t.SetCached(auditInt(c, auditKeyCachedInputTokens)) // only what the backend reported
-	}
-	t.Finish(in, out, c.GetBool(ctxKeyUsageExact), outcome, reason)
+	return outcome, reason
 }
 
 func auditInt(c *gin.Context, key string) int {

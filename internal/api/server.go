@@ -31,6 +31,10 @@ var lastAccessWriter atomic.Pointer[bounded.BoundedWriter]
 // down, letting a load balancer stop routing to it before the listener closes.
 var draining atomic.Bool
 
+// forceClosed is set just before Shutdown force-closes connections, so the
+// request contexts it cancels are not mistaken for clients that left.
+var forceClosed atomic.Bool
+
 // SetDraining marks the process as shutting down for the /ready probe.
 func SetDraining() { draining.Store(true) }
 
@@ -429,6 +433,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	if err := s.httpServer.Shutdown(ctx); err != nil {
+		forceClosed.Store(true)
 		_ = s.httpServer.Close()
 		// Wait briefly for the cancelled handlers to run their deferred audit
 		// write before the caller closes the audit writer.
