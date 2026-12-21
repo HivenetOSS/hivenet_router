@@ -492,3 +492,53 @@ func TestDrainStream_DeadlineCutIsReportedAsDeadline(t *testing.T) {
 		})
 	}
 }
+
+// A backend that sends headers and then nothing: the agent closes the stream
+// cleanly once its idle timeout fires. That is a failed request, not an empty
+// success: the client gets the error frame and the stream is not billed.
+func TestDrainStream_EmptyBodyIsTruncated(t *testing.T) {
+	agent := drainTestAgent(t)
+	p := newTestProcessor(t)
+	pending := newDrainPending()
+	pr, pw := io.Pipe()
+	go p.drainStream(agent, pending, pw, newStreamingResponse(io.NopCloser(strings.NewReader(""))), func() {}, NewSSETokenMeter(),
+		"EU-France", "vllm", "test-model", 5.0, func() { agent.DecrementLoad() })
+	out, err := io.ReadAll(pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), truncatedFrameMarker) {
+		t.Fatalf("an empty 200 body must carry the error frame; got %q", out)
+	}
+	if got, _ := pending.StreamTruncated.Load().(string); got != "missing_terminal" {
+		t.Fatalf("StreamTruncated = %q, want missing_terminal (unbilled)", got)
+	}
+}
+
+// A /v1/messages stream cut after message_start: the totals handed to billing
+// carry the estimated completion and are not exact.
+func TestDrainStream_AnthropicCutBeforeFinalUsageIsEstimated(t *testing.T) {
+	agent := drainTestAgent(t)
+	p := newTestProcessor(t)
+	pending := newDrainPending()
+	pending.Path = "/v1/messages"
+	pending.StreamDone = make(chan struct{})
+	text := strings.Repeat("abcd", 50)
+	body := io.NopCloser(strings.NewReader(anthropicEvents(
+		`{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"`+text+`"}}`,
+	)))
+	pr, pw := io.Pipe()
+	go p.drainStream(agent, pending, pw, newStreamingResponse(body), func() {}, NewSSETokenMeter(),
+		"EU-France", "vllm", "test-model", 5.0, func() { agent.DecrementLoad() })
+	if _, err := io.ReadAll(pr); err != nil {
+		t.Fatal(err)
+	}
+	<-pending.StreamDone
+	if got := pending.StreamedCompletionTokens.Load(); got < 40 {
+		t.Fatalf("StreamedCompletionTokens = %d, want the estimate (~50), not message_start's 1", got)
+	}
+	if pending.StreamedCompletionExact.Load() {
+		t.Fatal("a cut stream's completion must not be marked exact")
+	}
+}
