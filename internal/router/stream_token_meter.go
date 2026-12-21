@@ -270,7 +270,13 @@ func (m *SSETokenMeter) SawTerminal() bool { return m.sawTerminal }
 // from the original request messages, completion from the accumulated deltas.
 func (m *SSETokenMeter) Tokens(req *domain.ChatRequest) (prompt, completion int) {
 	if m.haveUsage {
-		return m.usagePrompt, m.usageCompletion
+		completion = m.usageCompletion
+		if !m.sawTerminal {
+			// A cut stream never reached its final usage: message_start
+			// carries the prompt with a near-zero output count.
+			completion = max(completion, domain.EstimateTokens([]string{m.content.String()}))
+		}
+		return m.usagePrompt, completion
 	}
 	if req != nil {
 		prompt = domain.EstimateTokens(domain.GetMessageSlice(req.Messages))
