@@ -76,7 +76,7 @@ func main() {
 	routers := flag.String("routers", os.Getenv("HIVENET_AGENT_ROUTERS"), "Comma-separated gRPC addresses of every router of the site, each reaching one specific router (never a load balancer; in Kubernetes, headless-Service pod DNS); the agent keeps a session with each, and also with every router these list as part of the site (routers with --advertise-grpc-addr). Overrides --router-grpc (env: HIVENET_AGENT_ROUTERS)")
 	routerP2P := flag.String("router-p2p", cfg.RouterP2PAddr, "Unused: each router sends its libp2p address in the auth response")
 	tagsStr := flag.String("tags", strings.Join(cfg.Tags, ","), "Comma-separated tags")
-	httpTimeout := flag.Duration("http-timeout", cfg.HTTPTimeout, "HTTP timeout for backend requests")
+	httpTimeout := flag.Duration("http-timeout", cfg.HTTPTimeout, "HTTP timeout for backend requests; for a streaming response it bounds the wait for the first byte, and the router's request deadline bounds the stream")
 	streamWriteTimeout := flag.Duration("stream-write-timeout", cfg.StreamWriteIdleTimeout, "Rolling per-chunk deadline for writing a streaming response back to the router; bounds how long a stalled write may block before the stream is released (0 disables)")
 	identityPath := flag.String("identity-path", cfg.IdentityPath, "Path to the persistent libp2p private key file (stable peer ID across restarts)")
 	p2pListenPort := flag.Int("p2p-listen-port", cfg.P2PListenPort, "Local libp2p port, bound to 127.0.0.1 only (0 = random). The agent needs no inbound port: it dials the router.")

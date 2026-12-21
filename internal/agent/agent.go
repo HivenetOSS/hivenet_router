@@ -82,6 +82,11 @@ type Agent struct {
 	cfg        *config.AgentConfig
 	engine     Engine
 	httpClient *http.Client
+	// streamClient serves streaming inference. It has no total timeout (that would
+	// cap every stream at HTTPTimeout): the router's deadline, applied to the
+	// request context by track, bounds the stream, and HTTPTimeout bounds the wait
+	// for the first byte. nil falls back to httpClient (see streamingClient).
+	streamClient *http.Client
 
 	// engineVersion is the backend's version as the engine reported it
 	// (VersionReporter), a string; unset when unknown. Read at startup,
@@ -165,8 +170,25 @@ func NewAgent(cfg *config.AgentConfig, engine Engine) *Agent {
 			Timeout:   cfg.HTTPTimeout,
 			Transport: BackendTransport(nil, cfg.BackendAPIKey, cfg.BackendURL, cfg.HealthURL),
 		},
-		stopCh: make(chan struct{}),
+		streamClient: newStreamClient(cfg),
+		stopCh:       make(chan struct{}),
 	}
+}
+
+// newStreamClient is the backend client for streaming responses: no total timeout,
+// but the backend must start answering within cfg.HTTPTimeout.
+func newStreamClient(cfg *config.AgentConfig) *http.Client {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.ResponseHeaderTimeout = cfg.HTTPTimeout
+	return &http.Client{Transport: BackendTransport(base, cfg.BackendAPIKey, cfg.BackendURL, cfg.HealthURL)}
+}
+
+// streamingClient is the client for a streaming inference call.
+func (a *Agent) streamingClient() *http.Client {
+	if a.streamClient != nil {
+		return a.streamClient
+	}
+	return a.httpClient
 }
 
 // Stop signals the daemon to shut down gracefully.
@@ -1017,7 +1039,7 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 				return fw, fw.flush
 			}))
 		}
-		err := forwardStreamingResponse(ctx, w, a.cfg.BackendURL, a.httpClient,
+		err := forwardStreamingResponse(ctx, w, a.cfg.BackendURL, a.streamingClient(),
 			chatReq.RawBytes, a.engine.Name(), opts...)
 		if err == nil {
 			a.served(pr, chatReq.RawBytes)

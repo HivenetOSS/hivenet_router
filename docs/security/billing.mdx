@@ -46,6 +46,8 @@ Every finished request has one final record. Its `outcome` says whether it is bi
 | `interrupted` | `upstream_error`, `missing_terminal` | No | The backend's stream broke mid-generation |
 | `interrupted` | `discarded` | No | The request had sent a running count but ended without being billed (zero tokens) |
 
+A stream that ends before the backend sends its usage (a deadline cut, a client disconnect, a billing cut) has no exact count. Its output tokens are estimated from the text delivered, at one token per four bytes, and the record is marked `exact: false`. On short tests the estimate ran from about 5% under to 40% over the backend's own count, depending on the text, so treat the amount of such a request as approximate.
+
 A router that dies without a spool (or loses its disk) cannot close its running requests itself. Every record carries the router's `instance` (new on every start) and every drain carries a heartbeat: the service closes the open requests of an instance whose heartbeats stop, with these rules:
 
 - It closes them only after **5 minutes** without a heartbeat from the instance, and only while it is still receiving `/usage` from other routers. If nothing arrives from any router, it is an outage, not a dead router: it waits for the stale ceiling.
