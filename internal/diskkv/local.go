@@ -48,6 +48,8 @@ func mapErr(err error) error {
 		return ErrNotFound
 	case errors.Is(err, badger.ErrNoRewrite):
 		return ErrNoRewrite
+	case errors.Is(err, badger.ErrTxnTooBig):
+		return ErrTooLarge
 	case errors.Is(err, badger.ErrDBClosed):
 		return ErrClosed
 	default:

@@ -493,7 +493,7 @@ func (b *BadgerKeyStore) Reset(savedAt time.Time) error {
 // Apply implements KeyStoreBatch: one transaction deleting del's records,
 // writing put's and the meta record (version, saved_at and, when non-zero,
 // confirmed_at), so an owner-scoped change is all-or-nothing on disk without
-// rewriting a whole generation. A change too large for one badger
+// rewriting a whole generation. A change too large for one
 // transaction returns ErrKeyStoreBatchTooLarge with nothing written.
 func (b *BadgerKeyStore) Apply(version string, put []DynamicKeyEntry, del []string, savedAt, confirmedAt time.Time) error {
 	b.mu.Lock()
@@ -510,33 +510,23 @@ func (b *BadgerKeyStore) Apply(version string, put []DynamicKeyEntry, del []stri
 	if err != nil {
 		return err
 	}
-	txn := b.db.NewTransaction(true)
-	defer txn.Discard()
-	tooBig := func(err error) error {
-		if errors.Is(err, badger.ErrTxnTooBig) {
-			return ErrKeyStoreBatchTooLarge
-		}
-		return fmt.Errorf("key store: apply: %w", err)
-	}
+	ops := make([]diskkv.Op, 0, len(del)+len(put)+1)
 	for _, id := range del {
-		if err := txn.Delete(recordKey(b.gen, id)); err != nil {
-			return tooBig(err)
-		}
+		ops = append(ops, diskkv.Op{Key: recordKey(b.gen, id), Delete: true})
 	}
 	for _, e := range put {
 		k, v, err := b.sealEntry(b.gen, e)
 		if err != nil {
 			return err
 		}
-		if err := txn.Set(k, v); err != nil {
-			return tooBig(err)
+		ops = append(ops, diskkv.Op{Key: k, Value: v})
+	}
+	ops = append(ops, diskkv.Op{Key: []byte(keyStoreMetaKey), Value: mv})
+	if err := b.kv.Apply(context.Background(), ops, true); err != nil {
+		if errors.Is(err, diskkv.ErrTooLarge) {
+			return ErrKeyStoreBatchTooLarge
 		}
-	}
-	if err := txn.Set([]byte(keyStoreMetaKey), mv); err != nil {
-		return tooBig(err)
-	}
-	if err := txn.Commit(); err != nil {
-		return tooBig(err)
+		return fmt.Errorf("key store: apply: %w", err)
 	}
 	b.confirmedAt = conf
 	return nil
