@@ -73,7 +73,7 @@ enforces it:
 - Log printf-style (`Debugf`, `Infof`, ...), never with structured fields
   (`zap.Any`, `Infow`, `With`, `log/slog`): those encode values as JSON.
 
-The guards in `internal/domain/content_guard_test.go` type-check every package
+The guards in `test/domain/content_guard_test.go` type-check every package
 of the module (not tests nor generated code) and fail on a new plain content
 field (`TestContentGuard`), a structured log call
 (`TestContentGuard_PrintfLogsOnly`) or content handed to a log call, an
@@ -82,7 +82,7 @@ when one of its words does (`body`, `prompt`, `message`, `text`, `buf`,
 `delta`, `url`, ...). A field or an argument that matches but holds no
 content goes in `notContent` / `notContentArgs`, with the reason.
 `TestContentGuard_Fixture` runs the checkers on
-`internal/domain/testdata/guardfixture`, which holds every known way around
+`test/domain/testdata/guardfixture`, which holds every known way around
 them: add a case there when you change a checker.
 
 ### Regenerating protobuf

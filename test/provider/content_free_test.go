@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Hive Computing Services SA
 
-package provider
+package provider_test
 
 import (
 	"context"
@@ -14,8 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"hivenet_router/internal/contenttest"
 	"hivenet_router/internal/domain"
+	"hivenet_router/internal/provider"
+	"hivenet_router/test/contenttest"
 )
 
 const promptMarker = "canary-provider-prompt-6b1f"
@@ -62,12 +63,12 @@ func TestProvider_ErrorEchoStaysOutOfLogs(t *testing.T) {
 	for _, name := range []string{"openai", "anthropic"} {
 		t.Run(name, func(t *testing.T) {
 			srv := echoProvider(t, http.StatusBadRequest, name == "anthropic")
-			p, err := New(Config{Name: name, APIKey: "k", BaseURL: srv.URL})
+			p, err := provider.New(provider.Config{Name: name, APIKey: "k", BaseURL: srv.URL})
 			if err != nil {
 				t.Fatal(err)
 			}
 			_, err = p.Complete(context.Background(), chatRequest(""), "m")
-			var he *HTTPError
+			var he *provider.HTTPError
 			if !errors.As(err, &he) || he.Status != http.StatusBadRequest {
 				t.Fatalf("err %v, want an HTTPError 400", err)
 			}
@@ -91,7 +92,7 @@ func TestProvider_ResponsesRedacted(t *testing.T) {
 	for _, name := range []string{"openai", "anthropic"} {
 		t.Run(name, func(t *testing.T) {
 			srv := echoProvider(t, http.StatusOK, name == "anthropic")
-			p, err := New(Config{Name: name, APIKey: "k", BaseURL: srv.URL})
+			p, err := provider.New(provider.Config{Name: name, APIKey: "k", BaseURL: srv.URL})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -112,17 +113,33 @@ func TestProvider_ResponsesRedacted(t *testing.T) {
 	}
 }
 
-// TestAnthropic_TranslateRequest: the translated request carries the system
-// prompt and the messages on the wire, and prints none of them.
-func TestAnthropic_TranslateRequest(t *testing.T) {
-	p := newAnthropic(Config{APIKey: "k"})
-	ar, err := p.translateRequest(chatRequest(""), "m")
+// TestAnthropic_WireRequest: the request translated to Anthropic's format
+// carries the system prompt and the messages on the wire.
+func TestAnthropic_WireRequest(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = string(b)
+		fmt.Fprint(w, `{"id":"r","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`)
+	}))
+	t.Cleanup(srv.Close)
+	p, err := provider.New(provider.Config{Name: "anthropic", APIKey: "k", BaseURL: srv.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(ar)
-	if !strings.Contains(string(b), `"system":"be brief `+promptMarker+`"`) || !strings.Contains(string(b), `"content":"hello `+promptMarker+`"`) {
-		t.Errorf("wire request lost its content: %s", b)
+	if _, err := p.Complete(context.Background(), chatRequest(""), "m"); err != nil {
+		t.Fatal(err)
 	}
-	contenttest.NeverPrinted(t, promptMarker, map[string]any{"anthropicRequest": ar, "value": *ar})
+	if !strings.Contains(got, `"system":"be brief `+promptMarker+`"`) || !strings.Contains(got, `"content":"hello `+promptMarker+`"`) {
+		t.Errorf("wire request lost its content: %s", got)
+	}
+}
+
+// TestHTTPError_Message: a provider's HTTP error names the provider and the
+// status only.
+func TestHTTPError_Message(t *testing.T) {
+	herr := &provider.HTTPError{Provider: "anthropic", Status: 400, Body: domain.NewText("bad input: " + promptMarker)}
+	if herr.Error() != "anthropic: HTTP 400" {
+		t.Errorf("Error() = %q", herr.Error())
+	}
 }

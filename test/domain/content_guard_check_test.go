@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Hive Computing Services SA
 
-package domain
+package domain_test
 
 // The checkers behind the content guards (content_guard_test.go). They work
 // on type-checked packages (go/packages), so an import alias, a type alias, a

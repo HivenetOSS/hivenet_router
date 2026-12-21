@@ -6,7 +6,7 @@ This is the checklist from `hivenet_ai_infra` doc 18 (Isolation and Security Mod
 Each line names the test that proves it. Run them all with:
 
 ```bash
-go test ./test/... -run 'TestIsolation|TestChecklist' -count=1
+go test ./test/... -run 'TestIsolation|TestChecklist|TestContentGuard' -count=1
 ```
 
 `TestChecklist_LinesHaveTests` (in this directory) keeps this file honest:
@@ -121,7 +121,7 @@ go test ./test/... -run 'TestIsolation|TestChecklist' -count=1
 | 7.3 | G4: TLS for `/v1` in-process. | out of scope | none: TLS terminates in front of the router |
 | 7.4 | G5: one collision-free request ID end to end, a distinct one on each retry. | done | `TestRequestID_GeneratedIsV7`, `TestRequestID_RouterAlwaysMints`, `TestRequestID_PendingRequestUsesMiddlewareID`, `TestRetrySendsItsOwnRequestID` |
 | 7.5 | G6: per-agent credentials; agent-reported metadata verified. | out of scope | none: agents run only on operator infrastructure; per-agent credentials are tracked separately |
-| 7.6 | G7: a type that makes body logging impossible. | planned (#109) | none yet: 4.2 and 4.8 are the regression tests until #109 lands |
+| 7.6 | G7: a type that makes body logging impossible. | done | `TestContentGuard`, `TestContentGuard_PrintfLogsOnly`, `TestContentGuard_LogArgs`, `TestContentGuard_Fixture` |
 | 7.7 | vLLM ②: GPU memory residue between successive tenants. | platform | none: GPU reset at hand-off (doc 16) |
 
 ## 8. Isolation between the routers of a site

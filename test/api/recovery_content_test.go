@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Hive Computing Services SA
 
-package api
+package api_test
 
 import (
 	"bytes"
@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 
+	"hivenet_router/internal/api"
 	"hivenet_router/internal/domain"
 )
 
@@ -29,7 +30,7 @@ func TestRecovery_PanicPrintsNoContent(t *testing.T) {
 	t.Cleanup(func() { gin.DefaultErrorWriter = prev })
 
 	r := gin.New()
-	r.Use(RecoveryMiddleware())
+	r.Use(api.RecoveryMiddleware())
 	r.POST("/v1/chat/completions", func(c *gin.Context) {
 		var req domain.ChatRequest
 		_ = c.ShouldBindBodyWith(&req, binding.JSON)
