@@ -183,7 +183,7 @@ func NewAgent(cfg *config.AgentConfig, engine Engine) *Agent {
 // non-streaming response sends nothing until it is complete.
 func newDeadlineClient(cfg *config.AgentConfig) *http.Client {
 	base := http.DefaultTransport.(*http.Transport).Clone()
-	var rt http.RoundTripper = BackendTransport(base, cfg.BackendAPIKey, cfg.BackendURL, cfg.HealthURL)
+	rt := BackendTransport(base, cfg.BackendAPIKey, cfg.BackendURL, cfg.HealthURL)
 	if cfg.HTTPTimeout > 0 {
 		rt = &idleBodyTransport{base: rt, idle: cfg.HTTPTimeout}
 	}
