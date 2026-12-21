@@ -13,10 +13,18 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 
 	pb "hivenet_router/proto"
 )
+
+// connectTimeout bounds one connection attempt to a router, TLS handshake
+// included. A router restarted in Kubernetes comes back at another address,
+// and the agent may still resolve the old one, where nothing answers: with
+// gRPC's default (20 s) it would stay without that router for as long. The
+// next attempt resolves the name again.
+const connectTimeout = 3 * time.Second
 
 // Client wraps a gRPC connection to the router's AuthService
 type Client struct {
@@ -60,6 +68,7 @@ func NewClient(addr string, expectedServerKey ed25519.PublicKey) (*Client, error
 
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)),
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: backoff.DefaultConfig, MinConnectTimeout: connectTimeout}),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC client: %w", err)
