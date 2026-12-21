@@ -1444,7 +1444,8 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	if pt := pending.StreamedPromptTokens.Load(); pt > 0 {
 		c.Set(auditKeyInputTokens, pt)
 	}
-	c.Set(ctxKeyUsageExact, pending.StreamedPromptExact.Load())
+	// Exact only when the closing usage arrived: a cut stream's completion is an estimate.
+	c.Set(ctxKeyUsageExact, pending.StreamedPromptExact.Load() && pending.StreamedCompletionExact.Load())
 	if r, _ := pending.StreamTruncated.Load().(string); r != "" {
 		c.Set(ctxKeyStreamTruncated, r)
 	}
