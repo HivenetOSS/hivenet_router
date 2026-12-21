@@ -813,7 +813,14 @@ A snapshot with neither keys nor a version fits either mode and is kept.
 Without `--multi-tenant` nothing else changes: one registry version, the full replace, and the `owner` rule above.
 
 <Warning>
-  Upgrading a router that already runs `--multi-tenant`: a full replace or a delete without `?owner=` is refused from this version on. Switch the key-sync service to one replace per owner, send `?owner=` on deletes, and call `POST /admin/api-keys/owners` after each full cycle. A key store written by an earlier version has a single registry version, so the first start of this version discards it (see [Switching modes](#switching-modes-on-the-same-key-store)). Until key-sync's next replace for an owner (its next full cycle at the latest), that owner's keys do not authenticate on the upgraded router. Upgrade routers one at a time so that the others keep serving.
+  **Upgrading a router that already runs `--multi-tenant`.** Before each cycle, key-sync must read `GET /admin/api-keys/version` on every router and look at `per_owner`:
+
+  - `"per_owner": true`: send one replace per owner with `?owner=`, send `?owner=` on deletes, and call `POST /admin/api-keys/owners` after each full cycle. A full replace or a delete without `?owner=` is refused.
+  - `per_owner` is `false` or missing: send one full replace with every owner's keys, without `?owner=`. An earlier version ignores `?owner=` on a replace, so **a replace for one owner would remove every other owner's keys** on that router.
+
+  Once key-sync makes this choice for each router, key-sync and the routers can be upgraded in any order, and both kinds of router can run side by side. Do not send per-owner replaces without this check while a router still runs an earlier version. Upgrade key-sync before the routers if it does not make this check yet: an upgraded router refuses its full replaces.
+
+  A key store written by an earlier version has a single registry version, so the first start of this version discards it (see [Switching modes](#switching-modes-on-the-same-key-store)). Until key-sync's next replace for an owner (its next full cycle at the latest), that owner's keys do not authenticate on the upgraded router. Upgrade routers one at a time so that the others keep serving.
 </Warning>
 
 ## Disable or revoke a dynamic key
