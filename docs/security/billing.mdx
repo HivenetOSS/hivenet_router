@@ -35,7 +35,7 @@ Every finished request has one final record. Its `outcome` says whether it is bi
 | `outcome` | `reason` | Billed | When |
 |---|---|---|---|
 | `ok` | — | Yes | The request completed |
-| `error` | — | Yes, what the backend reports | The backend answered with an error |
+| `error` | — | Yes, what the backend reports; nothing when it reports no usage | The backend answered with an error. A request that ends with no response at all (the deadline passed, or the backend failed before sending anything) is recorded with zero tokens and the client pays nothing, not even for its input |
 | `aborted` | `no_credits` | Yes, the tokens served | The service blocked the account with `cut` because the balance ran out, or the router stopped it at the low balance |
 | `aborted` | `outage_cap` | Yes, the tokens served | The service was unreachable and this router's share of the balance was spent |
 | `aborted` | any other reason the service sends with `cut` (`cut` when it sends none) | Yes, the tokens served | The service cut the account |
@@ -43,10 +43,10 @@ Every finished request has one final record. Its `outcome` says whether it is bi
 | `aborted` | `timeout` | Yes, the tokens delivered | The request deadline (`--request-timeout`, default 10 minutes) cut the stream. The client receives a `request_timeout` error frame |
 | `interrupted` | `shutdown` | No | The router stopped while the request ran |
 | `interrupted` | `router_restart` | No | The router died while the request ran; closed on its next start |
-| `interrupted` | `upstream_error`, `missing_terminal` | No | The backend's stream broke mid-generation |
+| `interrupted` | `upstream_error`, `missing_terminal` | No | The backend's stream broke mid-generation, or it sent response headers and then no body before `--http-timeout`. The client receives an error frame, not an empty 200 |
 | `interrupted` | `discarded` | No | The request had sent a running count but ended without being billed (zero tokens) |
 
-A stream that ends before the backend sends its usage (a deadline cut, a client disconnect, a billing cut) has no exact count. Its output tokens are estimated from the text delivered, at one token per four bytes, and the record is marked `exact: false`. On short tests the estimate ran from about 5% under to 40% over the backend's own count, depending on the text, so treat the amount of such a request as approximate.
+A stream that ends before the backend sends its closing usage (a deadline cut, a client disconnect, a billing cut) has no exact count. This holds for `/v1/messages` too: the prompt count in `message_start` is exact, but its output count is only a placeholder, so until the closing `message_delta` arrives the output is the larger of that count and the estimate from the text delivered. Its output tokens are estimated from the text delivered, at one token per four bytes, and the record is marked `exact: false`. On short tests the estimate ran from about 5% under to 40% over the backend's own count, depending on the text, so treat the amount of such a request as approximate.
 
 A router that dies without a spool (or loses its disk) cannot close its running requests itself. Every record carries the router's `instance` (new on every start) and every drain carries a heartbeat: the service closes the open requests of an instance whose heartbeats stop, with these rules:
 
