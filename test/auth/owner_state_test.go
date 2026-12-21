@@ -10,8 +10,6 @@
 package auth_test
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,37 +73,6 @@ func rawMeta(t *testing.T, dir string) map[string]json.RawMessage {
 		t.Fatalf("read meta: %v", err)
 	}
 	return out
-}
-
-// rewriteMeta edits the meta record of the (closed) store at dir and seals
-// it again with the key-store MAC.
-func rewriteMeta(t *testing.T, dir string, edit func(map[string]json.RawMessage)) {
-	t.Helper()
-	m := rawMeta(t, dir)
-	edit(m)
-	payload, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	macKey, err := auth.DeriveKeyStoreMACKey([]byte(testSecret))
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := []byte("keyStore:v1:meta")
-	mac := hmac.New(sha256.New, macKey)
-	mac.Write(key)
-	mac.Write([]byte{0})
-	mac.Write(payload)
-	db, err := badger.Open(badger.DefaultOptions(dir).WithLogger(nil))
-	if err != nil {
-		t.Fatalf("open badger: %v", err)
-	}
-	defer db.Close() //nolint:errcheck
-	if err := db.Update(func(txn *badger.Txn) error {
-		return txn.Set(key, append(mac.Sum(nil), payload...))
-	}); err != nil {
-		t.Fatalf("write meta: %v", err)
-	}
 }
 
 func sameMap(a, b map[string]string) bool {
@@ -378,10 +345,11 @@ func TestOwnerState_MultiToSingleTenantDiscardsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta := rawMeta(t, dir)
-	for _, k := range []string{"per_owner", "owner_versions", "owner_confirmed_at"} {
-		if _, ok := meta[k]; !ok {
-			t.Fatalf("a per-owner meta record must carry %q: %v", k, meta)
-		}
+	if string(meta["per_owner"]) != "true" {
+		t.Fatalf("a per-owner meta record must say so: %v", meta)
+	}
+	if got := ownersOf(ownerRecords(t, dir)); len(got) != 1 || !got["org-a"] {
+		t.Fatalf("owner records = %v, want org-a's", got)
 	}
 
 	s := newPersistent(t, dir, nil)
@@ -413,59 +381,6 @@ func TestOwnerState_MultiToSingleTenantDiscardsSnapshot(t *testing.T) {
 	sort.Strings(keys)
 	if fmt.Sprint(keys) != "[confirmed_at gen saved_at schema version]" {
 		t.Fatalf("single-tenant meta record fields = %v, want the pre-per-owner shape", keys)
-	}
-}
-
-// A snapshot written by an earlier build of per-owner versions (owner
-// versions in the meta record, no per_owner flag) counts as per-owner: it is
-// kept on a multi-tenant router, its owners measured from the snapshot's
-// last replace.
-func TestOwnerState_EarlierPerOwnerSnapshotKept(t *testing.T) {
-	dir := t.TempDir()
-	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	p := newPerOwnerPersistent(t, dir, clock)
-	if err := p.ReplaceOwner("rev_00000100", "org-a", []auth.DynamicKeyEntry{persistEntry("a1", "org-a")}); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.CloseKeyStore(); err != nil {
-		t.Fatal(err)
-	}
-	// Rewrite the meta record as the earlier build wrote it.
-	rewriteMeta(t, dir, func(m map[string]json.RawMessage) {
-		delete(m, "per_owner")
-		delete(m, "owner_confirmed_at")
-	})
-
-	f := newPerOwnerPersistent(t, dir, clock)
-	t.Cleanup(func() { f.CloseKeyStore() }) //nolint:errcheck
-	rep, err := f.LoadKeyStore(auth.KeyStoreLoadOptions{MaxAge: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep.Discarded != "" || rep.StaleOwners != nil || !authenticates(f, "a1") {
-		t.Fatalf("report = %+v, want the earlier per-owner snapshot kept", rep)
-	}
-	if got := f.OwnerVersions(); !sameMap(got, map[string]string{"org-a": "rev_00000100"}) {
-		t.Fatalf("owner versions = %v", got)
-	}
-	if err := f.Upsert("rev_00000099", persistEntry("a1", "org-a")); !errors.Is(err, auth.ErrStaleVersion) {
-		t.Fatalf("org-a's restored version must hold, got %v", err)
-	}
-
-	// On a single-tenant router the same snapshot is discarded.
-	dir2 := t.TempDir()
-	q := newPerOwnerPersistent(t, dir2, clock)
-	if err := q.ReplaceOwner("rev_00000100", "org-a", []auth.DynamicKeyEntry{persistEntry("a1", "org-a")}); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.CloseKeyStore(); err != nil {
-		t.Fatal(err)
-	}
-	rewriteMeta(t, dir2, func(m map[string]json.RawMessage) { delete(m, "per_owner") })
-	s := newPersistent(t, dir2, clock)
-	t.Cleanup(func() { s.CloseKeyStore() }) //nolint:errcheck
-	if rep, err := s.LoadKeyStore(auth.KeyStoreLoadOptions{}); err != nil || rep.Discarded == "" {
-		t.Fatalf("single-tenant restore of an earlier per-owner snapshot: %+v, %v", rep, err)
 	}
 }
 
@@ -609,7 +524,7 @@ func TestOwnerState_IndexFollowsOwnerMoves(t *testing.T) {
 // ── owner-scoped store writes ───────────────────────────────────────────────
 
 // recordingStore wraps a badger store, records the calls the provider makes
-// and fails the next failNext writes (or answers Apply with too-large).
+// and fails the next failNext writes (or answers Apply and Touch with too-large).
 type recordingStore struct {
 	*auth.BadgerKeyStore
 	mu         sync.Mutex
@@ -657,6 +572,12 @@ func (s *recordingStore) ReplaceAll(v string, es []auth.DynamicKeyEntry, at, con
 }
 
 func (s *recordingStore) Touch(v string, at, conf time.Time) error {
+	s.mu.Lock()
+	large := s.applyLarge
+	s.mu.Unlock()
+	if large {
+		return auth.ErrKeyStoreBatchTooLarge
+	}
 	if err := s.record("touch"); err != nil {
 		return err
 	}
@@ -686,7 +607,7 @@ func newRecording(t *testing.T, dir string) (*auth.DynamicKeyProvider, *recordin
 }
 
 // A replace of one owner writes only that owner's changed records (one
-// transaction), an unchanged set only the meta record, and a change too
+// transaction), an unchanged set no key record, and a change too
 // large for one transaction falls back to a full rewrite. Every path keeps
 // the owner versions and confirmations across a restart.
 func TestOwnerState_OwnerScopedStoreWrites(t *testing.T) {

@@ -574,14 +574,14 @@ func (r *DynamicKeyProvider) Upsert(version string, e DynamicKeyEntry) error {
 		r.refreshTenantLocked(old.Owner)
 	}
 	r.setVersionLocked(e.Owner, version)
-	storeVersion := r.version // the registry-wide version; per-owner ones are staged in persistLocked
+	storeVersion := r.version // the registry-wide version; per-owner ones are written per owner, see persistLocked
 	r.mu.Unlock()
 
 	if r.onChange != nil {
 		r.onChange()
 	}
 	persisted := *entry // entries are replaced, never mutated in place
-	return r.persistLocked(false, func(s KeyStore, now time.Time) error {
+	return r.persistLocked(false, []string{persisted.Owner}, func(s KeyStore, now time.Time) error {
 		return s.Upsert(storeVersion, persisted, now)
 	})
 }
@@ -652,7 +652,7 @@ func (r *DynamicKeyProvider) deleteKey(version, owner, keyID string) error {
 	if r.onChange != nil {
 		r.onChange()
 	}
-	return r.persistLocked(false, func(s KeyStore, now time.Time) error {
+	return r.persistLocked(false, []string{owner}, func(s KeyStore, now time.Time) error {
 		return s.Delete(storeVersion, keyID, now)
 	})
 }
@@ -744,7 +744,7 @@ func (r *DynamicKeyProvider) ReplaceAll(version string, entries []DynamicKeyEntr
 	if r.onChange != nil {
 		r.onChange()
 	}
-	return r.persistLocked(true, func(s KeyStore, now time.Time) error {
+	return r.persistLocked(true, nil, func(s KeyStore, now time.Time) error {
 		if unchanged {
 			// The periodic full re-push from key-sync usually carries the set
 			// already stored: rewrite only the meta record instead of fsyncing
@@ -766,10 +766,10 @@ func (r *DynamicKeyProvider) ReplaceAll(version string, entries []DynamicKeyEntr
 // A success confirms owner (OwnerConfirmed; its confirmation time is
 // persisted, see KeyStoreLoadOptions.MaxAge) and counts towards the
 // registry-wide confirmed state. With a key store wired only owner's changed
-// records are written, with the meta record, in one transaction (a store
-// that cannot do that, or a change too large for one transaction, rewrites
-// the whole store); an unchanged set rewrites only the meta record. Costs
-// the size of owner's key set, not of the registry.
+// records are written, with owner's own record and the meta record, in one
+// transaction (a store that cannot do that, or a change too large for one
+// transaction, rewrites the whole store); an unchanged set rewrites only the
+// last two. Costs the size of owner's key set, not of the registry.
 func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []DynamicKeyEntry) error {
 	if !r.PerOwnerVersions() {
 		return fmt.Errorf("auth: replace for one owner needs per-owner versions (multi-tenant mode); without them use the full replace")
@@ -862,26 +862,27 @@ func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []Dynam
 	if r.onChange != nil {
 		r.onChange()
 	}
-	return r.persistLocked(true, func(s KeyStore, now time.Time) error {
+	return r.persistLocked(true, []string{owner}, func(s KeyStore, now time.Time) error {
 		return r.applyLocked(s, storeVersion, put, del, now, now)
 	})
 }
 
-// applyLocked writes an owner-scoped change to the store: the meta record
-// only when nothing changed, else the changed records with the meta record in
-// one transaction (KeyStoreBatch), falling back to a full rewrite. Caller
-// holds persistMu.
+// applyLocked writes an owner-scoped change to the store in one transaction:
+// the changed key records (KeyStoreBatch), if any, with the staged owner
+// records and the meta record. A change too large for one transaction, or a
+// store without KeyStoreBatch, falls back to a full rewrite. Caller holds
+// persistMu.
 func (r *DynamicKeyProvider) applyLocked(s KeyStore, version string, put []DynamicKeyEntry, del []string, now, confirmedAt time.Time) error {
+	err := ErrKeyStoreBatchTooLarge
 	if len(put) == 0 && len(del) == 0 {
-		return s.Touch(version, now, confirmedAt)
+		err = s.Touch(version, now, confirmedAt)
+	} else if b, ok := s.(KeyStoreBatch); ok {
+		err = b.Apply(version, put, del, now, confirmedAt)
 	}
-	if b, ok := s.(KeyStoreBatch); ok {
-		err := b.Apply(version, put, del, now, confirmedAt)
-		if !errors.Is(err, ErrKeyStoreBatchTooLarge) {
-			return err
-		}
+	if errors.Is(err, ErrKeyStoreBatchTooLarge) {
+		return r.rewriteLocked(now, confirmedAt)
 	}
-	return r.rewriteLocked(now, confirmedAt)
+	return err
 }
 
 // ErrEmptyOwnerList is returned by ReconcileOwners for an empty owner list
@@ -964,7 +965,11 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, allowEmpty bool) (
 	if r.onChange != nil {
 		r.onChange()
 	}
-	return removed, r.persistLocked(false, func(s KeyStore, now time.Time) error {
+	gone := make([]string, 0, len(removed))
+	for o := range removed {
+		gone = append(gone, o)
+	}
+	return removed, r.persistLocked(false, gone, func(s KeyStore, now time.Time) error {
 		return r.applyLocked(s, storeVersion, nil, del, now, time.Time{})
 	})
 }
