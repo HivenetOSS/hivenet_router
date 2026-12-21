@@ -26,6 +26,7 @@ var notContent = map[string]string{
 	"internal/logging.logLine.data":                  "a log line already formatted, queued for the log writer: what reaches it is what the guards protect",
 	"internal/domain.ChatRequest.Model":              "the model name: routing metadata, in every log line and span of a request",
 	"internal/provider.anthropicResponse.StopReason": "the provider's stop reason, an enum (end_turn, max_tokens...)",
+	"internal/diskkv.response.Msg":                   "the storage helper's error text: the on-disk stores hold counters, metrics and key records, never requests",
 }
 
 // notContentArgs lists log-call arguments that match a content name but
@@ -35,6 +36,7 @@ var notContentArgs = map[string]string{
 	"internal/agent.readVersionField: url":                "the engine's version endpoint, built from the operator's backend URL",
 	"internal/agent.forwardOpenAIChatCompletion: baseURL": "the operator's backend endpoint",
 	"internal/agent.forwardStreamingResponse: baseURL":    "the operator's backend endpoint",
+	"internal/billing.ValidateURLs: raw":                  "the operator's billing service URL",
 }
 
 func loadModuleT(t *testing.T) {
