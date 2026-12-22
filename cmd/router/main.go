@@ -103,7 +103,7 @@ func main() {
 	httpTLSCertFile := flag.String("http-tls-cert-file", cfg.HTTPTLSCertFile, "PEM certificate for HTTPS on --http-port, with --http-tls-key-file; re-read every minute, so a renewed certificate needs no restart. /health and /ready are also served on --metrics-port, in plain HTTP, for probes (env: HIVENET_ROUTER_HTTP_TLS_CERT_FILE)")
 	httpTLSKeyFile := flag.String("http-tls-key-file", cfg.HTTPTLSKeyFile, "PEM private key for HTTPS on --http-port, with --http-tls-cert-file (env: HIVENET_ROUTER_HTTP_TLS_KEY_FILE)")
 	metricsBearerTokenFile := flag.String("metrics-bearer-token-file", "", "Path to file containing a bearer token that /metrics requires (env: HIVENET_ROUTER_METRICS_BEARER_TOKEN); the series name every tenant and key")
-	maxConcurrentForwards := flag.Int("max-concurrent", cfg.MaxConcurrentForwards, "Max concurrent in-flight request forwards to agents")
+	maxConcurrentForwards := flag.Int("max-concurrent", cfg.MaxConcurrentForwards, "Max forwards to agents in flight above the pools' own shares (a pool may always forward what its replicas take at once: max_inflight × its healthy replicas); requests above their pool's share wait for this limit in arrival order")
 	policyFile := flag.String("policy-file", cfg.PolicyFile, "Path to routing policy YAML file (optional; omit to use built-in default)")
 	policyModelDir := flag.String("policy-model-dir", cfg.PolicyModelDir, "Path to directory of per-model policy YAML files (optional; env: HIVENET_ROUTER_POLICY_MODEL_DIR)")
 	semanticPinMax := flag.Int("semantic-pin-max", cfg.SemanticPinMax, "Max semantic task pins held in memory; LRU-evicted beyond (env: HIVENET_ROUTER_SEMANTIC_PIN_MAX)")
@@ -274,6 +274,9 @@ func main() {
 	cfg.RedirectTokenTTL = *redirectTokenTTL
 	cfg.RedirectAllowedDomains = strings.TrimSpace(*redirectAllowedDomains)
 	cfg.RedirectOverloadSpill = *redirectOverloadSpill
+	if *maxConcurrentForwards <= 0 {
+		log.Fatalf("--max-concurrent must be > 0, got %d", *maxConcurrentForwards)
+	}
 	switch {
 	case *wakeHoldBudget <= 0:
 		log.Fatalf("--wake-hold-budget must be > 0, got %v", *wakeHoldBudget)

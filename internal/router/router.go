@@ -37,6 +37,7 @@ import (
 	"hivenet_router/internal/prefixindex"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/semantic"
+	"hivenet_router/internal/slots"
 	"hivenet_router/internal/storage"
 	"hivenet_router/internal/tokenizer"
 	"hivenet_router/internal/transport/grpc"
@@ -886,6 +887,7 @@ func (r *Router) Start() (err error) {
 	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
 		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes),
+		WithForwardShare(r.forwardShare),
 		WithOnAgentRouted(func(poolKey string) {
 			if r.demandFeed != nil {
 				r.demandFeed.MarkRouted(poolKey)
@@ -1691,6 +1693,31 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 	}, demandFeedInterval)
 	holder.SetOnChange(func(string) { feed.Notify() })
 	return holder, feed
+}
+
+// forwardShare is a pool's share of the forward slots (slots.Share), from
+// what bounds the pool at the admission gate: the model's max_inflight, else
+// its token budget (the policy's admit_budget_tokens or the KV-cache size
+// the pool's engines report), else the router's default per replica. 0 when
+// the pool has no healthy replica: its requests (a provider fallback, a
+// request about to fail) use the global limit only.
+func (r *Router) forwardShare(poolKey string) int {
+	model, pool := domain.SplitPoolKey(poolKey)
+	replicas := r.agents.CountHealthyInPool(model, pool)
+	if replicas == 0 {
+		return 0
+	}
+	var maxInflight, budget int
+	if r.executor != nil {
+		if pol := r.executor.EffectivePolicy(model); pol != nil {
+			maxInflight, budget = pol.MaxInflight, pol.AdmitBudgetTokens
+		}
+	}
+	kv := 0
+	if maxInflight == 0 && budget == 0 {
+		kv = r.EngineKVCapacityForPool(model, pool)
+	}
+	return slots.Share(replicas, maxInflight, budget, kv, r.cfg.DefaultMaxInflightPerReplica)
 }
 
 // SetWakePollInterval sets how often held requests recheck their pool's

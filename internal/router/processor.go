@@ -24,6 +24,7 @@ import (
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/prefixhash"
 	"hivenet_router/internal/provider"
+	"hivenet_router/internal/slots"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -90,7 +91,10 @@ type RequestProcessor struct {
 	httpHost         *p2phttp.Host // libp2p HTTP host used to make outbound requests to agents
 	metrics          *metrics.RouterMetrics
 	counters         *metrics.UniversalCounterStore
-	sem              chan struct{} // semaphore that caps concurrent in-flight forwards
+	// slots caps the forwards in flight, per pool and in total (see package
+	// slots); forwardShare sizes each pool's share (WithForwardShare).
+	slots        *slots.Slots
+	forwardShare func(poolKey string) int
 	// providerBaseURLs overrides provider endpoints by name (see
 	// WithProviderBaseURLs); nil = the providers' public APIs.
 	providerBaseURLs map[string]string
@@ -125,7 +129,8 @@ type RequestProcessor struct {
 }
 
 // NewRequestProcessor creates a new request processor.
-// maxConcurrent limits how many agent-forward goroutines may run at once.
+// maxConcurrent limits how many forwards may run at once above the pools'
+// own shares (WithForwardShare); with no share, it limits them all.
 // limiter may be nil when auth is disabled.
 func NewRequestProcessor(
 	requestQueue chan *domain.PendingRequest,
@@ -143,7 +148,6 @@ func NewRequestProcessor(
 		httpHost:      httpHost,
 		metrics:       m,
 		counters:      counters,
-		sem:           make(chan struct{}, maxConcurrent),
 		limiter:       limiter,
 		evictCooldown: defaultEvictCooldown,
 		lastEvict:     make(map[peer.ID]time.Time),
@@ -157,6 +161,7 @@ func NewRequestProcessor(
 	for _, opt := range opts {
 		opt(p)
 	}
+	p.slots = slots.New(maxConcurrent, p.forwardShare)
 	// Guarantee a non-nil closer: with a nil httpHost and no WithPeerCloser override
 	// (tests / misconfiguration), fall back to a no-op so eviction never panics.
 	if p.peers == nil {
@@ -238,6 +243,14 @@ func (e *responseTooLargeError) Unwrap() error { return e.RouterError }
 func (p *RequestProcessor) tooLargeError() error {
 	return &responseTooLargeError{domain.NewRouterError(domain.ErrCodeBackendError,
 		fmt.Sprintf("Agent response larger than %d bytes", p.responseLimit()), domain.SourceRouter)}
+}
+
+// WithForwardShare sets each pool's share of the forward slots: the forwards
+// a pool (domain.PoolKey) may have in flight whatever the other pools use.
+// Above its share, a pool competes for the global limit (maxConcurrent).
+// Without it, the global limit alone applies, as before pools had shares.
+func WithForwardShare(fn func(poolKey string) int) ProcessorOption {
+	return func(p *RequestProcessor) { p.forwardShare = fn }
 }
 
 // WithOnAgentRouted sets fn to be called with the request's pool key
@@ -405,12 +418,25 @@ func (p *RequestProcessor) Start(ctx context.Context) {
 			}
 
 			// Spawn the goroutine immediately so the loop is never blocked.
-			// The semaphore is acquired inside the goroutine: if all slots are
-			// full the goroutine waits, but the loop keeps draining the queue
-			// and can still honour ctx.Done() and request expiry.
+			// The forward slot is acquired inside the goroutine: a request
+			// whose pool is above its share waits there for the global
+			// limit, while the loop keeps draining the queue, so the other
+			// pools' requests are never stuck behind it.
 			go func() {
-				p.sem <- struct{}{}
-				defer func() { <-p.sem }()
+				ctx := pending.Ctx
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				release, ok := p.slots.Acquire(ctx, pending.Deadline, domain.PoolKey(pending.Request.Model, pending.Pool))
+				if !ok {
+					if ctx.Err() != nil {
+						return // the client left: no one reads the answer
+					}
+					p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
+					pending.Error <- domain.NewRouterError(domain.ErrCodeRequestTimeout, "Request timed out waiting for a forward slot", domain.SourceRouter)
+					return
+				}
+				defer release()
 				p.dispatchWithPolicy(pending)
 			}()
 		}

@@ -76,7 +76,14 @@ type Config struct {
 
 	// Queue settings
 	QueueSize             int
-	MaxConcurrentForwards int // max goroutines forwarding requests to agents simultaneously
+	// MaxConcurrentForwards limits the forwards in flight above the pools'
+	// own shares (internal/slots): each pool (a model and its reservation)
+	// may always forward what its replicas take at once (max_inflight ×
+	// healthy replicas; no limit when only a token budget bounds it;
+	// DefaultMaxInflightPerReplica × replicas otherwise). Requests above
+	// their pool's share wait for this limit in arrival order. Must be > 0.
+	// Flag: --max-concurrent.
+	MaxConcurrentForwards int
 
 	// Storage
 	DiskDBPath             string        // path for the persistent BadgerDB instance (engineHistory)
