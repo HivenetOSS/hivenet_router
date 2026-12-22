@@ -262,6 +262,15 @@ func (p *RequestProcessor) shouldEvict(id peer.ID) bool {
 // a reachable agent. Only ErrCodeAgentDisconnected qualifies: if the agent produced
 // any HTTP response (even an error), the connection is alive. Deadlines are excluded
 // so a slow-but-healthy agent is never mistaken for a dead connection.
+// clientGone reports whether the inbound client canceled the request (as
+// opposed to the request deadline or a billing cut): its context ended while
+// the request was still being served. Such a request is not an agent failure
+// and must not be retried on another agent.
+func clientGone(pending *domain.PendingRequest) bool {
+	return pending.Ctx != nil && pending.Ctx.Err() != nil &&
+		(pending.Usage == nil || pending.Usage.Cut() == "")
+}
+
 func isConnectionLevelError(err error) bool {
 	var re *domain.RouterError
 	if errors.As(err, &re) {
@@ -374,6 +383,12 @@ func (p *RequestProcessor) dispatchWithPolicy(pending *domain.PendingRequest) {
 	reconnects := make(map[peer.ID]int)
 
 	for {
+		// A client that left is not an agent failure: stop without retrying.
+		if clientGone(pending) {
+			pending.Error <- context.Canceled
+			return
+		}
+
 		// Check deadline before each attempt so expired requests are never forwarded.
 		if pending.IsExpired() {
 			p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
@@ -383,6 +398,10 @@ func (p *RequestProcessor) dispatchWithPolicy(pending *domain.PendingRequest) {
 
 		agent, err := session.Select(ctx)
 		if err != nil {
+			if clientGone(pending) {
+				pending.Error <- context.Canceled
+				return
+			}
 			// All local policy steps exhausted — try the external fallback:
 			// the key's own provider account (BYOK).
 			target, streamRefused := p.externalTarget(pending)
@@ -452,6 +471,13 @@ func (p *RequestProcessor) dispatchWithPolicy(pending *domain.PendingRequest) {
 				p.metrics.PolicyFallbackRouted(pending.Request.Model)
 			}
 			pending.Response <- resp
+			return
+		}
+
+		// The client left while the request was being forwarded: stop without
+		// counting it against the agent or retrying it elsewhere.
+		if clientGone(pending) {
+			pending.Error <- context.Canceled
 			return
 		}
 
@@ -664,16 +690,14 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	// that connection alive). If the connection is gone, this fails immediately
 	// with a connection-level error and dispatch escalates; recovery is always
 	// agent-initiated reconnection, never a router-side dial.
-	client, err := p.httpHost.NamespacedClient(
-		inferenceProtocolID,
-		peer.AddrInfo{ID: agent.ID},
-	)
+	client, err := p.agentHTTPClient(agent)
 	if err != nil {
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
-		// NamespacedClient fetches the agent's /.well-known/libp2p over the connection,
-		// so a dead/stale connection fails here. Return a structured agent_disconnected
-		// error so dispatchWithPolicy treats it as connection-level (re-dial) and the
-		// audit log shows the real cause instead of a generic backend error.
+		// Resolving the agent's protocol metadata fetches its /.well-known/libp2p
+		// over the connection, so a dead/stale connection fails here. Return a
+		// structured agent_disconnected error so dispatchWithPolicy treats it as
+		// connection-level (re-dial) and the audit log shows the real cause
+		// instead of a generic backend error.
 		return nil, 0, domain.NewRouterError(domain.ErrCodeAgentDisconnected,
 			fmt.Sprintf("failed to establish client for agent: %v", err), domain.SourceRouter)
 	}
@@ -691,7 +715,15 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	)
 	defer forwardSpan.End()
 
-	ctx, cancel := context.WithDeadline(spanCtx, pending.Deadline)
+	// Do not inherit cancellation from the dispatch context: it is canceled as
+	// soon as a streaming response's headers are handed back to the handler,
+	// while the stream itself must stay open until it drains. Take cancellation
+	// from the client context (re-attached) and keep the trace span from spanCtx.
+	base := pending.Ctx
+	if base == nil {
+		base = context.WithoutCancel(parentCtx)
+	}
+	ctx, cancel := context.WithDeadline(trace.ContextWithSpan(base, trace.SpanFromContext(spanCtx)), pending.Deadline)
 	if pending.Usage != nil {
 		pending.Usage.Bind(cancel) // a billing stop cancels this call
 	}
@@ -728,6 +760,9 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		rttMs := float64(time.Since(start).Milliseconds())
 		forwardSpan.SetAttributes(attribute.Float64("rtt_ms", rttMs))
 		if err != nil {
+			if clientGone(pending) {
+				return nil, rttMs, context.Canceled
+			}
 			forwardSpan.RecordError(err)
 			forwardSpan.SetStatus(codes.Error, err.Error())
 			p.metrics.RequestFailed(region, engine, model, pending.TenantID)
@@ -744,6 +779,9 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 
 		rawBytes, err := io.ReadAll(resp.Body)
 		if err != nil {
+			if clientGone(pending) {
+				return nil, rttMs, context.Canceled
+			}
 			p.metrics.RequestFailed(region, engine, model, pending.TenantID)
 			return nil, rttMs, fmt.Errorf("failed to read agent response: %w", err)
 		}
@@ -805,6 +843,9 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	rttMs := float64(time.Since(start).Milliseconds())
 	forwardSpan.SetAttributes(attribute.Float64("rtt_ms", rttMs))
 	if err != nil {
+		if clientGone(pending) {
+			return nil, rttMs, context.Canceled
+		}
 		forwardSpan.RecordError(err)
 		forwardSpan.SetStatus(codes.Error, err.Error())
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
@@ -872,6 +913,9 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	// Non-streaming: buffer and parse the full response.
 	rawBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if clientGone(pending) {
+			return nil, rttMs, context.Canceled
+		}
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
 		return nil, rttMs, fmt.Errorf("failed to read agent response body: %w", err)
 	}

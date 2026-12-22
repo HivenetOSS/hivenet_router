@@ -33,6 +33,12 @@ const ctxKeyBillingTicket = "billing_ticket"
 // broke, for the billing outcome (set by the handler after the stream).
 const ctxKeyStreamTruncated = "billing_stream_truncated"
 
+// ctxKeyUnservedResponse marks a non-streaming request that ended without
+// delivering a response (the client left, or the router shut down). Nothing
+// was served, so it is billed as exact zero rather than against the admission
+// input estimate.
+const ctxKeyUnservedResponse = "billing_unserved_response"
+
 // ctxKeyCtxEnded carries the *atomic.Int64 holding when the request's context ended.
 const ctxKeyCtxEnded = "billing_ctx_ended"
 
@@ -166,6 +172,10 @@ func finishBilling(c *gin.Context, t *billing.Ticket) {
 	outcome, reason := billingOutcome(c)
 	if c.GetString(auditKeyCachedSource) == cachedSourceExact {
 		t.SetCached(auditInt(c, auditKeyCachedInputTokens)) // only what the backend reported
+	}
+	if c.GetBool(ctxKeyUnservedResponse) {
+		t.Finish(0, 0, true, outcome, reason)
+		return
 	}
 	if outcome == billing.OutcomeError && in == 0 && out == 0 {
 		// The request failed before any output, and the handler recorded zero
