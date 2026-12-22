@@ -66,9 +66,10 @@ func (t *cancellableAgentTransport) RoundTrip(r *http.Request) (*http.Response, 
 		// listener ignores EOF, so a half-close would make its background read
 		// return immediately and stop watching the stream. Leaving it open lets
 		// a Reset from the cancellation watcher cancel the agent's request.
-		if err := req.Write(s); err != nil {
-			_ = s.Reset()
-		}
+		// A failed write does not reset the stream either: the agent may already
+		// have answered, and a reset would drop that response. The read below
+		// returns whatever the agent sent, or its error.
+		_ = req.Write(s)
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
@@ -80,7 +81,9 @@ func (t *cancellableAgentTransport) RoundTrip(r *http.Request) (*http.Response, 
 	resp, err := http.ReadResponse(bufio.NewReader(s), req)
 	if err != nil {
 		stop()
-		_ = s.Close()
+		// Reset, not Close: the agent is still serving this request, and only
+		// a reset tells it to stop.
+		_ = s.Reset()
 		return nil, err
 	}
 	resp.Body = &agentResponseBody{ReadCloser: resp.Body, stream: s, stop: stop}
@@ -106,8 +109,8 @@ func (b *agentResponseBody) Close() error {
 
 // agentHTTPClient builds an HTTP client that forwards to the agent's inference
 // handler over libp2p and cancels the stream when the request context ends.
-// The protocol path prefix is resolved the same way p2phttp's NamespacedClient
-// does it.
+// The protocol path prefix comes from the agent's advertised protocol
+// metadata, the same source p2phttp's NamespacedClient reads.
 func (p *RequestProcessor) agentHTTPClient(agent *domain.Agent) (*http.Client, error) {
 	prefix, err := p.agentProtocolPrefix(inferenceProtocolID, agent.ID)
 	if err != nil {
@@ -128,8 +131,8 @@ func (p *RequestProcessor) agentProtocolPrefix(protoID protocol.ID, id peer.ID) 
 			return strings.TrimSuffix(pm.Path, "/"), nil
 		}
 	}
-	// NamespacedClient fetches /.well-known/libp2p and caches the metadata;
-	// the client it returns is not used, only its metadata lookup is.
+	// Building a namespaced client fetches /.well-known/libp2p and caches the
+	// metadata; the client itself is not used, only the lookup it primes.
 	if _, err := p.httpHost.NamespacedClient(protoID, peer.AddrInfo{ID: id}); err != nil {
 		return "", err
 	}
