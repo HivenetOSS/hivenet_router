@@ -137,8 +137,8 @@ The values above are examples: never reuse them. A SHA-256 does not protect a sh
 A route outside a token's scopes answers `403 admin_scope_forbidden`. A new admin route is refused to every scoped token until it is given a scope. The audit log records the token's name as `key_id` (`admin-keysync`), never the token.
 
 - Names are 1 to 64 letters, digits, `.`, `_` or `-`, and each token is listed once. An invalid file stops startup.
-- The router re-reads the file every minute, so a token can be added or removed without a restart (see [Rotate scoped admin tokens](/security/key-rotation#rotate-scoped-admin-tokens)). A file that is invalid, missing or unreadable at that point is refused, with an error in the log, and the tokens in use stay: deleting the file revokes nothing. Write a new version to a temporary file and rename it over the old one, so the router never reads a half-written file.
-- A token removed from the file also loses the registration and demand feeds it opened: they check their token again every 25 seconds and end.
+- The router re-reads the file every minute, so a token can be added or removed without a restart (see [Rotate scoped admin tokens](/security/key-rotation#rotate-scoped-admin-tokens)). A file that is invalid, missing or unreadable at that point is refused, with an error in the log (its kind, line and column, never the file's content), and the tokens in use stay: deleting the file revokes nothing. Write a new version to a temporary file and rename it over the old one, so the router never reads a half-written file.
+- A token removed from the file, or no longer holding the scope of a feed it opened (`read` for the registration feed, `relay` for the demand feed), loses that feed: open feeds check their token and its scope again every 25 seconds and end.
 - `HIVENET_ROUTER_ADMIN_API_KEYS` cannot be set with the file: its keys reach every route and would undo the scopes, so the router refuses to start. Move them to the file, with scope `all` for a job that needs every route. `admin.mode: none` in `auth.yaml` is refused with the file too.
 - With `--multi-tenant` and no file, the router warns at startup.
 

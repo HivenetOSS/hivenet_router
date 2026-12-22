@@ -119,7 +119,7 @@ func (p *ScopedAdminProvider) Count() int {
 func parseAdminTokens(raw []byte) (map[string]adminToken, error) {
 	var f AdminTokensFile
 	if err := yaml.UnmarshalWithOptions(raw, &f, yaml.Strict()); err != nil {
-		return nil, fmt.Errorf("auth: admin tokens file: %w", err)
+		return nil, fmt.Errorf("auth: admin tokens file: %s", yamlErrorAt(err))
 	}
 	if len(f.Tokens) == 0 {
 		return nil, errors.New("auth: admin tokens file: no token")
@@ -203,4 +203,35 @@ func (p *ScopedAdminProvider) Authenticate(r *http.Request) (*AuthResult, error)
 		return nil, ErrInvalidCredentials
 	}
 	return &AuthResult{TenantID: AdminTenantID, KeyID: t.keyID, AdminScopes: slices.Clone(t.scopes)}, nil
+}
+
+// yamlErrorAt describes a YAML parse error by its kind and position only.
+// The parser's own message quotes the file (its lines, or a key's name),
+// which may hold a token written in clear by mistake, and the error is
+// logged at every reload.
+func yamlErrorAt(err error) string {
+	kind := "not valid YAML"
+	var (
+		unknown *yaml.UnknownFieldError
+		dup     *yaml.DuplicateKeyError
+		typ     *yaml.TypeError
+		syn     *yaml.SyntaxError
+	)
+	switch {
+	case errors.As(err, &unknown):
+		kind = "unknown field"
+	case errors.As(err, &dup):
+		kind = "duplicate key"
+	case errors.As(err, &typ):
+		kind = "wrong type"
+	case errors.As(err, &syn):
+		kind = "YAML syntax error"
+	}
+	var ye yaml.Error
+	if errors.As(err, &ye) {
+		if tk := ye.GetToken(); tk != nil && tk.Position != nil {
+			return fmt.Sprintf("%s at line %d, column %d", kind, tk.Position.Line, tk.Position.Column)
+		}
+	}
+	return kind
 }

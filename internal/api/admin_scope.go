@@ -72,11 +72,35 @@ func AdminScope() gin.HandlerFunc {
 			return
 		}
 		scopes, _ := v.([]string)
-		need, known := adminRouteScopes[c.FullPath()]
-		if slices.Contains(scopes, auth.ScopeAll) || (known && slices.Contains(scopes, need)) {
+		if scopesAllow(scopes, c.FullPath()) {
 			c.Next()
 			return
 		}
 		abortWithRouterError(c, http.StatusForbidden, domain.ErrCodeAdminScopeForbidden, "this admin token is not allowed on this route", domain.SourceRouter)
+	}
+}
+
+// scopesAllow reports whether a token with scopes may call the admin route.
+func scopesAllow(scopes []string, route string) bool {
+	need, known := adminRouteScopes[route]
+	return slices.Contains(scopes, auth.ScopeAll) || (known && slices.Contains(scopes, need))
+}
+
+// AdminStreamAllowed returns the re-check of a long-lived admin stream: the
+// caller's credential must still authenticate and, for a token of the admin
+// tokens file, still carry the scope of the stream's route. A token removed
+// from the file, or whose scopes no longer include the route's, ends the
+// stream it opened before. Callers without scopes (the keys of
+// HIVENET_ROUTER_ADMIN_API_KEYS) pass, as in AdminScope.
+func AdminStreamAllowed(adminAuth auth.Provider) func(r *http.Request) bool {
+	return func(r *http.Request) bool {
+		res, err := adminAuth.Authenticate(r)
+		if err != nil {
+			return false
+		}
+		if res == nil || res.AdminScopes == nil {
+			return true
+		}
+		return scopesAllow(res.AdminScopes, r.URL.Path)
 	}
 }

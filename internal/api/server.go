@@ -461,14 +461,11 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	// (SetClientTimeouts; none until it is set).
 	s.httpServer.Handler = unreadBodyCloser(s.clientWriteDeadline(engine))
 
-	// A long-lived admin stream re-checks its caller's credential, so a
-	// token removed from the admin tokens file does not keep a stream it
-	// opened before.
+	// A long-lived admin stream re-checks its caller's credential and scope,
+	// so a token removed from the admin tokens file, or no longer allowed on
+	// the stream's route, does not keep a stream it opened before.
 	if handlers != nil && adminAuth != nil {
-		handlers.SetAdminStreamRecheck(adminStreamRecheck, func(r *http.Request) bool {
-			_, err := adminAuth.Authenticate(r)
-			return err == nil
-		})
+		handlers.SetAdminStreamRecheck(adminStreamRecheck, AdminStreamAllowed(adminAuth))
 	}
 
 	// Register all HTTP routes/endpoints (Keep routing logic separate from startup).

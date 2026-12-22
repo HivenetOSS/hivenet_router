@@ -276,7 +276,8 @@ func LoadAuthConfig(path string) (*AuthConfig, error) {
 	}
 	var cfg AuthConfig
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("auth: parse config %q: %w", path, err)
+		// Kind and position only: the error is logged, and the file is about keys.
+		return nil, fmt.Errorf("auth: parse config %q: %s", path, yamlErrorAt(err))
 	}
 	return &cfg, nil
 }

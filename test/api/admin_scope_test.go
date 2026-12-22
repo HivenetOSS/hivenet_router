@@ -189,3 +189,73 @@ func TestAdminScope_DenyByDefault(t *testing.T) {
 		t.Errorf("no scopes (legacy key): %d, want 200", code)
 	}
 }
+
+// TestAdminStreamAllowed_FollowsTheTokensScopes checks the re-check of an open
+// admin stream: it passes while the token keeps the stream route's scope (or
+// all), and fails once the token loses that scope or leaves the file, so a
+// feed opened before the change does not outlive it. The legacy admin keys,
+// without scopes, pass.
+func TestAdminStreamAllowed_FollowsTheTokensScopes(t *testing.T) {
+	entry := func(name, tok string, scopes ...string) string {
+		h := sha256.Sum256([]byte(tok))
+		return fmt.Sprintf("  - name: %s\n    sha256: %s\n    scopes: [%s]\n", name, hex.EncodeToString(h[:]), strings.Join(scopes, ", "))
+	}
+	path := filepath.Join(t.TempDir(), "tokens.yaml")
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("tokens:\n"+body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(entry("relay", "tok-relay", "relay") + entry("reader", "tok-read", "read") + entry("root", "tok-all", "all"))
+	p, err := auth.NewScopedAdminProvider(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := api.AdminStreamAllowed(p)
+	call := func(route, tok string) bool {
+		r := httptest.NewRequest(http.MethodGet, route, nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		return allowed(r)
+	}
+	for _, c := range []struct {
+		route, tok string
+		want       bool
+	}{
+		{"/admin/demand-stream", "tok-relay", true},
+		{"/admin/demand-stream", "tok-read", false},
+		{"/admin/demand-stream", "tok-all", true},
+		{"/admin/registration-stream", "tok-read", true},
+		{"/admin/registration-stream", "tok-relay", false},
+		{"/admin/demand-stream", "tok-unknown", false},
+	} {
+		if got := call(c.route, c.tok); got != c.want {
+			t.Errorf("%s with %s: %v, want %v", c.route, c.tok, got, c.want)
+		}
+	}
+
+	// The relay token is narrowed to read: its open demand feed must end.
+	write(entry("relay", "tok-relay", "read") + entry("reader", "tok-read", "read"))
+	if _, err := p.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if call("/admin/demand-stream", "tok-relay") {
+		t.Error("demand feed still allowed after relay was removed from the token")
+	}
+	if call("/admin/demand-stream", "tok-all") {
+		t.Error("demand feed still allowed after the token left the file")
+	}
+	if !call("/admin/registration-stream", "tok-relay") {
+		t.Error("registration feed refused although the token now has read")
+	}
+
+	legacy, err := auth.NewStaticAdminKeyProvider([]string{strings.Repeat("k", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/admin/demand-stream", nil)
+	r.Header.Set("Authorization", "Bearer "+strings.Repeat("k", 32))
+	if !api.AdminStreamAllowed(legacy)(r) {
+		t.Error("legacy admin key refused on the demand feed")
+	}
+}

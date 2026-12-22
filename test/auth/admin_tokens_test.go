@@ -181,3 +181,46 @@ func TestAdminTokens_NotWithTheOldKeys(t *testing.T) {
 		t.Fatalf("token: %+v %v", res, err)
 	}
 }
+
+// TestAdminTokens_ParseErrorsNeverQuoteTheFile checks that a file the parser
+// refuses gives an error, logged at every reload, that does not repeat the
+// file's content: a token written in clear by mistake stays out of the logs.
+func TestAdminTokens_ParseErrorsNeverQuoteTheFile(t *testing.T) {
+	const secret = "tok-SECRET-in-clear-7f3a"
+	cases := map[string]string{
+		"unknown field":      "tokens:\n  - name: keysync\n    token: " + secret + "\n    scopes: [keys]\n",
+		"unclosed quote":     "tokens:\n  - name: keysync\n    sha256: \"" + secret + "\n    scopes: [keys]\n",
+		"bad indentation":    "tokens:\n  - name: keysync\n   sha256: " + secret + "\n    scopes: [keys]\n",
+		"list where string":  "tokens:\n  - name: keysync\n    sha256: [" + secret + "]\n    scopes: [keys]\n",
+		"map where list":     "tokens:\n  - name: keysync\n    sha256: " + sha("x") + "\n    scopes: {" + secret + ": 1}\n",
+		"tab in indentation": "tokens:\n  - name: keysync\n\tsha256: " + secret + "\n",
+		"stray colon":        "tokens:\n  - name: keysync\n    sha256: " + secret + ": x\n    scopes: [keys]\n",
+		"unknown top key":    secret + ": 1\ntokens:\n" + tokenEntry("keysync", "tok", "keys"),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "tokens.yaml")
+			writeTokens(t, path, body)
+			_, err := auth.NewScopedAdminProvider(path)
+			if err == nil {
+				t.Fatal("invalid file accepted")
+			}
+			if strings.Contains(err.Error(), "SECRET") {
+				t.Fatalf("the error quotes the file: %v", err)
+			}
+		})
+	}
+}
+
+// TestLoadAuthConfig_ParseErrorsNeverQuoteTheFile: same for auth.yaml.
+func TestLoadAuthConfig_ParseErrorsNeverQuoteTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.yaml")
+	writeTokens(t, path, "api:\n  mode: api-key\n  keys:\n    - key_hash: \"SECRET-value\n")
+	_, err := auth.LoadAuthConfig(path)
+	if err == nil {
+		t.Fatal("invalid auth.yaml accepted")
+	}
+	if strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("the error quotes the file: %v", err)
+	}
+}
