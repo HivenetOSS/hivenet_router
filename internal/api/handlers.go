@@ -242,6 +242,8 @@ type Handlers struct {
 	// demandFeed serves GET /admin/demand-stream; nil when hold at zero is
 	// disabled (the handler answers 501).
 	demandFeed DemandFeed
+	// drain is the server's shutdown state (StartDrain).
+	drain drainState
 
 	// admission enforces the per-model KV-occupancy admit budget before a request
 	// is queued. Nil disables the gate (e.g. tests, or when no policy declares a

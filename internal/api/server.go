@@ -32,17 +32,10 @@ var log = logging.Logger("api")
 // reads the access log. Each Server also owns its writer and closes it.
 var lastAccessWriter atomic.Pointer[bounded.BoundedWriter]
 
-// draining is set on SIGTERM so /ready reports 503 while the process shuts
-// down, letting a load balancer stop routing to it before the listener closes.
-var draining atomic.Bool
-
 // forceClosedAt is the time (unix nanoseconds) Shutdown force-closed the remaining
 // connections, 0 until then. A request whose context ended at or after it was cut
 // by the shutdown; one that ended earlier, during the grace, was a client leaving.
 var forceClosedAt atomic.Int64
-
-// SetDraining marks the process as shutting down for the /ready probe.
-func SetDraining() { draining.Store(true) }
 
 // accessLogSink returns the io.Writer the gin access logger writes to.
 // It is a bounded, non-blocking writer around gin.DefaultWriter:
@@ -152,7 +145,32 @@ type Server struct {
 	// served request has written its audit line. Shutdown waits on it after a
 	// forced close, so those deferred writes are not cut off.
 	inflight *atomic.Int64
+	// inferenceInflight counts the inference requests (/v1 with a body: chat,
+	// messages, embeddings, rerank, count_tokens) being served, held or
+	// streamed: the router's load, without the admin streams and probes.
+	inferenceInflight atomic.Int64
 }
+
+// InferenceInFlight returns how many inference requests are being served,
+// held or streamed now.
+func (s *Server) InferenceInFlight() int64 { return s.inferenceInflight.Load() }
+
+// StartDrain marks the server as shutting down (see Handlers.StartDrain).
+func (s *Server) StartDrain() {
+	if s.handlers != nil {
+		s.handlers.StartDrain()
+	}
+}
+
+// EndDemandFeed ends the demand feeds (see Handlers.EndDemandFeed).
+func (s *Server) EndDemandFeed() {
+	if s.handlers != nil {
+		s.handlers.EndDemandFeed()
+	}
+}
+
+// Draining reports whether the server is shutting down.
+func (s *Server) Draining() bool { return s.handlers != nil && s.handlers.Draining() }
 
 // NewServer creates a new HTTP server (Follows a "constructor" pattern).
 // healthyAgentCount may be nil — per-model RPM quotas remain enforced but the
@@ -184,7 +202,7 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	// before the middleware, like /health, so it is neither gated nor audited.
 	adminDown := &atomic.Bool{}
 	engine.GET("/ready", func(c *gin.Context) {
-		if draining.Load() {
+		if handlers != nil && handlers.Draining() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "shutting down"})
 			return
 		}
@@ -320,6 +338,11 @@ func (s *Server) registerRoutes() {
 	}
 
 	inference := v1.Group("")
+	inference.Use(func(c *gin.Context) {
+		s.inferenceInflight.Add(1)
+		defer s.inferenceInflight.Add(-1)
+		c.Next()
+	})
 	// Cap body size before quota/handler work buffers the payload into memory.
 	inference.Use(BodyLimitMiddleware(s.maxRequestBytes))
 	// Exactly one JSON object, checked once here: every later step reads and

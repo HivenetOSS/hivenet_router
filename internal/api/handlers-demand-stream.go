@@ -98,6 +98,11 @@ func (h *Handlers) DemandStream(c *gin.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.demandFeedEnded():
+			// The router is shutting down and no request is left here:
+			// nothing more to report. Until then the feed stays open, so
+			// the requests still held here can wake their model.
+			return
 		case <-keepalive.C:
 			if _, err := fmt.Fprintf(c.Writer, ": keep-alive\n\n"); err != nil {
 				return

@@ -265,6 +265,9 @@ func WithForwardSlotWait(d time.Duration) ProcessorOption {
 // flight end all the time, and a retry may land on another router.
 const forwardRetryAfter = 1
 
+// Slots returns the processor's forward slots, for the load metrics.
+func (p *RequestProcessor) Slots() *slots.Slots { return p.slots }
+
 // WithForwardShare sets each pool's share of the forward slots: the forwards
 // a pool (domain.PoolKey) may have in flight whatever the other pools use.
 // Above its share, a pool competes for the global limit (maxConcurrent).

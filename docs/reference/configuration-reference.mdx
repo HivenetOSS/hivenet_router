@@ -391,6 +391,7 @@ The additional room covers reconnect overlap during restarts and fleet rollouts.
 | `--admission-queue-depth` | `HIVENET_ROUTER_ADMISSION_QUEUE_DEPTH` | `-1` | Requests per model that wait for room in the occupancy budget, up to half the request timeout; `0` disables this queue, `-1` uses `--queue-depth`. Requests released by a [model waking from zero](/routing/hold-at-zero#after-the-wake) wait for room until their hold budget ends, beyond this bound |
 | `--max-concurrent` | — | `50` | Router-to-agent forwards in flight above the pools' own shares: each pool may always forward its share at once, and a request above its pool's share waits for this limit, for at most `HIVENET_ROUTER_FORWARD_SLOT_WAIT` (default `5s`), then gets `429`. See [Concurrent forwards](#concurrent-forwards). Must be greater than `0` |
 | `--max-forwards` | `HIVENET_ROUTER_MAX_FORWARDS` | `4000` | Ceiling on all router-to-agent forwards in flight, the pools' shares included. At the ceiling a new request gets `503 no_capacity` with `Retry-After: 1` at once, whatever its pool. Size it to the router's memory. `0` removes the ceiling; otherwise at least `--max-concurrent`. See [Concurrent forwards](#concurrent-forwards) |
+| `--drain-grace` | `HIVENET_ROUTER_DRAIN_GRACE` | `5s` | On `SIGTERM`, how long the router waits for the inference requests in progress (streams, held requests) before closing them; it exits as soon as they are done. See [Shutdown and drain](#shutdown-and-drain). Must be greater than `0` |
 | `--request-timeout` | `HIVENET_ROUTER_REQUEST_TIMEOUT` | `10m` | Deadline for the complete router-side request operation, including the wait for room in the occupancy budget. The router sends the agent the time left, and the agent stops the backend call when it runs out, so the engine does not keep generating a response the router has already answered with `504` |
 | — | `HIVENET_ROUTER_MAX_REQUEST_BYTES` | `10485760` | Maximum request body size for `/v1/*` endpoints in bytes; `0` disables the limit |
 | — | `HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES` | `268435456` | Maximum body of one non-streaming agent answer, which the router reads whole before it answers. The default fits a full embeddings batch (2,048 inputs of 4,096 dimensions). An embeddings or reranking answer above it gets `502 backend_error`, is not retried (its size follows from the request) and its input tokens count against the daily token budget, since the backend computed it. A chat answer above it is treated as an agent failure: the request is retried on another agent and not charged. Streamed answers are not affected. This bounds each answer, not the total the router holds: this value times `--max-forwards` covers only the answers being read from agents. An answer already read and still being sent to its client no longer holds a forward slot, so slow clients add to it, and a chat answer takes more memory than its body, since the router keeps both its bytes and its parsed content. Lower this value when the router's memory is tight |
@@ -487,6 +488,19 @@ It is separate from:
 - the global request-channel size
 - the per-model wait queue
 - the model's occupancy budget
+
+### Shutdown and drain
+
+On `SIGTERM` the router:
+
+1. reports not ready (`GET /ready` returns `503`, then the listener closes) and ends `/admin/registration-stream`, so a watcher does not hold it open;
+2. stops accepting connections, and waits for the inference requests in progress to finish: streams run to their end, and a request held while its model wakes is still served if the model wakes. `/admin/demand-stream` stays open meanwhile, so an autoscaler that follows it still wakes the model, and ends once no request is left. The router logs every 10 seconds how many remain;
+3. exits as soon as none is left, or, at `--drain-grace`, closes the ones still open: their clients see the connection cut. A second `SIGTERM` or `SIGINT` stops the wait at once;
+4. closes its stores, billing and logs (about 35 seconds at most, normally milliseconds).
+
+Set `--drain-grace` to the longest a request can live, so a scale-down or a rolling restart never cuts one: the hold budget (`--wake-hold-budget`, or the longest `hold_budget` in the sibling map) plus `--request-timeout`. The request timeout bounds the router's own work on a request, from admission to the end of a stream; a client that uploads its body or reads a stream very slowly is not covered, and is cut at the grace, so add a margin of a few seconds. With the defaults, `5m + 60s`, about `6m`. Give the container a `terminationGracePeriodSeconds` of `--drain-grace` plus 60 seconds, for the close stages, and a `preStop` sleep of a few seconds so the endpoint update reaches the load balancer first. The default `5s` keeps the behaviour of routers before the flag.
+
+`hivenet_draining` is `1` during the drain, and `hivenet_requests_in_flight` shows what is left (see [Router load](/observability/prometheus-metrics#router-load)).
 
 ### Request deadline
 
@@ -882,6 +896,7 @@ The complete current router flag set is:
 | `--p2p-max-conns-per-ip` | `HIVENET_ROUTER_P2P_MAX_CONNS_PER_IP` | `32` |
 | `--queue-size` | `HIVENET_ROUTER_QUEUE_SIZE` | `100` |
 | `--request-timeout` | `HIVENET_ROUTER_REQUEST_TIMEOUT` | `10m` |
+| `--drain-grace` | `HIVENET_ROUTER_DRAIN_GRACE` | `5s` |
 | `--health-check-interval` | — | `5s` |
 | `--unhealthy-after` | — | `15s` |
 | `--remove-after` | — | `30s` |

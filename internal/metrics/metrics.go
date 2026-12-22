@@ -2057,6 +2057,61 @@ func (m *RouterMetrics) RegisterSemanticDecisionLog(dropped, writeErrors func() 
 	)
 }
 
+// LoadSources are read at every scrape by RegisterLoad.
+type LoadSources struct {
+	// InFlight is how many inference requests the router serves, holds or
+	// streams now.
+	InFlight func() int64
+	// Draining reports whether the router is shutting down.
+	Draining func() bool
+	// Slots returns the forward slots in use, those above the pools' shares
+	// (the overflow), the limit on the overflow, and the requests waiting.
+	Slots func() (inUse, overflow, limit, waiting int)
+}
+
+// RegisterLoad exports the router's load, the input of an autoscaler that
+// sizes the number of routers: the inference requests in flight, the forward
+// slots, and whether the router is draining. Call once.
+func (m *RouterMetrics) RegisterLoad(src LoadSources) {
+	slot := func(i int) func() float64 {
+		return func() float64 {
+			a, b, c, d := src.Slots()
+			return float64([]int{a, b, c, d}[i])
+		}
+	}
+	m.registry.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_requests_in_flight",
+			Help: "Inference requests this router is serving, holding while a model wakes, or streaming now. The router's load: an autoscaler averages it over the routers of a site.",
+		}, func() float64 { return float64(src.InFlight()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_draining",
+			Help: "1 while the router shuts down: not ready, finishing the requests in progress (--drain-grace).",
+		}, func() float64 {
+			if src.Draining() {
+				return 1
+			}
+			return 0
+		}),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_in_use",
+			Help: "Requests holding a forward slot: sent to an agent, or waiting for a free slot on one of their pool's agents, until their answer starts.",
+		}, slot(0)),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_overflow_in_use",
+			Help: "Forward slots held above the pools' own shares, which --max-concurrent bounds.",
+		}, slot(1)),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_overflow_limit",
+			Help: "The limit on the forward slots above the pools' shares (--max-concurrent).",
+		}, slot(2)),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_waiting",
+			Help: "Requests above their pool's share waiting for a forward slot. Above 0 for a while: the router is saturated.",
+		}, slot(3)),
+	)
+}
+
 // RegisterKeysComplete exports whether the dynamic key registry is complete,
 // with either key store. Call once, only when a dynamic registry exists.
 func (m *RouterMetrics) RegisterKeysComplete(complete func() bool) {

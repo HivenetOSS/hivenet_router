@@ -180,3 +180,38 @@ func TestDemandStream_PoolsQuery(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	require.Len(t, feed.pools, 3, "an invalid value must not subscribe")
 }
+
+// TestDemandStream_EndsOnDrain checks the demand feed on a router that
+// shuts down: it stays open while the drain starts (a request still held
+// here may need it to wake its model), and ends once no request is left
+// (EndDemandFeed), so the client is not kept on a router that is leaving.
+func TestDemandStream_EndsOnDrain(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	feed := &fakeDemandFeed{changes: make(chan wake.DemandEntry)}
+	h := newDemandHandlers()
+	h.SetDemandFeed(feed)
+	router := gin.New()
+	router.GET("/admin/demand-stream", h.DemandStream)
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/admin/demand-stream")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	ended := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		close(ended)
+	}()
+	h.StartDrain()
+	select {
+	case <-ended:
+		t.Fatal("the stream ended when the drain started, with requests possibly still held")
+	case <-time.After(200 * time.Millisecond):
+	}
+	h.EndDemandFeed()
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stream did not end once no request was left")
+	}
+}
