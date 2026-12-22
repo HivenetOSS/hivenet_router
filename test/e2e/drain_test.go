@@ -246,6 +246,12 @@ func TestDrain_HeldRequestServedIfTheModelWakes(t *testing.T) {
 	metricsURL := "http://127.0.0.1" + cfg.MetricsPort + "/metrics"
 	demand := fmt.Sprintf(`hivenet_pending_demand{model=%q,pool=""} `, stubModel)
 	waitFor(t, 5*time.Second, "the request held", func() bool { return metricLine(metricsURL, demand) == demand+"1" })
+	for _, want := range []string{"hivenet_requests_in_flight 1", "hivenet_requests_held 1"} {
+		name := strings.Fields(want)[0] + " "
+		if got := metricLine(metricsURL, name); got != want {
+			t.Errorf("%q while the request is held, want %q", got, want)
+		}
+	}
 
 	drained := make(chan struct{})
 	go func() { r.Drain(context.Background(), 30*time.Second); close(drained) }()

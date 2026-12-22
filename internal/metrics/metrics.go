@@ -2062,6 +2062,9 @@ type LoadSources struct {
 	// InFlight is how many inference requests the router serves, holds or
 	// streams now.
 	InFlight func() int64
+	// Held is how many of them are held while their model wakes, each
+	// request counted on its own, as InFlight counts them.
+	Held func() int
 	// Draining reports whether the router is shutting down.
 	Draining func() bool
 	// Slots returns the forward slots in use, those above the pools' shares
@@ -2084,6 +2087,10 @@ func (m *RouterMetrics) RegisterLoad(src LoadSources) {
 			Name: "hivenet_requests_in_flight",
 			Help: "Inference requests this router is serving, holding while a model wakes, or streaming now. The router's load: an autoscaler averages it over the routers of a site.",
 		}, func() float64 { return float64(src.InFlight()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_requests_held",
+			Help: "Of hivenet_requests_in_flight, the requests held while their model wakes, each counted on its own (0 when none is, or hold at zero is off). Subtract it to get the requests the router is working on.",
+		}, func() float64 { return float64(src.Held()) }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "hivenet_draining",
 			Help: "1 while the router shuts down: not ready, finishing the requests in progress (--drain-grace).",

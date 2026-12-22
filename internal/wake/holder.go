@@ -209,6 +209,18 @@ func (h *Holder) Wake(poolKey string) {
 	}
 }
 
+// Held returns how many requests are held now, all pools, each request
+// counted on its own (a client's retries of one request count each, unlike
+// the pending demand).
+func (h *Holder) Held() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.total
+}
+
 // Demand returns the pending demand, keyed by pool key: for every pool with
 // requests held, or released and not yet answered, how many distinct
 // requests there are.

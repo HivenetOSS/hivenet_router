@@ -16,11 +16,13 @@ func TestRegisterLoad(t *testing.T) {
 	inFlight, draining := int64(7), true
 	m.RegisterLoad(metrics.LoadSources{
 		InFlight: func() int64 { return inFlight },
+		Held:     func() int { return 4 },
 		Draining: func() bool { return draining },
 		Slots:    func() (int, int, int, int) { return 12, 3, 50, 2 },
 	})
 	want := map[string]float64{
 		"hivenet_requests_in_flight":            7,
+		"hivenet_requests_held":                 4,
 		"hivenet_draining":                      1,
 		"hivenet_forward_slots_in_use":          12,
 		"hivenet_forward_slots_overflow_in_use": 3,

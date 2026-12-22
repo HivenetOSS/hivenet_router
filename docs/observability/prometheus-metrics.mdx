@@ -622,6 +622,7 @@ The load of one router, for an autoscaler that sizes the number of routers of a 
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `hivenet_requests_in_flight` | gauge | Inference requests this router is serving, holding while a model wakes, or streaming now. Admin calls, probes, `/v1/models` and the admin feeds are not counted |
+| `hivenet_requests_held` | gauge | Of those, the requests held while their model wakes, each counted on its own (a client's retries of one request count each, unlike `hivenet_pending_demand`); `0` when none is, or [hold at zero](/routing/hold-at-zero) is off |
 | `hivenet_draining` | gauge | `1` while the router shuts down: not ready, finishing the requests in progress |
 | `hivenet_forward_slots_in_use` | gauge | Requests holding a [forward slot](/reference/configuration-reference#concurrent-forwards): sent to an agent, or waiting for a free slot on one of their pool's agents, until their answer starts |
 | `hivenet_forward_slots_overflow_in_use` | gauge | Forward slots held above the pools' own shares, which `--max-concurrent` bounds |
@@ -633,9 +634,10 @@ A router mostly waits on the GPUs, so its CPU is a poor scaling signal. Scale on
 ```promql
 # Requests in flight per router, without the ones held while a model wakes
 # (a burst of them costs the router little, and a new router would not get
-# them) and without the routers that are draining.
+# them) and without the routers that are draining. Every router exports the
+# three gauges, so none drops out of the average.
 avg(
-  (hivenet_requests_in_flight - on(pod) sum by (pod) (hivenet_pending_demand))
+  (hivenet_requests_in_flight - hivenet_requests_held)
   unless on(pod) hivenet_draining == 1
 )
 
@@ -643,7 +645,7 @@ avg(
 min_over_time(sum(hivenet_forward_slots_waiting)[1m:]) > 0
 ```
 
-`hivenet_pending_demand` exists only with [hold at zero](/routing/hold-at-zero); without it, use `hivenet_requests_in_flight` alone. Give the scale-down a stabilization window: a router that leaves waits for its requests, up to `--drain-grace`.
+Use `hivenet_requests_held` for the subtraction, not `hivenet_pending_demand`: the pending demand counts a client's retries of one request once, and has no series on a router with nothing to hold. Give the scale-down a stabilization window: a router that leaves waits for its requests, up to `--drain-grace`.
 
 ## Admin listener certificate
 

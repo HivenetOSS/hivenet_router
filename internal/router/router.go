@@ -955,6 +955,7 @@ func (r *Router) Start() (err error) {
 	fs := r.processor.Slots()
 	r.metrics.RegisterLoad(metrics.LoadSources{
 		InFlight: r.InferenceInFlight,
+		Held:     r.wake.Held, // nil holder (hold at zero off): 0
 		Draining: r.Draining,
 		Slots: func() (inUse, overflow, limit, waiting int) {
 			inUse, overflow, _ = fs.InUse("")
