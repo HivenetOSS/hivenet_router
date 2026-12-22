@@ -107,19 +107,42 @@ func TestShare(t *testing.T) {
 	for _, c := range []struct {
 		name                                     string
 		replicas, maxInflight, budget, kv, deflt int
+		admitted                                 bool
 		want                                     int
 	}{
-		{"no replica", 0, 37, 0, 0, 8, 0},
-		{"max_inflight", 2, 37, 0, 0, 8, 74},
-		{"max_inflight wins over a budget", 2, 37, 400000, 900000, 8, 74},
-		{"policy token budget", 2, 0, 400000, 0, 8, slots.Unbounded},
-		{"engine KV size", 3, 0, 0, 900000, 8, slots.Unbounded},
-		{"nothing: the default", 3, 0, 0, 0, 8, 24},
-		{"default disabled", 3, 0, 0, 0, 0, 0},
+		{"no replica", 0, 37, 0, 0, 8, true, 0},
+		{"max_inflight", 2, 37, 0, 0, 8, true, 74},
+		{"max_inflight wins over a budget", 2, 37, 400000, 900000, 8, true, 74},
+		{"policy token budget", 2, 0, 400000, 0, 8, true, slots.Unbounded},
+		{"engine KV size", 3, 0, 0, 900000, 8, true, slots.Unbounded},
+		{"a token budget does not bound exempt requests", 3, 0, 400000, 900000, 8, false, 24},
+		{"max_inflight for exempt requests too", 2, 37, 400000, 0, 8, false, 74},
+		{"nothing: the default", 3, 0, 0, 0, 8, true, 24},
+		{"default disabled", 3, 0, 0, 0, 0, true, 0},
 	} {
-		if got := slots.Share(c.replicas, c.maxInflight, c.budget, c.kv, c.deflt); got != c.want {
+		if got := slots.Share(c.replicas, c.maxInflight, c.budget, c.kv, c.deflt, c.admitted); got != c.want {
 			t.Errorf("%s: share %d, want %d", c.name, got, c.want)
 		}
+	}
+}
+
+// TestExemptKey checks that the requests the admission gate did not bound
+// are counted apart from their pool's admitted ones.
+func TestExemptKey(t *testing.T) {
+	pool, exempt := slots.SplitExempt(slots.Exempt("m\x1facme"))
+	if pool != "m\x1facme" || !exempt {
+		t.Fatalf("SplitExempt(Exempt) = %q %v", pool, exempt)
+	}
+	if pool, exempt := slots.SplitExempt("m"); pool != "m" || exempt {
+		t.Fatalf("SplitExempt(m) = %q %v", pool, exempt)
+	}
+	sh := &shares{m: map[string]int{"m": 2, slots.Exempt("m"): 1}}
+	s := slots.New(1, sh.get)
+	take(t, s, "m")
+	take(t, s, "m")
+	take(t, s, slots.Exempt("m"))
+	if _, _, held := s.InUse("m"); held != 2 {
+		t.Fatalf("admitted held %d, want 2: exempt requests are counted apart", held)
 	}
 }
 
@@ -336,4 +359,56 @@ func TestSlots_NewcomerWaitsBehindTheQueue(t *testing.T) {
 	blocked(t, s, "newcomer") // the free slot is first's turn
 	close(gate)
 	got(t, w, 400*time.Millisecond, "first waiter")
+}
+
+// TestSlots_JoinOrderIsTheQueueOrder checks that the order of Join, not the
+// order in which the waits start, decides who gets the overflow first: the
+// processor joins in dequeue order and waits in goroutines it does not
+// order.
+func TestSlots_JoinOrderIsTheQueueOrder(t *testing.T) {
+	s := slots.New(1, nil)
+	r := take(t, s, "x")
+	first := s.Join("p1")
+	second := s.Join("p2")
+	// The second request starts waiting first.
+	w2 := make(chan func(), 1)
+	go func() { rel, _ := second.Wait(context.Background(), far); w2 <- rel }()
+	time.Sleep(20 * time.Millisecond)
+	w1 := make(chan func(), 1)
+	go func() { rel, _ := first.Wait(context.Background(), far); w1 <- rel }()
+	time.Sleep(20 * time.Millisecond)
+	r()
+	r1 := got(t, w1, 400*time.Millisecond, "the request that joined first")
+	notYet(t, w2, "the request that joined second")
+	r1()
+	got(t, w2, 400*time.Millisecond, "the request that joined second")
+}
+
+// TestSlots_OverRequestGetsNoFreeSlot checks that a request whose client
+// left, or whose deadline passed, is not given a slot even when one is free,
+// and holds nothing afterwards.
+func TestSlots_OverRequestGetsNoFreeSlot(t *testing.T) {
+	s := slots.New(2, nil)
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok := s.Acquire(gone, far, "a"); ok {
+		t.Fatal("a request whose client left got a free slot")
+	}
+	if _, ok := s.Acquire(context.Background(), time.Now().Add(-time.Second), "a"); ok {
+		t.Fatal("a request past its deadline got a free slot")
+	}
+	// A waiter that wakes after its deadline gets nothing either.
+	r1 := take(t, s, "x")
+	r2 := take(t, s, "x")
+	tk := s.Join("a")
+	short := time.Now().Add(30 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond) // the deadline passes before it waits
+	r1()
+	if _, ok := tk.Wait(context.Background(), short); ok {
+		t.Fatal("a request past its deadline got the freed slot")
+	}
+	r2()
+	if total, _, _ := s.InUse("a"); total != 0 || s.Waiting() != 0 {
+		t.Fatalf("in use %d, waiting %d; want 0 and 0", total, s.Waiting())
+	}
 }

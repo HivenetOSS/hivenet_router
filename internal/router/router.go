@@ -1698,10 +1698,13 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 // forwardShare is a pool's share of the forward slots (slots.Share), from
 // what bounds the pool at the admission gate: the model's max_inflight, else
 // its token budget (the policy's admit_budget_tokens or the KV-cache size
-// the pool's engines report), else the router's default per replica. 0 when
-// the pool has no healthy replica: its requests (a provider fallback, a
-// request about to fail) use the global limit only.
-func (r *Router) forwardShare(poolKey string) int {
+// the pool's engines report) for the requests that went through it, else
+// the router's default per replica. key is a pool key, or slots.Exempt of
+// one for the requests the admission gate did not bound. 0 when the pool
+// has no healthy replica: its requests (a provider fallback, a request about
+// to fail) use the global limit only.
+func (r *Router) forwardShare(key string) int {
+	poolKey, exempt := slots.SplitExempt(key)
 	model, pool := domain.SplitPoolKey(poolKey)
 	replicas := r.agents.CountHealthyInPool(model, pool)
 	if replicas == 0 {
@@ -1717,7 +1720,7 @@ func (r *Router) forwardShare(poolKey string) int {
 	if maxInflight == 0 && budget == 0 {
 		kv = r.EngineKVCapacityForPool(model, pool)
 	}
-	return slots.Share(replicas, maxInflight, budget, kv, r.cfg.DefaultMaxInflightPerReplica)
+	return slots.Share(replicas, maxInflight, budget, kv, r.cfg.DefaultMaxInflightPerReplica, !exempt)
 }
 
 // SetWakePollInterval sets how often held requests recheck their pool's

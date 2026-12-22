@@ -25,6 +25,7 @@ package slots
 import (
 	"context"
 	"math"
+	"strings"
 	"sync"
 	"time"
 )
@@ -33,23 +34,43 @@ import (
 // admission gate's token budget): its requests are never stopped here.
 const Unbounded = math.MaxInt
 
+// exemptSep marks the requests of a pool that the admission gate did not
+// bound (it does not apply to their endpoint, or the pool has no occupancy
+// budget): not printable, so it never appears in a model or reservation.
+const exemptSep = "\x1e"
+
+// Exempt is the slots key of pool's requests that took no admission
+// reservation. They are counted apart, with a share that a token budget
+// does not lift (see Share), since no budget bounds them.
+func Exempt(pool string) string { return pool + exemptSep }
+
+// SplitExempt returns the pool of a slots key and whether it is Exempt.
+func SplitExempt(key string) (pool string, exempt bool) {
+	if p, ok := strings.CutSuffix(key, exemptSep); ok {
+		return p, true
+	}
+	return key, false
+}
+
 // Share is a pool's share of the forward slots, from what bounds the pool's
 // requests in flight at the admission gate:
 //   - maxInflight × replicas when the model's policy sets max_inflight;
 //   - Unbounded when it does not but a token budget bounds the pool
 //     (admitBudgetTokens from the policy, or the KV-cache size the engines
-//     report, kvTokens): that budget decides how many requests run;
+//     report, kvTokens) and the requests went through that budget
+//     (admitted): it decides how many of them run;
 //   - otherwise defaultPerReplica × replicas, the admission gate's own
-//     fallback (0 when it is disabled).
+//     fallback (0 when it is disabled). Requests the budget did not bound
+//     (Exempt) get this too.
 //
 // A pool with no healthy replica has no share (0).
-func Share(replicas, maxInflight, admitBudgetTokens, kvTokens, defaultPerReplica int) int {
+func Share(replicas, maxInflight, admitBudgetTokens, kvTokens, defaultPerReplica int, admitted bool) int {
 	switch {
 	case replicas <= 0:
 		return 0
 	case maxInflight > 0:
 		return maxInflight * replicas
-	case admitBudgetTokens > 0 || kvTokens > 0:
+	case admitted && (admitBudgetTokens > 0 || kvTokens > 0):
 		return Unbounded
 	default:
 		return max(defaultPerReplica, 0) * replicas
@@ -92,13 +113,55 @@ func New(limit int, share func(pool string) int) *Slots {
 	return &Slots{limit: limit, share: share, pools: make(map[string]*held)}
 }
 
-// Acquire takes a forward slot for pool. Within the pool's share it never
-// waits. Above it, it waits, behind the requests already waiting, until the
-// overflow is under the limit. It gives up, and returns false, when ctx ends
-// or deadline passes. On true, release must be called when the slot is no
-// longer needed; it may be called more than once.
+// Ticket is a request's place at the slots, taken in arrival order by Join.
+type Ticket struct {
+	s    *Slots
+	pool string
+	me   *waiter // nil once a slot is held, or when it never waited
+	held bool
+}
+
+// Join takes the request's place at the slots without waiting: a slot at
+// once when its pool is within its share, or when no one waits and the
+// overflow has room; otherwise a place at the end of the queue. Call it in
+// arrival order (the processor's dequeue loop), then Wait for the slot.
+func (s *Slots) Join(pool string) *Ticket {
+	share := s.share(pool)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := &Ticket{s: s, pool: pool}
+	if s.take(pool, share, nil) {
+		t.held = true
+		return t
+	}
+	t.me = &waiter{pool: pool, wake: make(chan struct{}, 1)}
+	s.waiters = append(s.waiters, t.me)
+	return t
+}
+
+// Acquire is Join then Wait.
 func (s *Slots) Acquire(ctx context.Context, deadline time.Time, pool string) (release func(), ok bool) {
-	var me *waiter
+	return s.Join(pool).Wait(ctx, deadline)
+}
+
+// Wait waits for the ticket's slot. Above its pool's share, the request
+// waits behind the ones that joined before it, until the overflow is under
+// the limit. It gives up, and returns false, when ctx ends or deadline
+// passes, also when a slot is free at that moment: a request that is
+// already over is never given one. On true, release must be called when
+// the slot is no longer needed; it may be called more than once. Call Wait
+// once per ticket.
+func (t *Ticket) Wait(ctx context.Context, deadline time.Time) (release func(), ok bool) {
+	s := t.s
+	over := func() bool { return ctx.Err() != nil || !time.Now().Before(deadline) }
+	if t.held {
+		if over() {
+			s.release(t.pool)
+			return nil, false
+		}
+		var once sync.Once
+		return func() { once.Do(func() { s.release(t.pool) }) }, true
+	}
 	var expire *time.Timer
 	var tick *time.Ticker
 	defer func() {
@@ -110,38 +173,29 @@ func (s *Slots) Acquire(ctx context.Context, deadline time.Time, pool string) (r
 		}
 	}()
 	for {
-		share := s.share(pool)
+		if over() {
+			s.giveUp(t.me)
+			return nil, false
+		}
+		share := s.share(t.pool)
 		s.mu.Lock()
-		if s.take(pool, share, me) {
-			s.remove(me)
+		if s.take(t.pool, share, t.me) {
+			s.remove(t.me)
 			s.mu.Unlock()
 			var once sync.Once
-			return func() { once.Do(func() { s.release(pool) }) }, true
-		}
-		if me == nil {
-			me = &waiter{pool: pool, wake: make(chan struct{}, 1)}
-			s.waiters = append(s.waiters, me)
+			return func() { once.Do(func() { s.release(t.pool) }) }, true
 		}
 		s.mu.Unlock()
 
 		if expire == nil {
-			d := time.Until(deadline)
-			if d <= 0 {
-				s.giveUp(me)
-				return nil, false
-			}
-			expire = time.NewTimer(d)
+			expire = time.NewTimer(time.Until(deadline))
 			tick = time.NewTicker(recheck)
 		}
 		select {
-		case <-me.wake:
+		case <-t.me.wake:
 		case <-tick.C:
 		case <-expire.C:
-			s.giveUp(me)
-			return nil, false
 		case <-ctx.Done():
-			s.giveUp(me)
-			return nil, false
 		}
 	}
 }

@@ -467,11 +467,11 @@ Each pool, a model's shared replicas or the replicas of one [reservation](/routi
 | The model's policy | The pool's share |
 | --- | --- |
 | Sets `max_inflight` | `max_inflight` × the pool's healthy replicas |
-| Sets no `max_inflight`, but a token budget bounds the pool (`admit_budget_tokens`, or the KV-cache size the engines report) | No limit here: the token budget decides how many requests run |
+| Sets no `max_inflight`, but a token budget bounds the pool (`admit_budget_tokens`, or the KV-cache size the engines report) | For the requests that go through that budget: no limit here, the budget decides how many run. For the others (endpoints the budget does not cover, such as embeddings, rerank and `count_tokens`): the default below, counted apart |
 | Neither | `HIVENET_ROUTER_DEFAULT_MAX_INFLIGHT_PER_REPLICA` (default `8`) × the pool's healthy replicas; `0` gives no share |
 | Any, with no healthy replica in the pool | None |
 
-A request within its pool's share is forwarded at once, whatever the other pools use. `--max-concurrent` limits only the slots taken above the shares: a request above its pool's share takes a slot while fewer than `--max-concurrent` such slots are in use, and waits otherwise, in arrival order, until one frees up or its deadline passes (`504 request_timeout`). Slots used within a share never count against the limit.
+A request within its pool's share is forwarded at once, whatever the other pools use. `--max-concurrent` limits only the slots taken above the shares: a request above its pool's share takes a slot while fewer than `--max-concurrent` such slots are in use, and waits otherwise, in the order the router took the requests in, until one frees up or its deadline passes (`504 request_timeout`). A request whose deadline has passed, or whose client has left, is never given a slot. Slots used within a share never count against the limit.
 
 So one client whose replicas are slow, or who sends more than its replicas take, never holds the slots another client needs: the other client stays within its own share. A request with no share, because its pool has no healthy replica (a request about to fail, or one that goes to an external provider), uses the limit only, and finds it free whatever the other pools use within their shares.
 

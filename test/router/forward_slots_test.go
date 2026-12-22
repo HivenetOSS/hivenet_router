@@ -11,6 +11,7 @@ import (
 
 	"hivenet_router/internal/domain"
 	"hivenet_router/internal/router"
+	"hivenet_router/internal/slots"
 )
 
 // TestProcessor_ForwardSlotTimeout: with one forward slot and no share, a
@@ -87,5 +88,53 @@ func TestProcessor_ForwardSlotTimeout(t *testing.T) {
 		if id := <-forwarded; id == "late" || id == "gone" {
 			t.Errorf("%s was forwarded", id)
 		}
+	}
+}
+
+// TestProcessor_ExemptRequestsCountedApart: a request with no admission
+// reservation (an endpoint the occupancy budget does not cover) is counted
+// under slots.Exempt of its pool, so a share that the pool's token budget
+// lifts for admitted requests does not lift it.
+func TestProcessor_ExemptRequestsCountedApart(t *testing.T) {
+	exec, counters, m := newExec(t)
+	queue := make(chan *domain.PendingRequest, 4)
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+	forwarded := make(chan string, 4)
+	share := func(key string) int {
+		if _, exempt := slots.SplitExempt(key); exempt {
+			return 0
+		}
+		return 10 // what a token budget gives admitted requests
+	}
+	p := router.NewRequestProcessor(queue, exec, nil, m, counters, 1, nil,
+		router.WithForwardShare(share),
+		router.WithForwardFunc(func(_ context.Context, a *domain.Agent, pr *domain.PendingRequest) (*domain.ChatResponse, float64, error) {
+			forwarded <- pr.ID
+			<-unblock
+			a.DecrementLoad()
+			return &domain.ChatResponse{ProcessedBy: a.ID.String()}, 5, nil
+		}),
+		router.WithPeerCloser(&fakePeerCloser{}))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go p.Start(ctx)
+
+	pend := func(id string, timeout time.Duration) *domain.PendingRequest {
+		pr := domain.NewPendingRequest(id, &domain.ChatRequest{Model: testModel}, timeout)
+		pr.Capability = domain.CapabilityLLM
+		pr.Ctx = context.Background()
+		return pr // no Reservation: exempt
+	}
+	queue <- pend("one", time.Minute)
+	if id := <-forwarded; id != "one" {
+		t.Fatalf("forwarded %s, want one", id)
+	}
+	two := pend("two", 200*time.Millisecond)
+	queue <- two
+	_, err := awaitResult(t, two)
+	var re *domain.RouterError
+	if !errors.As(err, &re) || re.Code != domain.ErrCodeRequestTimeout {
+		t.Fatalf("second exempt request: %v, want request_timeout: it must not use the admitted requests' share", err)
 	}
 }

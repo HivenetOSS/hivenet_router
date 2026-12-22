@@ -417,17 +417,23 @@ func (p *RequestProcessor) Start(ctx context.Context) {
 				continue
 			}
 
-			// Spawn the goroutine immediately so the loop is never blocked.
-			// The forward slot is acquired inside the goroutine: a request
-			// whose pool is above its share waits there for the global
-			// limit, while the loop keeps draining the queue, so the other
-			// pools' requests are never stuck behind it.
+			// The request takes its place at the forward slots here, in
+			// dequeue order, without waiting; the wait itself runs in the
+			// goroutine, so the loop is never blocked and a request whose
+			// pool is above its share never holds up the other pools'.
+			// A request the admission gate did not bound (no occupancy
+			// reservation) is counted apart from its pool's admitted ones.
+			key := domain.PoolKey(pending.Request.Model, pending.Pool)
+			if pending.Reservation == nil {
+				key = slots.Exempt(key)
+			}
+			ticket := p.slots.Join(key)
 			go func() {
 				ctx := pending.Ctx
 				if ctx == nil {
 					ctx = context.Background()
 				}
-				release, ok := p.slots.Acquire(ctx, pending.Deadline, domain.PoolKey(pending.Request.Model, pending.Pool))
+				release, ok := ticket.Wait(ctx, pending.Deadline)
 				if !ok {
 					if ctx.Err() != nil {
 						return // the client left: no one reads the answer
