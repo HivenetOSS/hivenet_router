@@ -108,7 +108,7 @@ The timestamp and values above are examples.
 | `cached_input_tokens` | The part of `input_tokens` the engine reported serving from its prefix cache: `usage.prompt_tokens_details.cached_tokens` (OpenAI shape) or `cache_read_input_tokens` (Anthropic shape), streamed or not. Never above `input_tokens`. `0` when the engine reported none. See [Cached input](#cached-input) |
 | `agent_id` | Selected agent peer ID or provider marker; empty when no dispatch occurred |
 | `error_code` | Hivenet Router domain error code; empty for successful responses |
-| `source_ip` | Client IP resolved by Gin |
+| `source_ip` | The client's address: the connection's, or the one a [trusted proxy](#source-ip-and-proxies) reports |
 | `alias` | Present only on [semantic alias](/routing/semantic-routing) requests: the alias the client named. `model` holds the resolved model, or the alias when resolution failed |
 | `semantic_route` | Present only on semantic alias requests: the route that chose the model; empty when resolution failed |
 | `ts` | Request start time in the `Europe/Rome` time zone, including the active UTC offset |
@@ -844,23 +844,21 @@ Use that value in Grafana Explore with the Tempo data source.
 
 ## Source IP and proxies
 
-The `source_ip` field comes from Gin’s client-IP resolution.
+By default `source_ip` is the address of the connection: the client's when it reaches the router directly, the proxy's when a proxy (a load balancer, an ingress) sits in front. `X-Forwarded-For` and `X-Real-IP` are ignored, so a client cannot put another address in the audit log.
 
-Its accuracy depends on:
+Behind a proxy, list it with `--trusted-proxies` (`HIVENET_ROUTER_TRUSTED_PROXIES`), as addresses or CIDRs, comma-separated:
 
-- whether the router is reached directly
-- which reverse proxies are trusted
-- whether forwarding headers are replaced or preserved
-- whether clients can send spoofed forwarding headers
+```bash
+--trusted-proxies 10.42.0.0/16
+```
 
-Do not treat `source_ip` as a verified user or tenant identity.
+`source_ip` is then the client address that proxy reports in `X-Forwarded-For` (or `X-Real-IP`); the headers of any other sender are still ignored. Configure the proxy to set those headers itself, not to pass on the ones a client sent.
 
-When Hivenet Router sits behind a proxy:
+<Note>
+  Before this flag, the router believed `X-Forwarded-For` from any sender. A deployment behind a proxy now records the proxy's address until the proxy is listed.
+</Note>
 
-- restrict direct access to the router
-- configure the proxy to replace untrusted forwarding headers
-- review Gin’s trusted-proxy behavior for your deployment
-- test the value recorded in the audit file
+Even so, do not treat `source_ip` as a verified user or tenant identity. Check the value recorded in the audit file once the proxy is configured.
 
 Use authenticated tenant and key information for authorization and accountability.
 

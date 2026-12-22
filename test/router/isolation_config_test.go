@@ -172,11 +172,39 @@ func TestIsolation_MultiTenantWarnsOnPlaintextValkey(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.DefaultConfig()
 			cfg.MultiTenant, cfg.SyncStore = true, "valkey"
-			cfg.AdminAddr = "127.0.0.1:8443" // a local admin listener: no admin warning
+			cfg.AdminAddr = "127.0.0.1:8443"    // a local admin listener: no admin warning
+			cfg.AdminTokensFile = "tokens.yaml" // scoped admin tokens: no warning
 			tc.mutate(cfg)
 			if got := len(router.IsolationWarnings(cfg)) > 0; got != tc.warns {
 				t.Errorf("warnings %v, want a warning %v", router.IsolationWarnings(cfg), tc.warns)
 			}
 		})
+	}
+}
+
+// TestIsolation_MultiTenantWarnsWithoutAdminTokens: a multi-tenant router
+// without an admin tokens file warns, but starts: each admin key reaches
+// every admin route, every tenant's keys included.
+func TestIsolation_MultiTenantWarnsWithoutAdminTokens(t *testing.T) {
+	has := func(cfg *config.Config) bool {
+		for _, w := range router.IsolationWarnings(cfg) {
+			if strings.Contains(w, "--admin-tokens-file") {
+				return true
+			}
+		}
+		return false
+	}
+	cfg := config.DefaultConfig()
+	cfg.MultiTenant = true
+	if !has(cfg) {
+		t.Fatal("multi-tenant without an admin tokens file: no warning")
+	}
+	cfg.AdminTokensFile = "tokens.yaml"
+	if has(cfg) {
+		t.Fatal("multi-tenant with an admin tokens file: warned")
+	}
+	cfg.MultiTenant, cfg.AdminTokensFile = false, ""
+	if has(cfg) {
+		t.Fatal("single-tenant: warned")
 	}
 }

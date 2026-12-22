@@ -50,11 +50,20 @@ func (h *Handlers) RegistrationStream(c *gin.Context) {
 	keepalive := time.NewTicker(25 * time.Second)
 	defer keepalive.Stop()
 
+	recheck, stopRecheck := h.recheckTick()
+	defer stopRecheck()
+
 	ctx := c.Request.Context()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-recheck:
+			// The caller's admin token may have been removed since the
+			// stream opened: end it, the client must authenticate again.
+			if !h.stillAllowed(c.Request) {
+				return
+			}
 		case <-h.drainStarted():
 			// The router is shutting down: end the stream, so a watcher of
 			// every router does not hold this one open until the drain grace

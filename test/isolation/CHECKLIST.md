@@ -101,6 +101,8 @@ go test ./test/... -run 'TestIsolation|TestChecklist|TestContentGuard' -count=1
 | 5.8 | Multi-tenant mode refuses insecure admin. | done | `TestValidateIsolationConfig` |
 | 5.9 | `/v1` answers CORS with `*`. This is safe: `/v1` accepts only bearer credentials, which a browser never attaches on its own, so a page on another origin gets nothing it could not fetch without the browser. | done | `TestCORSMiddleware_Preflight` |
 | 5.10 | With agent identity hidden, only an allowlist of backend response headers reaches the client. | done | `TestIsolation_HiddenIdentityFiltersBackendHeaders` |
+| 5.11 | Scoped admin tokens (`--admin-tokens-file`): each token reaches only the admin routes of its scopes, so a token taken from a read-only job cannot change any customer's keys; a route with no scope is refused to every scoped token; the file holds SHA-256s only and cannot be combined with the unscoped `HIVENET_ROUTER_ADMIN_API_KEYS`; multi-tenant mode without it warns. | done | `TestAdminScope_EachTokenOnlyItsRoutes`, `TestAdminScope_DenyByDefault`, `TestAdminRoutes_EveryRouteHasAScope`, `TestAdminTokens_NotWithTheOldKeys`, `TestAdminTokens_E2E`, `TestIsolation_MultiTenantWarnsWithoutAdminTokens` |
+| 5.12 | The audit log's `source_ip` cannot be set by a client: `X-Forwarded-For` and `X-Real-IP` count only from the proxies of `--trusted-proxies`, none by default. | done | `TestTrustedProxies_AuditSourceIP` |
 
 ## 6. Multi-tenant mode
 

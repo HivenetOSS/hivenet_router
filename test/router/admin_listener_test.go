@@ -81,6 +81,7 @@ func TestAdminListener_MultiTenantWarnsWithoutTLS(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.DefaultConfig()
 			cfg.MultiTenant = true
+			cfg.AdminTokensFile = "tokens.yaml" // scoped admin tokens: only the TLS warning is tested
 			tc.mutate(cfg)
 			warnings := router.IsolationWarnings(cfg)
 			got := false

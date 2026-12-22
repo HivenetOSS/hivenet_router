@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"strconv"
@@ -293,6 +294,23 @@ type Config struct {
 	// Path to auth.yaml; if empty both /v1/* and /admin/* default to mode: none.
 	// Env: HIVENET_ROUTER_AUTH_CONFIG
 	AuthConfigFile string
+
+	// AdminTokensFile is the admin tokens file: each admin token's name,
+	// SHA-256 and scopes (keys, read, policy, map, relay, ops, all), so each
+	// job gets a token that reaches only its own admin routes. Re-read every
+	// minute. Cannot be used with HIVENET_ROUTER_ADMIN_API_KEYS, whose keys
+	// reach every route. Env: HIVENET_ROUTER_ADMIN_TOKENS_FILE.
+	// Flag: --admin-tokens-file.
+	AdminTokensFile string
+	// AdminTokensReload is how often the admin tokens file is re-read.
+	// Default 1m; no flag (tests shorten it).
+	AdminTokensReload time.Duration
+
+	// TrustedProxies lists the proxies (addresses or CIDRs) whose
+	// X-Forwarded-For and X-Real-IP give the client's address. Empty: no proxy
+	// is trusted, and the client's address is the connection's. Env:
+	// HIVENET_ROUTER_TRUSTED_PROXIES (comma-separated). Flag: --trusted-proxies.
+	TrustedProxies []string
 
 	// AuthMode overrides the auth mode when no auth.yaml is provided.
 	// Values: "none" (default), "api-key", "dynamic".
@@ -585,6 +603,7 @@ func DefaultConfig() *Config {
 		DrainDelay:                   3 * time.Second,
 		ClientBodyTimeout:            60 * time.Second,
 		ClientWriteTimeout:           60 * time.Second,
+		AdminTokensReload:            time.Minute,
 
 		// Semantic decision log queue (the log itself is off unless a path is set).
 		SemanticDecisionLogBuffer: 4096,
@@ -813,6 +832,16 @@ func LoadFromEnv() *Config {
 	}
 	if v := os.Getenv("HIVENET_ROUTER_AUTH_CONFIG"); v != "" {
 		cfg.AuthConfigFile = v
+	}
+	if v := os.Getenv("HIVENET_ROUTER_ADMIN_TOKENS_FILE"); v != "" {
+		cfg.AdminTokensFile = v
+	}
+	if v := os.Getenv("HIVENET_ROUTER_TRUSTED_PROXIES"); v != "" {
+		if err := ValidateTrustedProxies(SplitList(v)); err != nil {
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("HIVENET_ROUTER_TRUSTED_PROXIES=%q: %w", v, err))
+		} else {
+			cfg.TrustedProxies = SplitList(v)
+		}
 	}
 	if v := os.Getenv("HIVENET_ROUTER_AUTH_MODE"); v != "" {
 		cfg.AuthMode = v
@@ -1209,3 +1238,28 @@ const (
 	BillingModeOff         = "off"
 	BillingModeCentralGate = "central-gate"
 )
+
+// SplitList splits a comma-separated value, trims each item and drops the
+// empty ones.
+func SplitList(v string) []string {
+	var out []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// ValidateTrustedProxies checks that every trusted proxy is an IP address or
+// a CIDR.
+func ValidateTrustedProxies(proxies []string) error {
+	for _, p := range proxies {
+		if net.ParseIP(p) == nil {
+			if _, _, err := net.ParseCIDR(p); err != nil {
+				return fmt.Errorf("trusted proxy %q is neither an IP address nor a CIDR", p)
+			}
+		}
+	}
+	return nil
+}

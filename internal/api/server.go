@@ -297,6 +297,29 @@ func (w *deadlineWriter) finish() {
 // Unwrap lets http.ResponseController reach the connection.
 func (w *deadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// adminStreamRecheck is how often a long-lived admin stream re-checks its
+// caller's credential.
+const adminStreamRecheck = 25 * time.Second
+
+// SetTrustedProxies sets the proxies (addresses or CIDRs) whose
+// X-Forwarded-For and X-Real-IP give the client's address, for the audit and
+// access logs. nil or empty: no proxy is trusted, and the client's address is
+// the connection's, so a client cannot put another address in those logs.
+// Call before the server starts.
+func (s *Server) SetTrustedProxies(proxies []string) error {
+	if len(proxies) == 0 {
+		proxies = nil
+	}
+	// Both engines: the refused one answers the requests a listener does not
+	// serve (SetAdminListener), and logs and audits them too.
+	for _, e := range []*gin.Engine{s.engine, s.refused} {
+		if err := e.SetTrustedProxies(proxies); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // StartDrain marks the server as shutting down (see Handlers.StartDrain).
 func (s *Server) StartDrain() {
 	if s.handlers != nil {
@@ -404,6 +427,11 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	// It has no routes, so it never redirects.
 	refused := gin.New()
 	refused.Use(recorded...)
+	// No proxy is trusted until SetTrustedProxies says otherwise, on both
+	// engines: gin.New trusts every proxy, so a client's own X-Forwarded-For
+	// would reach the audit log.
+	_ = engine.SetTrustedProxies(nil)
+	_ = refused.SetTrustedProxies(nil)
 
 	// Create the Server struct and populate its fields.
 	s := &Server{
@@ -432,6 +460,16 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	// Every answer of the HTTP API port goes through the write deadline
 	// (SetClientTimeouts; none until it is set).
 	s.httpServer.Handler = unreadBodyCloser(s.clientWriteDeadline(engine))
+
+	// A long-lived admin stream re-checks its caller's credential, so a
+	// token removed from the admin tokens file does not keep a stream it
+	// opened before.
+	if handlers != nil && adminAuth != nil {
+		handlers.SetAdminStreamRecheck(adminStreamRecheck, func(r *http.Request) bool {
+			_, err := adminAuth.Authenticate(r)
+			return err == nil
+		})
+	}
 
 	// Register all HTTP routes/endpoints (Keep routing logic separate from startup).
 	s.registerRoutes()
@@ -576,7 +614,7 @@ func (s *Server) registerRoutes() {
 
 	// /admin/* — operational visibility, protected by adminAuth middleware.
 	admin := s.engine.Group("/admin")
-	admin.Use(AuthMiddleware(s.adminAuth))
+	admin.Use(AuthMiddleware(s.adminAuth), AdminScope())
 	{
 		// GET /admin/health — full router status: agent count, health, queue depth, per-agent list
 		admin.GET("/health", s.handlers.AdminHealth)

@@ -669,6 +669,8 @@ Request-per-minute quota buckets remain in memory even when the Badger quota bac
 | --- | --- | --- | --- |
 | `--jwt-secret-file` | `HIVENET_ROUTER_JWT_SECRET` | Required | Read the shared agent secret from a file, or provide its raw value through the environment |
 | `--auth-config-file` | `HIVENET_ROUTER_AUTH_CONFIG` | Empty | Path to `auth.yaml` |
+| `--admin-tokens-file` | `HIVENET_ROUTER_ADMIN_TOKENS_FILE` | Empty | [Scoped admin tokens](/use-the-api/admin-endpoints#scoped-admin-tokens): each token's name, SHA-256 and scopes; re-read every minute. Not with `HIVENET_ROUTER_ADMIN_API_KEYS` |
+| `--trusted-proxies` | `HIVENET_ROUTER_TRUSTED_PROXIES` | Empty | Proxies (addresses or CIDRs, comma-separated) whose `X-Forwarded-For` and `X-Real-IP` give the client's address in the audit and access logs. Empty: no proxy is trusted. See [Source IP and proxies](/observability/audit-logging#source-ip-and-proxies) |
 | `--site-id` | `HIVENET_ROUTER_SITE_ID` | Empty (disabled) | This router’s site ID in the sibling map; enables [cross-site redirect](/routing/cross-site-redirect) |
 | `--redirect-secret-file` | `HIVENET_ROUTER_REDIRECT_SECRETS` | Required when `--site-id` is set | Redirect-token signing secrets as `id:secret`, one per line in the file or comma-separated in the environment; the first signs, every one verifies; each at least 32 bytes and identical on every site; the file wins over the environment |
 | `--redirect-token-ttl` | `HIVENET_ROUTER_REDIRECT_TOKEN_TTL` | `60s` | How long a redirect token stays valid; an invalid or non-positive value stops startup |
@@ -749,7 +751,7 @@ These settings do not have equivalent router command-line flags.
 | Environment variable | Default | Description |
 | --- | --- | --- |
 | `HIVENET_ROUTER_AUTH_MODE` | `none` when no file is configured | API auth mode when `auth.yaml` is absent |
-| `HIVENET_ROUTER_ADMIN_API_KEYS` | Empty | Comma-separated raw administrator keys |
+| `HIVENET_ROUTER_ADMIN_API_KEYS` | Empty | Comma-separated raw administrator keys, each reaching every admin route. Not with `--admin-tokens-file` |
 | `HIVENET_ROUTER_QUOTA_BACKEND` | `memory` | `memory` or `badger` |
 | `HIVENET_ROUTER_OPENAI_API_KEY` | Empty | **Removed and ignored** (a warning is logged when set). It served the removed policy `fallback_provider`; give clients an [`external_fallback`](/routing/provider-fallback#bring-your-own-key) on their key instead |
 | `HIVENET_ROUTER_ANTHROPIC_API_KEY` | Empty | **Removed and ignored** (a warning is logged when set). See `HIVENET_ROUTER_OPENAI_API_KEY` |
@@ -977,6 +979,8 @@ The complete current router flag set is:
 | — | `HIVENET_ROUTER_BILLING_STALE_CEILING` | `2h` |
 | `--jwt-secret-file` | `HIVENET_ROUTER_JWT_SECRET` contains the raw value | Required |
 | `--auth-config-file` | `HIVENET_ROUTER_AUTH_CONFIG` | Empty |
+| `--admin-tokens-file` | `HIVENET_ROUTER_ADMIN_TOKENS_FILE` | Empty |
+| `--trusted-proxies` | `HIVENET_ROUTER_TRUSTED_PROXIES` | Empty |
 
 </Accordion>
 

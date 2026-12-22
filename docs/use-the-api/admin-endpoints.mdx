@@ -99,6 +99,49 @@ export HIVENET_ROUTER_ALLOW_INSECURE_ADMIN=true
 
 That override makes `/admin/*` publicly accessible to any client that can reach the router. Use it only in an isolated development environment.
 
+### Scoped admin tokens
+
+Every key of `HIVENET_ROUTER_ADMIN_API_KEYS` reaches every admin route. On a router that serves several clients, give each job its own token instead, limited to the routes it needs, with `--admin-tokens-file` (`HIVENET_ROUTER_ADMIN_TOKENS_FILE`). A token taken from a read-only job then cannot change any client's keys.
+
+The file lists each token's name, the SHA-256 of the token (never the token itself) and its scopes:
+
+```yaml
+tokens:
+  - name: keysync
+    sha256: 20d238fbe0bbeebeebd53317fa04b6ac5639700547b59de0102514edbce20a75
+    scopes: [keys]
+  - name: watcher
+    sha256: f3121b53164b4f8b92d99d003532b6bb9dbd1e6cdc943203e08f6d61586bc643
+    scopes: [read, relay]
+```
+
+Generate each token at random, and write only its SHA-256 in the file:
+
+```bash
+TOKEN=$(openssl rand -hex 32)          # give this to the job
+printf '%s' "$TOKEN" | sha256sum       # write this in the file
+```
+
+The values above are examples: never reuse them. A SHA-256 does not protect a short or guessable token, so always use a random one.
+
+| Scope | Admin routes |
+| --- | --- |
+| `keys` | `/admin/api-keys` and everything under it |
+| `read` | `/admin/health`, `/admin/routing-table`, `/admin/registration-stream`, `/admin/models` |
+| `policy` | `/admin/policy` and everything under it |
+| `map` | `/admin/sibling-map` |
+| `relay` | `/admin/demand-stream` |
+| `ops` | `/admin/storage`, `/admin/metrics/reset` |
+| `all` | Every admin route |
+
+A route outside a token's scopes answers `403 admin_scope_forbidden`. A new admin route is refused to every scoped token until it is given a scope. The audit log records the token's name as `key_id` (`admin-keysync`), never the token.
+
+- Names are 1 to 64 letters, digits, `.`, `_` or `-`, and each token is listed once. An invalid file stops startup.
+- The router re-reads the file every minute, so a token can be added or removed without a restart (see [Rotate scoped admin tokens](/security/key-rotation#rotate-scoped-admin-tokens)). A file that is invalid, missing or unreadable at that point is refused, with an error in the log, and the tokens in use stay: deleting the file revokes nothing. Write a new version to a temporary file and rename it over the old one, so the router never reads a half-written file.
+- A token removed from the file also loses the registration and demand feeds it opened: they check their token again every 25 seconds and end.
+- `HIVENET_ROUTER_ADMIN_API_KEYS` cannot be set with the file: its keys reach every route and would undo the scopes, so the router refuses to start. Move them to the file, with scope `all` for a job that needs every route. `admin.mode: none` in `auth.yaml` is refused with the file too.
+- With `--multi-tenant` and no file, the router warns at startup.
+
 ### Dynamic mode
 
 When the client API uses dynamic authentication, Hivenet Router automatically requires admin API-key authentication, even when `admin.mode` is absent or set to `none`.

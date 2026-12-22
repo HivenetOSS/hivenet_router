@@ -93,11 +93,20 @@ func (h *Handlers) DemandStream(c *gin.Context) {
 	keepalive := time.NewTicker(25 * time.Second)
 	defer keepalive.Stop()
 
+	recheck, stopRecheck := h.recheckTick()
+	defer stopRecheck()
+
 	ctx := c.Request.Context()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-recheck:
+			// The caller's admin token may have been removed since the
+			// stream opened: end it, the client must authenticate again.
+			if !h.stillAllowed(c.Request) {
+				return
+			}
 		case <-h.demandFeedEnded():
 			// The router is shutting down and no request is left here:
 			// nothing more to report. Until then the feed stays open, so

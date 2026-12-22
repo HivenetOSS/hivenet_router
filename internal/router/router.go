@@ -945,6 +945,7 @@ func (r *Router) Start() (err error) {
 		go r.checkSaltFingerprints(processorCtx)
 	}
 	go r.publishTenantUsage(processorCtx)
+	go r.watchAdminTokens(processorCtx)
 	// A reservation an exit path forgot to release would hold its budget
 	// forever, with or without a shared store.
 	go r.reapLeakedReservations(processorCtx)
@@ -1394,6 +1395,10 @@ func (r *Router) newHTTPServer() *api.Server {
 		handlers.SetBilling(r.billing)
 	}
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
+	// Checked at startup (config.ValidateTrustedProxies): cannot fail here.
+	if err := server.SetTrustedProxies(r.cfg.TrustedProxies); err != nil {
+		log.Errorf("trusted proxies: %v", err)
+	}
 	if r.cfg.AdminAddr != "" {
 		server.SetAdminListener(r.cfg.AdminAddr, r.adminCerts)
 	}
@@ -1470,8 +1475,8 @@ func (r *Router) watchPolicyReload() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGHUP)
 	for range sigCh {
-		if r.cfg.PolicyFile == "" && r.cfg.PolicyModelDir == "" && r.cfg.AuthConfigFile == "" {
-			log.Info("SIGHUP received but neither --policy-file, --policy-model-dir, nor --auth-config-file is configured — ignoring")
+		if r.cfg.PolicyFile == "" && r.cfg.PolicyModelDir == "" && r.cfg.AuthConfigFile == "" && r.cfg.AdminTokensFile == "" {
+			log.Info("SIGHUP received but none of --policy-file, --policy-model-dir, --auth-config-file or --admin-tokens-file is configured — ignoring")
 			continue
 		}
 
@@ -1650,6 +1655,45 @@ func (r *Router) setTenantQuotaGauges(tenantID string, limits auth.QuotaLimits) 
 		r.metrics.TenantSetPerModelTPDLimit(tenantID, model, entry.TokensPerDay)
 	}
 	r.metrics.TenantInitCounters(tenantID)
+}
+
+// watchAdminTokens re-reads the admin tokens file every minute, so a token
+// can be added or removed (rotated) without a restart. An invalid file is
+// refused and the tokens in use stay. Does nothing without the file.
+func (r *Router) watchAdminTokens(ctx context.Context) {
+	if r.cfg.AdminTokensFile == "" {
+		return
+	}
+	every := r.cfg.AdminTokensReload
+	if every <= 0 {
+		every = time.Minute
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.ReloadAdminTokens()
+		}
+	}
+}
+
+// ReloadAdminTokens re-reads the admin tokens file now (it is also re-read
+// every minute). No-op without the file.
+func (r *Router) ReloadAdminTokens() {
+	p, ok := r.adminAuth.Load().(*auth.ScopedAdminProvider)
+	if !ok {
+		return
+	}
+	changed, err := p.Reload()
+	switch {
+	case err != nil:
+		log.Errorf("admin tokens file: %v; keeping the %d tokens in use", err, p.Count())
+	case changed:
+		log.Infof("admin tokens file reloaded: %d tokens", p.Count())
+	}
 }
 
 // reloadAuthProviders reloads auth providers from the configured auth config file.
