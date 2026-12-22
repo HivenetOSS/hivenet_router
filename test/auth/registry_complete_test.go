@@ -159,6 +159,33 @@ func TestComplete_Restart(t *testing.T) {
 		f, _ := reopen(t, p, dir, nil, true, opts)
 		wantComplete(t, f, true, "restart after the refusal")
 	})
+	t.Run("an empty list confirms an empty registry", func(t *testing.T) {
+		// A site with no owner yet: key-sync sends an empty list (allow_empty)
+		// and nothing else. With a max age, a snapshot never confirmed is
+		// discarded at restore, so the empty list must count as a
+		// confirmation, also when it changes nothing.
+		dir := t.TempDir()
+		clock := &fakeClock{t: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
+		p := newPerOwnerPersistent(t, dir, clock)
+		ownerList(t, p)
+		wantComplete(t, p, true, "after the empty list")
+		f, rep := reopen(t, p, dir, clock, true, opts)
+		if rep.Discarded != "" {
+			t.Fatalf("snapshot discarded: %s", rep.Discarded)
+		}
+		wantComplete(t, f, true, "restart after the empty list")
+		// The periodic empty list, which changes nothing, still refreshes
+		// the confirmation: 50 + 50 min since the first list, 50 since the
+		// second, with a 1 h max age.
+		clock.Add(50 * time.Minute)
+		ownerList(t, f)
+		clock.Add(50 * time.Minute)
+		g, rep := reopen(t, f, dir, clock, true, opts)
+		if rep.Discarded != "" {
+			t.Fatalf("snapshot discarded after a second empty list: %s", rep.Discarded)
+		}
+		wantComplete(t, g, true, "restart after the second empty list")
+	})
 	t.Run("degraded store", func(t *testing.T) {
 		p := newPerOwnerPersistent(t, t.TempDir(), nil)
 		syncOwners(t, p, "rev_00000001", "org-a")

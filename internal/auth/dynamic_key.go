@@ -1047,11 +1047,11 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[s
 	for o := range r.ownerConfirmedAt {
 		stateOnly(o)
 	}
-	becameComplete := r.ownerListLocked(live)
-	if len(removed) == 0 && !becameComplete {
-		r.mu.Unlock()
-		return removed, nil
-	}
+	// A list that looks wrong (it would remove every owner with keys, or
+	// more than a few and a large share of them) is refused before it has
+	// any effect: it removes nobody, and it is not taken as the list of
+	// owners the registry waits for either, or a truncated list would make
+	// a router complete with a fraction of its owners.
 	if !force {
 		removing := 0
 		for _, n := range removed {
@@ -1063,6 +1063,20 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[s
 			r.mu.Unlock()
 			return nil, &OwnerListRefusedError{Removing: removing, OwnersWithKeys: withKeys}
 		}
+	}
+	becameComplete := r.ownerListLocked(live)
+	// An accepted empty list (allowEmpty) is key-sync confirming the whole
+	// registry: no owner upstream. It is stored as a confirmation, also when
+	// it changes nothing, as a full replace is: otherwise a site with no
+	// owner never has a confirmed snapshot, and a restore with a max age
+	// discards it.
+	confirmEmpty := len(owners) == 0
+	if len(removed) == 0 && !becameComplete && !confirmEmpty {
+		r.mu.Unlock()
+		return removed, nil
+	}
+	if confirmEmpty {
+		r.anyConfirmed = true
 	}
 	var del []string
 	for o := range removed {
@@ -1088,8 +1102,12 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[s
 	for o := range removed {
 		gone = append(gone, o)
 	}
-	return removed, r.persistLocked(false, gone, func(s KeyStore, now time.Time) error {
-		return r.applyLocked(s, storeVersion, nil, del, now, time.Time{})
+	return removed, r.persistLocked(confirmEmpty, gone, func(s KeyStore, now time.Time) error {
+		var confirmedAt time.Time
+		if confirmEmpty {
+			confirmedAt = now
+		}
+		return r.applyLocked(s, storeVersion, nil, del, now, confirmedAt)
 	})
 }
 

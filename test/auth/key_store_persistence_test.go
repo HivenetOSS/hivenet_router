@@ -39,7 +39,8 @@ type storeOp struct {
 	kind    string // upsert | delete | replace | touch | reset
 	version string
 	id      string
-	n       int // entries (replace)
+	n       int  // entries (replace)
+	confirm bool // the write carries a key-sync confirmation (touch, replace)
 }
 
 type fakeKeyStore struct {
@@ -77,11 +78,11 @@ func (f *fakeKeyStore) Upsert(version string, e auth.DynamicKeyEntry, _ time.Tim
 func (f *fakeKeyStore) Delete(version, id string, _ time.Time) error {
 	return f.write(storeOp{kind: "delete", version: version, id: id})
 }
-func (f *fakeKeyStore) Touch(version string, _, _ time.Time) error {
-	return f.write(storeOp{kind: "touch", version: version})
+func (f *fakeKeyStore) Touch(version string, _, confirmedAt time.Time) error {
+	return f.write(storeOp{kind: "touch", version: version, confirm: !confirmedAt.IsZero()})
 }
-func (f *fakeKeyStore) ReplaceAll(version string, entries []auth.DynamicKeyEntry, _, _ time.Time) error {
-	if err := f.write(storeOp{kind: "replace", version: version, n: len(entries)}); err != nil {
+func (f *fakeKeyStore) ReplaceAll(version string, entries []auth.DynamicKeyEntry, _, confirmedAt time.Time) error {
+	if err := f.write(storeOp{kind: "replace", version: version, n: len(entries), confirm: !confirmedAt.IsZero()}); err != nil {
 		return err
 	}
 	f.mu.Lock()
@@ -204,7 +205,7 @@ func TestKeyStore_MutationsPersistIncrementally(t *testing.T) {
 	want := []storeOp{
 		{kind: "upsert", version: "1", id: "k1"},
 		{kind: "delete", version: "2", id: "k1"},
-		{kind: "replace", version: "3", n: 2},
+		{kind: "replace", version: "3", n: 2, confirm: true}, // a full replace is a key-sync confirmation
 	}
 	if got := fs.opsCopy(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("store ops = %+v, want %+v", got, want)
@@ -712,5 +713,40 @@ func TestBadgerKeyStore_FreshStoreLoadsNothing(t *testing.T) {
 	rep, err := p.LoadKeyStore(auth.KeyStoreLoadOptions{MaxAge: time.Minute})
 	if err != nil || rep.Restored != 0 || rep.Discarded != "" || p.KeyStoreStatus().Restored {
 		t.Fatalf("fresh store: rep=%+v err=%v", rep, err)
+	}
+}
+
+// TestKeyStore_EmptyOwnerListConfirms: an accepted empty live-owner list is
+// key-sync confirming an empty registry. It is written as a confirmation,
+// also as the full rewrite that repairs a dirty store, and it marks the
+// registry confirmed in memory.
+func TestKeyStore_EmptyOwnerListConfirms(t *testing.T) {
+	p := auth.NewDynamicKeyProvider()
+	p.SetPerOwnerVersions(true)
+	p.SetPersistRetryBackoff(time.Hour, time.Hour)
+	fs := &fakeKeyStore{}
+	p.SetKeyStore(fs)
+
+	if _, err := p.ReconcileOwners(nil, true); err != nil {
+		t.Fatal(err)
+	}
+	ops := fs.opsCopy()
+	if len(ops) != 1 || !ops[0].confirm {
+		t.Fatalf("ops = %+v, want one write carrying the confirmation", ops)
+	}
+	if !p.KeyStoreStatus().Confirmed {
+		t.Fatal("the registry is not confirmed after the empty list")
+	}
+
+	fs.failNext, fs.failErr = 1, errors.New("io error")
+	if _, err := p.ReconcileOwners(nil, true); !errors.Is(err, auth.ErrNotDurable) {
+		t.Fatalf("want ErrNotDurable, got %v", err)
+	}
+	if _, err := p.ReconcileOwners(nil, true); err != nil { // the next sweep
+		t.Fatal(err)
+	}
+	ops = fs.opsCopy()
+	if last := ops[len(ops)-1]; last.kind != "replace" || !last.confirm {
+		t.Fatalf("last op = %+v, want the repairing rewrite to carry the confirmation", last)
 	}
 }
