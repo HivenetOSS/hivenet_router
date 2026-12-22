@@ -248,7 +248,7 @@ The effective limit is therefore the shorter of:
 - the remaining Hivenet Router request deadline
 - the provider client timeout
 
-The default router request timeout is normally shorter than 120 seconds.
+The default router request timeout (`10m`) is longer than 120 seconds, so with the defaults the provider client timeout usually ends the provider call first.
 
 If local routing and queueing consume most of the request deadline, little or no time may remain for the provider call.
 

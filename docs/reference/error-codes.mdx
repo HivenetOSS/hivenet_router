@@ -1239,6 +1239,25 @@ Treat the frame as a retryable error, not as a complete answer. Discard or flag 
 
 Hivenet Router counts each truncated stream in the [`hivenet_stream_truncated_total`](/observability/prometheus-metrics#truncated-streams) metric, labeled by `model` and `reason`. See [Streaming responses](/use-the-api/chat-completions#streaming-responses) for how the router relays SSE streams.
 
+### Stream cut by the request deadline
+
+When the request deadline (`--request-timeout`) passes while a stream is running, Hivenet Router ends the stream with a `request_timeout` frame instead of `stream_truncated`. The tokens delivered before the cut are billed.
+
+On OpenAI-compatible streams, the frame is:
+
+```text
+data: {"error":{"code":"request_timeout","message":"the request deadline was reached before the response completed; the tokens delivered are billed","type":"server_error"}}
+```
+
+On `/v1/messages`, the frame is an Anthropic `error` event with a `timeout_error` whose message starts with `request_timeout`:
+
+```text
+event: error
+data: {"type":"error","error":{"type":"timeout_error","message":"request_timeout: the request deadline was reached before the response completed; the tokens delivered are billed"}}
+```
+
+Hivenet Router counts these streams in `hivenet_stream_truncated_total` with `reason` set to `deadline`.
+
 ## Error response headers
 
 Hivenet Router can add the following headers.

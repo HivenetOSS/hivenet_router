@@ -1136,7 +1136,7 @@ model
 reason
 ```
 
-Counts streamed responses that ended before the backend's terminal marker (`finish_reason` or `[DONE]` for OpenAI, `message_stop` for Anthropic). The router appends a `stream_truncated` error event to these streams. `reason` is `upstream_error` when the agent stream failed mid-generation, or `missing_terminal` when it closed cleanly but incomplete. Client disconnects are not counted.
+Counts streamed responses that ended before the backend's terminal marker (`finish_reason` or `[DONE]` for OpenAI, `message_stop` for Anthropic). The router appends a `stream_truncated` error event to these streams. `reason` is `upstream_error` when the agent stream failed mid-generation, or `missing_terminal` when it closed cleanly but incomplete. `reason` is `deadline` when the request deadline (`--request-timeout`) cut the stream; the router appends a `request_timeout` error event instead, and the tokens delivered are billed. Leave `deadline` out of a query that treats every truncation as a backend failure. Client disconnects are not counted.
 
 ```promql
 sum by (model, reason) (
