@@ -69,7 +69,7 @@ func TestHoldAtZeroEndToEnd(t *testing.T) {
 		t.Fatalf("sibling map push: status %d", resp.StatusCode)
 	}
 
-	demand := fmt.Sprintf(`hivenet_pending_demand{model=%q} `, stubModel)
+	demand := fmt.Sprintf(`hivenet_pending_demand{model=%q,pool=""} `, stubModel)
 	waitFor(t, 5*time.Second, "pending demand 0 before any request", func() bool {
 		return metricLine(metricsURL, demand) == demand+"0"
 	})
@@ -118,7 +118,7 @@ func TestHoldAtZeroEndToEnd(t *testing.T) {
 	if got := metricLine(metricsURL, demand); got != demand+"0" {
 		t.Errorf("after the release: %q, want %s0", got, demand)
 	}
-	woken := fmt.Sprintf(`hivenet_wake_holds_total{model=%q,outcome="woken"} `, stubModel)
+	woken := fmt.Sprintf(`hivenet_wake_holds_total{model=%q,outcome="woken",pool=""} `, stubModel)
 	if got := metricLine(metricsURL, woken); got != woken+"1" {
 		t.Errorf("holds: %q, want %s1", got, woken)
 	}
@@ -286,7 +286,7 @@ func burst(t *testing.T, policy, holdBudget string, n int) map[string]int {
 			}
 		}()
 	}
-	demand := fmt.Sprintf(`hivenet_pending_demand{model=%q} `, stubModel)
+	demand := fmt.Sprintf(`hivenet_pending_demand{model=%q,pool=""} `, stubModel)
 	waitFor(t, 5*time.Second, "all requests held", func() bool {
 		return metricLine("http://127.0.0.1"+cfg.MetricsPort+"/metrics", demand) == fmt.Sprintf("%s%d", demand, n)
 	})

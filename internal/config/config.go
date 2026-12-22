@@ -126,7 +126,9 @@ type Config struct {
 	// serves it, is held until the model wakes. Needs SiteID. WakeHoldBudget
 	// is the longest a request is held when its placement has no
 	// hold_budget (5m: a large model can take several minutes to wake).
-	// WakeHoldMax caps the requests held per model, WakeHoldMaxPerKey per
+	// WakeHoldMax caps the requests held per model and pool, shared fairly
+	// among the key owners holding requests for it (n owners → at most
+	// WakeHoldMax/n each, at least 1), WakeHoldMaxPerKey per
 	// API key and model (so one key cannot take a model's whole share), and
 	// WakeHoldMaxTotal across all models (which bounds the memory held
 	// requests use); past any of them a request gets 503 model_waking at

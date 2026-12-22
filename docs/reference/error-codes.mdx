@@ -427,7 +427,7 @@ Retry-After: 30
 Returned only for a request that [hold at zero](/routing/hold-at-zero) held, or refused to hold, for a model that the sibling map places on this site with `scale_from_zero: true`:
 
 - the model did not wake within the hold budget;
-- a hold limit is reached: per model, per API key and model, or in total;
+- a hold limit is reached: the owner's fair share of the model's holds in its pool, per API key and model, or in total;
 - the model woke, but the request still found no room in the admission gate before its hold budget ended. In this case a healthy agent already serves the model.
 
 The message differs in each case; see [`model_waking`](/routing/hold-at-zero#model_waking) for the three messages. Match on `code`, not on the message.

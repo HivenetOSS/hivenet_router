@@ -23,7 +23,7 @@ reservation: "acme"
 
 ## When to use it
 
-Use dedicated replicas when one client has paid for capacity of its own on routers that serve every client: guaranteed throughput that other clients' traffic cannot take, no noisy neighbours on its replicas, and a fixed number of replicas that never scale to zero. Every other client keeps using the shared replicas of the same model, which scale with their own demand.
+Use dedicated replicas when one client has paid for capacity of its own on routers that serve every client: guaranteed throughput that other clients' traffic cannot take, and no noisy neighbours on its replicas. Every other client keeps using the shared replicas of the same model, which scale with their own demand.
 
 For example, `llama3:70b` runs on four shared replicas that every key uses, and on two replicas reserved for `acme`:
 
@@ -52,12 +52,14 @@ A pool is the replicas of a model that serve the same clients: the shared replic
 | Front-door shed (`shed_if`) | The pool's engine pressure | The pool's engine pressure |
 | Per-key serverless caps (`max_occupancy_share`, ITPM, OTPM) | As the policy's `mode` says | Never: the reservation is the entitlement |
 | [Cross-site redirect](/routing/cross-site-redirect) | Yes | Never: the replicas are the client's own |
-| [Hold at zero](/routing/hold-at-zero) | Yes | Never: dedicated replicas do not scale to zero |
-| No healthy agent | Redirect, hold, or `503` | `503 no_agents_available` |
+| [Hold at zero](/routing/hold-at-zero) | Yes | Yes, for the pool's own replicas |
+| No healthy agent | Redirect, hold, or `503` | Hold, or `503 no_agents_available` |
 
 The model's policy (`match`, `exclude_if`, strategy, `fallback_chain`) applies to both pools; the reservation is a filter on top of it, like the [scope](/routing/cross-site-redirect#scope).
 
-Hold at zero concerns the shared pool only: a shared request is held while the model has no healthy shared replica, even when a dedicated replica of the model is up, and only a shared replica that registers releases it. A [semantic alias](/routing/semantic-routing) picks only models with a healthy replica in the request's pool, so a shared key's alias does not choose a model served here only by dedicated replicas, and a reserved key's alias does not choose one it has no replica of.
+Hold at zero is per pool: a shared request is held while the model has no healthy shared replica, even when a dedicated replica of the model is up, and only a shared replica that registers releases it. A reserved request is held while its reservation has no healthy replica of the model, and only a replica reserved for it releases it: another client's replicas, or the shared ones, never do.
+
+Whether a request may be held is decided per model, by the sibling map: when it places the model on this site with `scale_from_zero: true`, a reserved request is held whenever its own replicas are all down, whether they were scaled to zero or crashed. It then waits up to the hold budget for one of them to come back, instead of failing at once with `503 no_agents_available` as it did before dedicated pools could be held, and gets `503 model_waking` if none does. When the map does not place the model here that way, a reserved request with no healthy replica still fails at once. A [semantic alias](/routing/semantic-routing) picks only models with a healthy replica in the request's pool, so a shared key's alias does not choose a model served here only by dedicated replicas, and a reserved key's alias does not choose one it has no replica of.
 
 ## Metrics and autoscaling
 
@@ -71,4 +73,4 @@ Per-pool gauges carry a `pool` label: empty for the shared replicas, the reserva
 | `hivenet_admission_queue_depth` | `model`, `pool` |
 | `hivenet_admission_occupancy_tokens`, `hivenet_admission_budget_tokens`, `hivenet_admission_inflight_requests`, `hivenet_admission_max_inflight` | `model`, `pool` |
 
-An autoscaler sizes only the shared pool: filter its queries on `pool=""`. Every model's shared pool is reported, `0` when it has no replica (when only dedicated replicas serve it, or when all its agents left), so a scaled-to-zero pool reads `0`, not "no data". A reserved pool's replica count is fixed by the reservation; its gauges show how full the client keeps its replicas. `hivenet_pending_demand` never counts a dedicated request, since such a request is never held.
+An autoscaler sizes only the shared pool: filter its queries on `pool=""`. Every model's shared pool is reported, `0` when it has no replica (when only dedicated replicas serve it, or when all its agents left), so a scaled-to-zero pool reads `0`, not "no data". A reserved pool's replica count is set by its owner; its gauges show how full the client keeps its replicas. If the reserved replicas scale to zero, `hivenet_pending_demand{pool="acme"}` counts acme's held requests only, so an autoscaler that wakes them filters on the reservation and never wakes acme's replicas for another client's request.

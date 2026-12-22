@@ -18,12 +18,12 @@ Hold at zero needs [cross-site redirect](/routing/cross-site-redirect): the sibl
 
 After the API key is authenticated, the model alias is resolved and the model is checked against the key’s allowlist:
 
-1. **Served here.** If a healthy agent on this site serves the model, the request is served here as usual.
-2. **Redirect first.** If the sibling map lists another site in the request’s scope that serves the model, the router answers `307` to it, following the rules in [Cross-site redirect](/routing/cross-site-redirect#choosing-the-site). The one exception: while the map’s hints are fresh, every sibling in the caller’s [home set](/routing/cross-site-redirect#choosing-the-site) (the two sites a key is redirected to for a model) is cold and the model may be held here (step 3), the request is not redirected, because a cold sibling is no faster than waking the model here. A warm sibling outside the home set does not prevent this. The request then continues to step 3, as it does when no sibling is in scope or the request has already been redirected twice.
+1. **Served here.** If a healthy agent of the request's pool on this site serves the model, the request is served here as usual. The pool is the shared replicas for a key with no reservation, the key's [dedicated replicas](/routing/dedicated-replicas) for a key with one.
+2. **Redirect first.** A request of a reserved key is never redirected: it goes to step 3. Otherwise, if the sibling map lists another site in the request’s scope that serves the model, the router answers `307` to it, following the rules in [Cross-site redirect](/routing/cross-site-redirect#choosing-the-site). The one exception: while the map’s hints are fresh, every sibling in the caller’s [home set](/routing/cross-site-redirect#choosing-the-site) (the two sites a key is redirected to for a model) is cold and the model may be held here (step 3), the request is not redirected, because a cold sibling is no faster than waking the model here. A warm sibling outside the home set does not prevent this. The request then continues to step 3, as it does when no sibling is in scope or the request has already been redirected twice.
 3. **Held here?** If the map places the model on this site, for the endpoint’s kind, with `scale_from_zero: true`, the request is held. Otherwise it fails as before, normally with `404 model_not_found`.
 4. **Quota.** The key’s quota is checked before the hold, so a key over its limits is refused at once. See [Quota while held](#quota-while-held).
-5. **Hold.** The request waits, counted once in `hivenet_pending_demand{model}`. After `--wake-keepalive`, the client receives [keepalive bytes](#keepalive).
-6. **Wake.** The autoscaler starts the model. When an agent for the model registers, every held request is released and continues as a normal request: admission, routing and the backend call. It stays counted in `hivenet_pending_demand` until it gets a slot on an agent, and keeps receiving keepalives until its response starts. See [After the wake](#after-the-wake).
+5. **Hold.** The request waits, counted once in `hivenet_pending_demand{model, pool}`. After `--wake-keepalive`, the client receives [keepalive bytes](#keepalive).
+6. **Wake.** The autoscaler starts the model. When an agent of the request's pool registers for the model, every request held for that pool is released and continues as a normal request: admission, routing and the backend call. It stays counted in `hivenet_pending_demand` until it gets a slot on an agent, and keeps receiving keepalives until its response starts. See [After the wake](#after-the-wake).
 7. **Timeout.** If the model does not wake within the hold budget, the request gets `503 model_waking` with `Retry-After`.
 
 Every inference endpoint can be held, by the placement kind that matches it: `chat` for `POST /v1/chat/completions` and `POST /v1/messages`; `embedding` for `POST /v1/embeddings`; `rerank` for `POST /v1/rerank`. `POST /v1/messages/count_tokens` is never held: a client sends it just before the real request, which is held and wakes the model. Holding both would count each prompt twice in the pending demand.
@@ -96,11 +96,15 @@ A client that disconnects while held is recorded with status `499` in the audit 
 | Limit | Default | Setting |
 | --- | --- | --- |
 | How long a request is held | The placement’s `hold_budget`, else `5m` | `placements[].hold_budget` in the sibling map, `--wake-hold-budget` |
-| Requests held per model | `100` | `--wake-hold-max` |
+| Requests held per model and pool, shared fairly among the clients (key owners) holding requests for it: with `n` owners holding, an owner may hold at most `1/n` of them (at least 1). An owner alone may use all of them | `100` | `--wake-hold-max` |
 | Requests held per API key and model; requests without an API key (no authentication) have only the other limits | `20` | `--wake-hold-max-per-key` |
 | Requests held in total, across all models | `1000` | `--wake-hold-max-total` |
 
 Each held request keeps its request body in memory, so `--wake-hold-max-total` bounds that memory. A request beyond any limit gets `503 model_waking` at once and is not counted in the pending demand.
+
+The fair share only limits owners that already hold requests. An owner that arrives first may take every slot while it is alone; an owner that arrives later then gets a slot only when one frees up (a held request is released, expires or its client leaves), and from then on the share applies. Requests with no API key (no authentication) and admin keys each count as one owner.
+
+The fair share moves with the owners that hold requests. With `--wake-hold-max 100`, one owner alone may hold 100; when a second owner arrives, each may hold 50; with four, 25 each. A request already held is never dropped when another owner arrives: an owner above its new share is refused new holds until it is back within it. Several API keys of one owner share one owner share, so an owner cannot take a model's holds with many keys.
 
 Set the hold budget per model from its measured cold start: the time from the autoscaler’s decision to the backend’s first successful health check, plus a margin. A budget shorter than the model’s cold start fails every wake.
 
@@ -121,11 +125,11 @@ A new or recovered agent wakes every queued request together. A request that fin
 
 ## Pending demand and the autoscaler
 
-`hivenet_pending_demand{model}` is the number of distinct requests waiting for a model: the requests held now, plus the requests released by a wake that have not yet got a slot on an agent. It does not drop to `0` as soon as the first replica is up, so it also shows how many requests the woken capacity still has to take. A request leaves it when it gets a slot, so a request being generated is never counted.
+`hivenet_pending_demand{model, pool}` is the number of distinct requests waiting for a model in a pool (`pool=""` for the shared replicas, the reservation for [dedicated ones](/routing/dedicated-replicas)): the requests held now, plus the requests released by a wake that have not yet got a slot on an agent. It does not drop to `0` as soon as the first replica is up, so it also shows how many requests the woken capacity still has to take. A request leaves it when it gets a slot, so a request being generated is never counted.
 
 A client that retries the same request, with the same API key and the same [client request ID](/observability/audit-logging#request-ids) (`X-Client-Request-ID` or `X-Request-ID`), counts once. The client ID must be a UUID: any other value is ignored, and each retry then counts on its own. A request without a client ID counts on its own, and requests from different keys always count separately, even with the same client ID.
 
-The metric has a series, `0` when nothing is held, for every model that the map places on this site with `scale_from_zero: true`. It has no series for the model while the router has no map (after a restart, until the map writer pushes it again), or when the map no longer places the model here with `scale_from_zero: true`. Write autoscaler queries so that a missing series counts as `0`, as in the example below.
+The metric has a series for the shared pool, `0` when nothing is held, for every model that the map places on this site with `scale_from_zero: true`. A reserved pool's series exists only while requests are held for it or wait for its capacity after a wake, so filter on `pool` and add `or vector(0)`. It has no series for the model while the router has no map (after a restart, until the map writer pushes it again), or when the map no longer places the model here with `scale_from_zero: true`. Write autoscaler queries so that a missing series counts as `0`, as in the example below.
 
 Each router counts only the requests it holds itself. With several routers per site, sum the metric across them.
 
@@ -162,13 +166,14 @@ spec:
       serverAddress: http://prometheus.monitoring.svc:9090
       query: >-
         clamp_max(
-          (sum(hivenet_pending_demand{model="llama-3-70b"}) or vector(0))
+          (sum(hivenet_pending_demand{model="llama-3-70b",pool=""}) or vector(0))
           + (sum(increase(hivenet_routing_requests_routed_total{model="llama-3-70b"}[2m])) or vector(0)),
           1)
       threshold: "1"
       activationThreshold: "0.5"
 ```
 
+- **One pool.** `pool=""` selects the shared replicas this LWS runs. Without it, a request held for a client's [dedicated replicas](/routing/dedicated-replicas) of a model with the same name would wake the shared ones, and a query without `sum` would return one series per pool. A trigger for a client's own replicas uses `pool="<reservation>"`. `hivenet_routing_requests_routed_total` has no `pool` label, but has `tenant_id`: filter on it if a client's dedicated traffic must not keep the shared replicas up.
 - **Wake.** `hivenet_pending_demand` rises above `0` when a request is held, so the value passes `activationThreshold` and KEDA scales the LWS from `0` to `1`.
 - **Stay awake.** `increase(...[2m])` is above `0` for 2 minutes after each routed request, so the trigger stays active while the model serves traffic.
 - **Idle.** `cooldownPeriod` is the idle window. KEDA starts it when the trigger becomes inactive, about 2 minutes after the last request, and scales the LWS back to `idleReplicaCount: 0` at its end. Keep the `increase` window short: a long window adds its own length to the cooldown, so `[30m]` with a 30-minute cooldown keeps an idle model up for about an hour.
@@ -180,7 +185,7 @@ Use `increase`, not `rate`: a per-second rate of a lightly used model stays belo
 
 ### Push instead of polling
 
-A metric is read when the autoscaler polls, so a wake waits for the next poll and the next scrape: up to about 10 s at a 5 s poll. To hear a wake at once, subscribe to [`GET /admin/demand-stream`](/use-the-api/admin-endpoints#demand-stream): it sends an event as soon as a request is held for a model, or leaves its demand, and its `last_routed` field (at most every 30 seconds) shows the model is still serving traffic, so the same stream can keep a woken model up until it has been idle long enough. A small service of your own can follow the stream of every router of the site, sum the demand per model, and pass it on to the autoscaler (KEDA's `external-push` scaler, for example). Keep the metric query as a slower fallback, so a model still wakes if that service is down.
+A metric is read when the autoscaler polls, so a wake waits for the next poll and the next scrape: up to about 10 s at a 5 s poll. To hear a wake at once, subscribe to [`GET /admin/demand-stream`](/use-the-api/admin-endpoints#demand-stream): it sends an event as soon as a request is held for a model, or leaves its demand, and its `last_routed` field (at most every 30 seconds) shows the model is still serving traffic, so the same stream can keep a woken model up until it has been idle long enough. By default the stream reports the shared pool of each model only; add `?pools=true` to get the dedicated pools too, each entry with its `pool`. A small service of your own can follow the stream of every router of the site, sum the demand per model (and per pool with `?pools=true`), and pass it on to the autoscaler (KEDA's `external-push` scaler, for example). Keep the metric query as a slower fallback, so a model still wakes if that service is down.
 
 ## Configuration
 

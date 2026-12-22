@@ -629,7 +629,7 @@ These settings apply when `--site-id` is set, to models that the sibling map pla
 | Flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
 | `--wake-hold-budget` | `HIVENET_ROUTER_WAKE_HOLD_BUDGET` | `5m` | Longest a request is held while its model wakes, when the placement has no `hold_budget` |
-| `--wake-hold-max` | `HIVENET_ROUTER_WAKE_HOLD_MAX` | `100` | Most requests held per model |
+| `--wake-hold-max` | `HIVENET_ROUTER_WAKE_HOLD_MAX` | `100` | Most requests held per model and pool, shared fairly among the owners holding requests for it |
 | `--wake-hold-max-per-key` | `HIVENET_ROUTER_WAKE_HOLD_MAX_PER_KEY` | `20` | Most requests held per API key and model |
 | `--wake-hold-max-total` | `HIVENET_ROUTER_WAKE_HOLD_MAX_TOTAL` | `1000` | Most requests held across all models; bounds the memory held request bodies use |
 | `--wake-keepalive` | `HIVENET_ROUTER_WAKE_KEEPALIVE` | `15s` | Delay before, and interval between, the keepalive bytes a held request receives; `0` disables them |

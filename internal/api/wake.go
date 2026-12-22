@@ -68,7 +68,7 @@ func (h *Handlers) QuotaReplicas(healthy func(model string) int) func(c *gin.Con
 		} else {
 			n = healthy(model)
 		}
-		if n > 0 || h.wake == nil || h.redirect == nil || requestPool(c) != domain.SharedPool {
+		if n > 0 || h.wake == nil || h.redirect == nil {
 			return n
 		}
 		if kind := holdKind(c); kind != "" {
@@ -85,15 +85,17 @@ func (h *Handlers) QuotaReplicas(healthy func(model string) int) func(c *gin.Con
 //
 // A request is held when the sibling map places its model, for the
 // endpoint's kind, on this site with scale_from_zero, and no healthy
-// agent here serves it. RedirectDecision runs first: a warm sibling gets the
+// agent of the request's pool serves it here: the shared pool for a key with
+// no reservation, the owner's reserved replicas for a key with one. Holds
+// and the pending demand are per pool. RedirectDecision runs first: a warm sibling gets the
 // request with a 307 before anything is held. The hold runs after the quota
 // check and before the handler, so a key over its quota is refused at once
 // and every capacity-based gate sees the agents that woke.
 //
 // The hold lasts at most the placement's hold_budget (WakeConfig.Budget when
-// it has none). When the budget runs out, or the model already holds the
-// maximum number of requests, the answer is 503 model_waking with a
-// Retry-After. Each held request counts once in the pending demand, the
+// it has none). When the budget runs out, or a hold limit is reached (the
+// owner's fair share of the model's holds, the per-key or the total limit),
+// the answer is 503 model_waking with a Retry-After. Each held request counts once in the pending demand, the
 // signal an autoscaler uses to wake the model, until it gets an agent slot: a
 // request released by the wake that still waits for capacity stays counted.
 //
@@ -107,9 +109,10 @@ func (h *Handlers) QuotaReplicas(healthy func(model string) int) func(c *gin.Con
 func (h *Handlers) WakeHold() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		kind := holdKind(c)
-		// Dedicated replicas never scale to zero: a request for a reserved
-		// pool is never held for a wake.
-		if h.wake == nil || h.redirect == nil || h.healthyAgentCount == nil || kind == "" || requestPool(c) != domain.SharedPool {
+		// A request is held for its own pool: a reserved pool scaled to zero
+		// waits for its owner's replicas, never the shared ones, and the
+		// reverse (see poolHealthy).
+		if h.wake == nil || h.redirect == nil || h.healthyAgentCount == nil || kind == "" {
 			c.Next()
 			return
 		}
@@ -129,10 +132,11 @@ func (h *Handlers) WakeHold() gin.HandlerFunc {
 
 		resp := newHeldResponse(c)
 		deadline := time.Now().Add(budget)
-		outcome, release := h.wake.Hold(c.Request.Context(), model, holdCaller(c), demandID(c), wake.Options{
+		outcome, release := h.wake.Hold(c.Request.Context(), domain.PoolKey(model, requestPool(c)), holdCaller(c), demandID(c), wake.Options{
 			Budget:      budget,
 			KeepAlive:   h.wakeCfg.KeepAlive,
 			OnKeepAlive: resp.keepAlive,
+			Owner:       c.GetString("tenant_id"),
 		})
 		switch outcome {
 		case wake.Woken:

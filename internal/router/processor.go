@@ -109,9 +109,10 @@ type RequestProcessor struct {
 	lastEvict     map[peer.ID]time.Time
 	// forwardFn performs the actual forward; defaults to forwardToAgent.
 	forwardFn ForwardFunc
-	// onAgentRouted, when set, is called with the model each time a request
-	// is sent to an agent (not to an external provider) (WithOnAgentRouted).
-	onAgentRouted func(model string)
+	// onAgentRouted, when set, is called with the request's pool key
+	// (domain.PoolKey) each time a request is sent to an agent (not to an
+	// external provider) (WithOnAgentRouted).
+	onAgentRouted func(poolKey string)
 
 	// prefixKeys key the prefix anchors (prefix-aware routing); prefixScope
 	// returns the scope of a tenant's anchors (nil: one scope for everyone).
@@ -239,15 +240,16 @@ func (p *RequestProcessor) tooLargeError() error {
 		fmt.Sprintf("Agent response larger than %d bytes", p.responseLimit()), domain.SourceRouter)}
 }
 
-// WithOnAgentRouted sets fn to be called with the model each time a request
-// is sent to an agent. It must be cheap: it runs on every request.
-func WithOnAgentRouted(fn func(model string)) ProcessorOption {
+// WithOnAgentRouted sets fn to be called with the request's pool key
+// (domain.PoolKey: the model for the shared pool) each time a request is
+// sent to an agent. It must be cheap: it runs on every request.
+func WithOnAgentRouted(fn func(poolKey string)) ProcessorOption {
 	return func(p *RequestProcessor) { p.onAgentRouted = fn }
 }
 
-func (p *RequestProcessor) agentRouted(model string) {
+func (p *RequestProcessor) agentRouted(poolKey string) {
 	if p.onAgentRouted != nil {
-		p.onAgentRouted(model)
+		p.onAgentRouted(poolKey)
 	}
 }
 
@@ -889,7 +891,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		p.chargePoolingTokens(pending, tokens)
 
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-		p.agentRouted(model)
+		p.agentRouted(domain.PoolKey(model, pending.Pool))
 		// Embeddings and rerank: no engine reports a prefix-cache hit, so
 		// nothing is metered as cached input.
 		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, tokens, 0, 0)
@@ -997,7 +999,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		// instead of treating every streaming request as instantly idle.
 		releaseOnReturn = false
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-		p.agentRouted(model)
+		p.agentRouted(domain.PoolKey(model, pending.Pool))
 		go p.drainStream(agent, pending, pw, resp, cancel, meter, region, engine, model, rttMs, decrement)
 		closeOnRequestDone(pending, pr)
 		chatResp.Body = pr
@@ -1072,7 +1074,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	}
 
 	p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-	p.agentRouted(model)
+	p.agentRouted(domain.PoolKey(model, pending.Pool))
 	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens, chatResp.Usage.CachedTokens)
 	p.checkPrefix(agent, pending, rawCached, chatResp.Usage.CachedKnown)
 	decrement()

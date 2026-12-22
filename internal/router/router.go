@@ -886,9 +886,9 @@ func (r *Router) Start() (err error) {
 	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
 		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes),
-		WithOnAgentRouted(func(model string) {
+		WithOnAgentRouted(func(poolKey string) {
 			if r.demandFeed != nil {
-				r.demandFeed.MarkRouted(model)
+				r.demandFeed.MarkRouted(poolKey)
 			}
 		}),
 		WithPrefixKeys(prefixKeys(r.cfg, r.salter)),
@@ -1633,30 +1633,45 @@ const demandFeedInterval = time.Second
 
 // newWakeHolder returns the holder for requests to models scaled to zero
 // here and the feed of its demand, or nils when cross-site redirect is
-// disabled. Both publish the pending demand of every model the sibling map
-// lets this site hold, 0 when none of its requests is held.
+// disabled. Holds are per pool (domain.PoolKey): a request for a reserved
+// pool waits for that pool's agents, and the shared pool's for the shared
+// ones. Both publish the pending demand of every pool with requests held, and
+// of the shared pool of every model the sibling map lets this site hold, 0
+// when none of its requests is held.
 func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentRegistry, m *metrics.RouterMetrics) (*wake.Holder, *wake.Feed) {
 	if rd == nil {
 		return nil, nil
 	}
 	limits := wake.Limits{PerModel: cfg.WakeHoldMax, PerCaller: cfg.WakeHoldMaxPerKey, Total: cfg.WakeHoldMaxTotal}
-	// Only requests for the shared pool are held (dedicated replicas never
-	// scale to zero), so only shared agents release them: a reserved agent
-	// up for the model must not count as the shared pool waking.
-	sharedHealthy := func(model string) int { return agents.CountHealthyInPool(model, domain.SharedPool) }
-	holder := wake.NewHolder(limits, sharedHealthy, func(model string, outcome wake.Outcome, held time.Duration) {
-		m.WakeHoldDone(model, string(outcome), held)
+	// Only the pool's own agents release its requests: a reserved agent up
+	// for the model must not count as the shared pool waking, nor another
+	// owner's reserved agent as this owner's.
+	poolHealthy := func(poolKey string) int {
+		model, pool := domain.SplitPoolKey(poolKey)
+		return agents.CountHealthyInPool(model, pool)
+	}
+	holder := wake.NewHolder(limits, poolHealthy, func(poolKey string, outcome wake.Outcome, held time.Duration) {
+		model, pool := domain.SplitPoolKey(poolKey)
+		m.WakeHoldDone(model, pool, string(outcome), held)
+		name := model
+		if pool != domain.SharedPool {
+			name = model + " (reserved for " + pool + ")"
+		}
 		switch outcome {
 		case wake.Woken:
-			log.Debugf("hold at zero: released a request for %s after %v", model, held.Round(time.Millisecond))
+			log.Debugf("hold at zero: released a request for %s after %v", name, held.Round(time.Millisecond))
 		case wake.Expired:
-			log.Warnf("hold at zero: %s did not wake within the hold budget; answered 503 model_waking", model)
+			log.Warnf("hold at zero: %s did not wake within the hold budget; answered 503 model_waking", name)
 		case wake.Full:
 			// Debug only: a flood of refusals must not flood the log; the
 			// refusals are counted in hivenet_wake_holds_total{outcome="full"}.
-			log.Debugf("hold at zero: a hold limit is reached for %s; answered 503 model_waking", model)
+			log.Debugf("hold at zero: a hold limit is reached for %s; answered 503 model_waking", name)
 		}
 	})
+	// The map names models, not pools: every wakeable model gets a shared
+	// pool series at 0, and a reserved pool's series appears while requests
+	// are held for it (an autoscaler query keyed by reservation uses
+	// `or vector(0)` for the rest of the time).
 	pending := func() map[string]int {
 		demand := holder.Demand()
 		for _, model := range rd.Map.WakeableModels(rd.Self) {
@@ -1669,8 +1684,8 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 	m.RegisterPendingDemand(pending)
 	feed := wake.NewFeed(func() map[string]wake.DemandEntry {
 		out := make(map[string]wake.DemandEntry)
-		for model, n := range pending() {
-			out[model] = wake.DemandEntry{Pending: n, Active: sharedHealthy(model)}
+		for key, n := range pending() {
+			out[key] = wake.DemandEntry{Pending: n, Active: poolHealthy(key)}
 		}
 		return out
 	}, demandFeedInterval)
@@ -1678,8 +1693,22 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 	return holder, feed
 }
 
+// SetWakePollInterval sets how often held requests recheck their pool's
+// health between wake-ups (see wake.Holder.SetPollInterval). Call it before
+// the first request. For tests: a long interval proves that an agent's
+// registration releases the requests of its own pool. No-op when hold at
+// zero is disabled.
+func (r *Router) SetWakePollInterval(d time.Duration) {
+	if r.wake != nil {
+		r.wake.SetPollInterval(d)
+	}
+}
+
 // SubscribeDemand implements api.DemandFeed.
-func (r *Router) SubscribeDemand() ([]wake.DemandEntry, <-chan wake.DemandEntry, func()) {
+func (r *Router) SubscribeDemand(pools bool) ([]wake.DemandEntry, <-chan wake.DemandEntry, func()) {
+	if pools {
+		return r.demandFeed.SubscribePools()
+	}
 	return r.demandFeed.Subscribe()
 }
 
@@ -2177,8 +2206,8 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	// cannot serve them, so it wakes nothing.
 	if connected {
 		r.executor.BroadcastCapacity(domain.PoolKey(metadata.Model, metadata.ReservedFor))
-		if r.wake != nil && metadata.ReservedFor == domain.SharedPool {
-			r.wake.Wake(metadata.Model) // held requests are the shared pool's only
+		if r.wake != nil {
+			r.wake.Wake(domain.PoolKey(metadata.Model, metadata.ReservedFor)) // only the agent's own pool
 			r.demandFeed.Notify()
 		}
 	}
@@ -2315,8 +2344,8 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 			// are new capacity, and a model held at zero may now be awake.
 			r.agentJoined()
 			r.executor.BroadcastCapacity(domain.PoolKey(model, session.Metadata.ReservedFor))
-			if r.wake != nil && session.Metadata.ReservedFor == domain.SharedPool {
-				r.wake.Wake(model) // held requests are the shared pool's only
+			if r.wake != nil {
+				r.wake.Wake(domain.PoolKey(model, session.Metadata.ReservedFor)) // only the agent's own pool
 				r.demandFeed.Notify()
 			}
 		}

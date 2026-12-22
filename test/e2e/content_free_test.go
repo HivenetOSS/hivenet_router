@@ -441,7 +441,7 @@ func TestIsolation_HeldErrorFramesContentFree(t *testing.T) {
 			done <- result{path, string(b), resp.StatusCode, err}
 		}()
 	}
-	demand := fmt.Sprintf(`hivenet_pending_demand{model=%q} `, stubModel)
+	demand := fmt.Sprintf(`hivenet_pending_demand{model=%q,pool=""} `, stubModel)
 	waitFor(t, 5*time.Second, "both requests held", func() bool { return metricLine(metricsURL, demand) == demand+"2" })
 	time.Sleep(300 * time.Millisecond) // a keepalive: the client has its 200
 

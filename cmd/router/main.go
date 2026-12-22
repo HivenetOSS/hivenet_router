@@ -123,7 +123,7 @@ func main() {
 	redirectAllowedDomains := flag.String("redirect-allowed-domains", cfg.RedirectAllowedDomains, "Comma-separated host suffixes, such as .inference.hivecompute.ai, that every sibling-map URL must end with; required with --site-id (env: HIVENET_ROUTER_REDIRECT_ALLOWED_DOMAINS)")
 	redirectOverloadSpill := flag.Bool("redirect-overload-spill", cfg.RedirectOverloadSpill, "Redirect a request for a model that is full here to a sibling site the sibling map shows warm and not full (env: HIVENET_ROUTER_REDIRECT_OVERLOAD_SPILL)")
 	wakeHoldBudget := flag.Duration("wake-hold-budget", cfg.WakeHoldBudget, "Longest a request is held while a model scaled to zero wakes, when its sibling-map placement has no hold_budget (env: HIVENET_ROUTER_WAKE_HOLD_BUDGET)")
-	wakeHoldMax := flag.Int("wake-hold-max", cfg.WakeHoldMax, "Most requests held per model while it wakes; more get 503 model_waking (env: HIVENET_ROUTER_WAKE_HOLD_MAX)")
+	wakeHoldMax := flag.Int("wake-hold-max", cfg.WakeHoldMax, "Most requests held per model and pool while it wakes, shared fairly among the key owners holding requests for it; more get 503 model_waking (env: HIVENET_ROUTER_WAKE_HOLD_MAX)")
 	wakeHoldMaxPerKey := flag.Int("wake-hold-max-per-key", cfg.WakeHoldMaxPerKey, "Most requests held per API key and model while it wakes (env: HIVENET_ROUTER_WAKE_HOLD_MAX_PER_KEY)")
 	wakeHoldMaxTotal := flag.Int("wake-hold-max-total", cfg.WakeHoldMaxTotal, "Most requests held across all models; bounds the memory held requests use (env: HIVENET_ROUTER_WAKE_HOLD_MAX_TOTAL)")
 	wakeKeepAlive := flag.Duration("wake-keepalive", cfg.WakeKeepAlive, "Delay before, and interval between, keepalive bytes sent to a held request; 0 disables them (env: HIVENET_ROUTER_WAKE_KEEPALIVE)")

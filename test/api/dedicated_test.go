@@ -4,8 +4,9 @@
 package api_test
 
 // Dedicated replicas: a key's reservation sends its requests to its pool
-// only. Such a request is never redirected to another site, never held for
-// a wake, and carries its pool to the processor.
+// only. Such a request is never redirected to another site, is held for a
+// wake of its own replicas only (wake_pool_test.go), and carries its pool to
+// the processor.
 
 import (
 	"crypto/sha256"

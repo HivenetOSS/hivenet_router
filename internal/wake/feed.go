@@ -8,13 +8,19 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"hivenet_router/internal/domain"
 )
 
-// DemandEntry is one model's demand on this router: how many distinct
-// requests wait for it (the pending demand) and how many healthy agents
-// serve it.
+// DemandEntry is one pool's demand on this router: how many distinct
+// requests wait for the model in that pool (the pending demand) and how many
+// healthy agents of the pool serve it.
 type DemandEntry struct {
-	Model   string `json:"model"`
+	Model string `json:"model"`
+	// Pool is the reservation the replicas are reserved for, "" (omitted)
+	// for the shared pool. A consumer that ignores it adds the pools of a
+	// model together, as before pools were reported.
+	Pool    string `json:"pool,omitempty"`
 	Pending int    `json:"pending"`
 	Active  int    `json:"active"`
 	// Removed is set on the last event of a model this router no longer
@@ -39,6 +45,12 @@ func (e DemandEntry) same(o DemandEntry) bool {
 // every request.
 const RoutedGranularity = 30 * time.Second
 
+// routedForget is how long the last routed time of a pool the feed does not
+// report (a reserved pool with no request waiting, a model that is not
+// wakeable here) is kept, so the times of pools that stopped serving do not
+// pile up.
+const routedForget = 10 * time.Minute
+
 // subscriberBuffer is how many events a subscriber may lag behind. A
 // subscriber that falls further behind is dropped: its channel closes, and it
 // reconnects to get a fresh snapshot instead of a stale backlog.
@@ -53,14 +65,14 @@ const subscriberBuffer = 256
 // interval (an agent turning unhealthy, a model entering or leaving the
 // sibling map).
 type Feed struct {
-	source   func() map[string]DemandEntry
+	source   func() map[string]DemandEntry // keyed by pool key (domain.PoolKey)
 	interval time.Duration
 	now      func() time.Time
 	signal   chan struct{}
 
 	mu   sync.Mutex
 	last map[string]DemandEntry
-	subs map[chan DemandEntry]struct{}
+	subs map[chan DemandEntry]bool // channel → it also receives reserved pools
 	// stopped is set once Run has returned: a later Subscribe gets a
 	// closed channel, so its client reconnects to the next router process.
 	stopped bool
@@ -79,12 +91,16 @@ func NewFeed(source func() map[string]DemandEntry, interval time.Duration) *Feed
 		now:      time.Now,
 		signal:   make(chan struct{}, 1),
 		last:     make(map[string]DemandEntry),
-		subs:     make(map[chan DemandEntry]struct{}),
+		subs:     make(map[chan DemandEntry]bool),
 		routed:   make(map[string]time.Time),
 	}
 }
 
-// MarkRouted records that a request for model was sent to an agent. Called
+// SetClock replaces the feed's clock. Call it before Run. For tests.
+func (f *Feed) SetClock(now func() time.Time) { f.now = now }
+
+// MarkRouted records that a request for the pool key (domain.PoolKey: the
+// model for the shared pool) was sent to an agent. Called
 // on every routed request, so it only takes a lock and compares a time; the
 // recorded time moves (and an event is sent) only when at least
 // RoutedGranularity passed since the previous mark. A nil Feed does nothing.
@@ -141,24 +157,42 @@ func (f *Feed) Run(ctx context.Context) {
 	}
 }
 
-// Subscribe returns the current demand of every model, sorted by model, and a
-// channel that receives each later change. The channel closes when the
-// subscriber falls behind or the feed stops; after the feed stopped it is
-// returned already closed. cancel must be called.
+// Subscribe returns the current demand of the shared pool of every model,
+// sorted by model, and a channel that receives each later change of it. The
+// channel closes when the subscriber falls behind or the feed stops; after
+// the feed stopped it is returned already closed. cancel must be called.
+//
+// Reserved pools are left out: a subscriber written before pools existed
+// keys its state by model, and a reserved pool's entries would overwrite the
+// shared pool's. SubscribePools includes them.
 func (f *Feed) Subscribe() ([]DemandEntry, <-chan DemandEntry, func()) {
+	return f.subscribe(false)
+}
+
+// SubscribePools is Subscribe with the reserved pools too: one entry per
+// model and pool, the pool in DemandEntry.Pool. A reserved pool's entry is
+// present while requests wait for it, and is sent as Removed when none is
+// left.
+func (f *Feed) SubscribePools() ([]DemandEntry, <-chan DemandEntry, func()) {
+	return f.subscribe(true)
+}
+
+func (f *Feed) subscribe(pools bool) ([]DemandEntry, <-chan DemandEntry, func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	ch := make(chan DemandEntry, subscriberBuffer)
 	if f.stopped {
 		close(ch)
 	} else {
-		f.subs[ch] = struct{}{}
+		f.subs[ch] = pools
 	}
 	snapshot := make([]DemandEntry, 0, len(f.last))
 	for _, e := range f.last {
-		snapshot = append(snapshot, e)
+		if pools || e.Pool == "" {
+			snapshot = append(snapshot, e)
+		}
 	}
-	sort.Slice(snapshot, func(i, j int) bool { return snapshot[i].Model < snapshot[j].Model })
+	sortEntries(snapshot)
 	return snapshot, ch, func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -176,27 +210,33 @@ func (f *Feed) publish() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var changes []DemandEntry
-	for model, e := range cur {
-		e.Model, e.TS = model, now
-		e.LastRouted = f.lastRouted(model)
-		if old, ok := f.last[model]; ok && old.same(e) {
+	for key, e := range cur {
+		e.Model, e.Pool = domain.SplitPoolKey(key)
+		e.TS = now
+		e.LastRouted = f.lastRouted(key)
+		if old, ok := f.last[key]; ok && old.same(e) {
 			continue
 		}
-		f.last[model] = e
+		f.last[key] = e
 		changes = append(changes, e)
 	}
-	for model := range f.last {
-		if _, ok := cur[model]; !ok {
-			delete(f.last, model)
-			changes = append(changes, DemandEntry{Model: model, Removed: true, TS: now})
+	for key := range f.last {
+		if _, ok := cur[key]; !ok {
+			delete(f.last, key)
+			model, pool := domain.SplitPoolKey(key)
+			changes = append(changes, DemandEntry{Model: model, Pool: pool, Removed: true, TS: now})
 		}
 	}
+	f.forgetRouted(cur, now)
 	if len(changes) == 0 {
 		return
 	}
-	sort.Slice(changes, func(i, j int) bool { return changes[i].Model < changes[j].Model })
-	for ch := range f.subs {
+	sortEntries(changes)
+	for ch, pools := range f.subs {
 		for _, e := range changes {
+			if !pools && e.Pool != "" {
+				continue
+			}
 			select {
 			case ch <- e:
 			default:
@@ -219,5 +259,27 @@ func (f *Feed) closeAll() {
 	for ch := range f.subs {
 		delete(f.subs, ch)
 		close(ch)
+	}
+}
+
+// sortEntries sorts entries by model, then by pool (the shared pool first).
+func sortEntries(es []DemandEntry) {
+	sort.Slice(es, func(i, j int) bool {
+		if es[i].Model != es[j].Model {
+			return es[i].Model < es[j].Model
+		}
+		return es[i].Pool < es[j].Pool
+	})
+}
+
+// forgetRouted drops the last routed time of every pool cur does not report
+// that has routed nothing for routedForget.
+func (f *Feed) forgetRouted(cur map[string]DemandEntry, now time.Time) {
+	f.routedMu.Lock()
+	defer f.routedMu.Unlock()
+	for key, t := range f.routed {
+		if _, ok := cur[key]; !ok && now.Sub(t) > routedForget {
+			delete(f.routed, key)
+		}
 	}
 }

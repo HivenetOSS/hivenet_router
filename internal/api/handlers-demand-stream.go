@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"hivenet_router/internal/wake"
@@ -19,8 +20,10 @@ import (
 type DemandFeed interface {
 	// SubscribeDemand returns the current demand of every model and a
 	// channel of later changes, closed when the subscriber falls behind or
-	// the router stops. cancel must be called.
-	SubscribeDemand() (snapshot []wake.DemandEntry, changes <-chan wake.DemandEntry, cancel func())
+	// the router stops. cancel must be called. Without pools, only the
+	// shared pool of each model is reported (as before pools existed); with
+	// it, every pool, each entry naming its pool.
+	SubscribeDemand(pools bool) (snapshot []wake.DemandEntry, changes <-chan wake.DemandEntry, cancel func())
 }
 
 // SetDemandFeed enables GET /admin/demand-stream. Call once during wiring,
@@ -40,8 +43,11 @@ type demandSnapshot struct {
 // instead of at its next poll of the metrics. The first frame is an
 // `event: snapshot` with every model that may be held here; every later
 // frame is one model's change (`{model, pending, active, ts}`, `removed`
-// when the model left the sibling map). The router only reports numbers: it
-// never starts or stops a model.
+// when the model left the sibling map). By default only the shared pool of
+// each model is reported; `?pools=true` adds the reserved pools, each entry
+// with its `pool` and a reserved pool `removed` when no request waits for it
+// any more. The router only reports numbers: it never starts or stops a
+// model.
 //
 // The stream ends when the client falls too far behind; it then reconnects
 // and gets a fresh snapshot.
@@ -56,7 +62,16 @@ func (h *Handlers) DemandStream(c *gin.Context) {
 		return
 	}
 
-	snapshot, changes, cancel := h.demandFeed.SubscribeDemand()
+	pools := false
+	if v := c.Query("pools"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "pools must be true or false"})
+			return
+		}
+		pools = b
+	}
+	snapshot, changes, cancel := h.demandFeed.SubscribeDemand(pools)
 	defer cancel()
 
 	c.Header("Content-Type", "text/event-stream")
