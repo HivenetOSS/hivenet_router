@@ -75,7 +75,7 @@ type Config struct {
 	HeartbeatInterval   time.Duration
 
 	// Queue settings
-	QueueSize             int
+	QueueSize int
 	// MaxConcurrentForwards limits the forwards in flight above the pools'
 	// own shares (internal/slots): each pool (a model and its reservation)
 	// may always forward what its replicas take at once (max_inflight ×
