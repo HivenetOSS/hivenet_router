@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -412,4 +413,76 @@ func TestBillingAdmit_TruncatedStreamIsNotBilledWhenClientCloses(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("no final usage record reached the billing service")
+}
+
+// finalOf waits for the billing service to receive the request's final record.
+func (b *billingService) finalOf(t *testing.T, id string) billing.UsageRecord {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if r, ok := b.final(id); ok {
+			return r
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no final usage record reached the billing service")
+	return billing.UsageRecord{}
+}
+
+// serveUnanswered sends one billed chat request, hands the pending request to
+// answer (which may reply on its channels or leave it unanswered), and returns
+// the request id with the HTTP status the client got.
+func serveUnanswered(t *testing.T, svc *billingService, answer func(*domain.PendingRequest)) (string, int) {
+	t.Helper()
+	q := make(chan *domain.PendingRequest, 1)
+	h := newTestHandlers(q, &fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000})
+	h.SetBilling(newBillingGate(t, svc.srv.URL))
+	status := make(chan int, 1)
+	go func() {
+		_, w := serveBilled(h, "/v1/chat/completions", billedChat, map[string]string{"tenant_id": "acme"})
+		status <- w.Code
+	}()
+	var pending *domain.PendingRequest
+	select {
+	case pending = <-q:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request not queued")
+	}
+	pending.DispatchedAgentID.Store("agent-1") // handed to a backend that never answers
+	answer(pending)
+	select {
+	case code := <-status:
+		return pending.ID, code
+	case <-time.After(5 * time.Second):
+		t.Fatal("request never ended")
+	}
+	return "", 0
+}
+
+// TestBillingAdmit_TimeoutWithNoResponseBillsNothing: the client gets a 504
+// and pays nothing. Finish with an estimate would raise the zero counts back
+// to the admission's input estimate.
+func TestBillingAdmit_TimeoutWithNoResponseBillsNothing(t *testing.T) {
+	svc := newBillingService(t, billing.Snapshot{UserID: "acme", Authorized: true, Amount: 1000, Subscribers: 1, Version: 1})
+	id, code := serveUnanswered(t, svc, func(*domain.PendingRequest) {}) // never answered: the 2 s timeout fires
+	if code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504", code)
+	}
+	r := svc.finalOf(t, id)
+	if r.InputTokens != 0 || r.OutputTokens != 0 || !r.Exact {
+		t.Fatalf("final = %+v, want exact 0/0: a timeout with no response is not billed", r)
+	}
+}
+
+// TestBillingAdmit_BackendErrorWithoutUsageBillsNothing: same for a backend 500.
+func TestBillingAdmit_BackendErrorWithoutUsageBillsNothing(t *testing.T) {
+	svc := newBillingService(t, billing.Snapshot{UserID: "acme", Authorized: true, Amount: 1000, Subscribers: 1, Version: 1})
+	id, code := serveUnanswered(t, svc, func(p *domain.PendingRequest) { p.Error <- errors.New("backend exploded") })
+	if code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", code)
+	}
+	r := svc.finalOf(t, id)
+	if r.InputTokens != 0 || r.OutputTokens != 0 {
+		t.Fatalf("final = %+v, want 0/0: a backend error without usage is not billed", r)
+	}
 }

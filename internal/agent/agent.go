@@ -82,6 +82,11 @@ type Agent struct {
 	cfg        *config.AgentConfig
 	engine     Engine
 	httpClient *http.Client
+	// deadlineClient serves inference requests that carry the router's deadline. It
+	// has no timeout of its own (a total timeout would cap every long response at
+	// HTTPTimeout): the router's deadline, applied to the request context by track,
+	// bounds the call. nil, or a request without that deadline, uses httpClient.
+	deadlineClient *http.Client
 
 	// engineVersion is the backend's version as the engine reported it
 	// (VersionReporter), a string; unset when unknown. Read at startup,
@@ -165,8 +170,84 @@ func NewAgent(cfg *config.AgentConfig, engine Engine) *Agent {
 			Timeout:   cfg.HTTPTimeout,
 			Transport: BackendTransport(nil, cfg.BackendAPIKey, cfg.BackendURL, cfg.HealthURL),
 		},
-		stopCh: make(chan struct{}),
+		deadlineClient: newDeadlineClient(cfg),
+		stopCh:         make(chan struct{}),
 	}
+}
+
+// newDeadlineClient is the backend client for requests that carry the router's
+// deadline: no total timeout, the request context bounds the call. Once the
+// response headers arrive, a body that stays silent for cfg.HTTPTimeout is cut, so
+// a backend that sends headers and then hangs cannot hold the request's slot until
+// the deadline. The wait for the headers is bounded by the deadline alone: a
+// non-streaming response sends nothing until it is complete.
+func newDeadlineClient(cfg *config.AgentConfig) *http.Client {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	rt := BackendTransport(base, cfg.BackendAPIKey, cfg.BackendURL, cfg.HealthURL)
+	if cfg.HTTPTimeout > 0 {
+		rt = &idleBodyTransport{base: rt, idle: cfg.HTTPTimeout}
+	}
+	return &http.Client{Transport: rt}
+}
+
+// idleBodyTransport cancels a request whose response body goes idle.
+type idleBodyTransport struct {
+	base http.RoundTripper
+	idle time.Duration
+}
+
+func (t *idleBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	b := &idleBody{rc: resp.Body, cancel: cancel}
+	b.timer = time.AfterFunc(t.idle, cancel)
+	b.idle = t.idle
+	resp.Body = b
+	return resp, nil
+}
+
+type idleBody struct {
+	rc     io.ReadCloser
+	timer  *time.Timer
+	idle   time.Duration
+	cancel context.CancelFunc
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.timer.Reset(b.idle)
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
+	b.timer.Stop()
+	err := b.rc.Close()
+	b.cancel()
+	return err
+}
+
+type routerDeadlineKey struct{}
+
+// hasRouterDeadline reports whether track bounded ctx with the router's deadline.
+func hasRouterDeadline(ctx context.Context) bool {
+	v, _ := ctx.Value(routerDeadlineKey{}).(bool)
+	return v
+}
+
+// clientFor is the backend client for an inference call made under ctx. A request
+// the router bounded with its deadline may run as long as that allows; one without
+// it (an older router) keeps the HTTPTimeout cap, as nothing else would stop it.
+func (a *Agent) clientFor(ctx context.Context) *http.Client {
+	if a.deadlineClient != nil && hasRouterDeadline(ctx) {
+		return a.deadlineClient
+	}
+	return a.httpClient
 }
 
 // Stop signals the daemon to shut down gracefully.
@@ -1017,7 +1098,7 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 				return fw, fw.flush
 			}))
 		}
-		err := forwardStreamingResponse(ctx, w, a.cfg.BackendURL, a.httpClient,
+		err := forwardStreamingResponse(ctx, w, a.cfg.BackendURL, a.clientFor(ctx),
 			chatReq.RawBytes, a.engine.Name(), opts...)
 		if err == nil {
 			a.served(pr, chatReq.RawBytes)
@@ -1041,7 +1122,7 @@ func (a *Agent) chatHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	respBytes, responseHeader, err := a.engine.ForwardChat(ctx, a.cfg.BackendURL, a.httpClient, a.cfg.Model, chatReq,
+	respBytes, responseHeader, err := a.engine.ForwardChat(ctx, a.cfg.BackendURL, a.clientFor(ctx), a.cfg.Model, chatReq,
 		WithHttpHeader(forwardableHeaders(r.Header)), WithPeerID(a.peerID.String()))
 	if err != nil {
 		span.RecordError(err)
@@ -1169,7 +1250,7 @@ func (a *Agent) proxyToBackend(w http.ResponseWriter, r *http.Request, path stri
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := a.httpClient.Do(req)
+	resp, err := a.clientFor(r.Context()).Do(req)
 	if err != nil {
 		writeErrorJSON(w, domain.NewRouterError(domain.ErrCodeBackendUnavailable, fmt.Sprintf("backend unreachable: %v", err), domain.SourceBackend))
 		return
@@ -1470,6 +1551,7 @@ func (a *Agent) track(r *http.Request) (*http.Request, func()) {
 	ctx, stop := r.Context(), context.CancelFunc(func() {})
 	if ms, err := strconv.ParseInt(r.Header.Get(domain.HeaderTimeout), 10, 64); err == nil && ms > 0 {
 		ctx, stop = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+		ctx = context.WithValue(ctx, routerDeadlineKey{}, true)
 	}
 	r.Header.Del(domain.HeaderTimeout) // not for the backend
 	router := p2phttp.ClientPeerID(r)

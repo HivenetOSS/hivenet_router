@@ -865,7 +865,7 @@ Hivenet Router has several independent limits.
 | Declared-capacity wait queue (`--queue-depth`) | `30` per model | Bounds routing-stage waiters for embedded or test agents with positive declared capacity |
 | Occupancy budget (B2) | Engine KV capacity × `0.90` for vLLM and SGLang; `8` requests in flight per replica otherwise | Bounds work per model |
 | Policy step attempts | `3` | Bounds backend retries within one step |
-| Request deadline | `60s` | Bounds the complete router-side operation |
+| Request deadline | `10m` | Bounds the complete router-side operation |
 | Agent backend HTTP timeout | `120s` | Bounds an agent’s backend request |
 | Agent stream write idle timeout | `60s` | Releases a stream whose receiver stops reading |
 

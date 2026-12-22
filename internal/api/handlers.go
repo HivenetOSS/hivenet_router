@@ -1348,14 +1348,37 @@ func (h *Handlers) enqueueRequest(c *gin.Context, pending *domain.PendingRequest
 	}
 }
 
+// markUnservedResponse records a non-streaming request that ended without a
+// response reaching the client (it left, or the router shut down). No tokens
+// were served, so finishBilling bills exact zero instead of the input estimate.
+func markUnservedResponse(c *gin.Context, pending *domain.PendingRequest) {
+	c.Set(auditKeyInputTokens, int64(0))
+	c.Set(auditKeyOutputTokens, int64(0))
+	setDispatchedAgentAudit(c, pending)
+	c.Set(ctxKeyUnservedResponse, true)
+}
+
 // awaitResponse blocks on the worker result and dispatches to the success,
 // error, or timeout writer.
 func (h *Handlers) awaitResponse(c *gin.Context, pending *domain.PendingRequest, req *domain.ChatRequest, m reqMeta) {
+	ctx := c.Request.Context()
 	select {
 	case resp := <-pending.Response:
+		if resp.Body == nil && ctx.Err() != nil {
+			markUnservedResponse(c, pending)
+			return
+		}
 		h.writeSuccessResponse(c, pending, req, m, resp)
 	case err := <-pending.Error:
+		if ctx.Err() != nil {
+			markUnservedResponse(c, pending)
+			return
+		}
 		writeErrorResponse(c, pending, err)
+	case <-ctx.Done():
+		// The client left before a non-streaming response was ready: the
+		// processor cancels the agent call; nothing was delivered.
+		markUnservedResponse(c, pending)
 	case <-time.After(time.Until(pending.Deadline)):
 		// No response — nothing billed. Agent ID is logged when already dispatched.
 		c.Set(auditKeyInputTokens, int64(0))
@@ -1368,6 +1391,10 @@ func (h *Handlers) awaitResponse(c *gin.Context, pending *domain.PendingRequest,
 // writeSuccessResponse streams or writes the agent response and records success
 // metrics and audit usage.
 func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingRequest, req *domain.ChatRequest, m reqMeta, resp *domain.ChatResponse) {
+	if resp.Body == nil && c.Request.Context().Err() != nil {
+		markUnservedResponse(c, pending)
+		return
+	}
 	// Whether the backend reported real usage, captured before the estimate
 	// fallback below overwrites it — only an exact count feeds the estimator.
 	usageExact := resp.Usage.TotalTokens > 0
@@ -1444,7 +1471,8 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	if pt := pending.StreamedPromptTokens.Load(); pt > 0 {
 		c.Set(auditKeyInputTokens, pt)
 	}
-	c.Set(ctxKeyUsageExact, pending.StreamedPromptExact.Load())
+	// Exact only when the closing usage arrived: a cut stream's completion is an estimate.
+	c.Set(ctxKeyUsageExact, pending.StreamedPromptExact.Load() && pending.StreamedCompletionExact.Load())
 	if r, _ := pending.StreamTruncated.Load().(string); r != "" {
 		c.Set(ctxKeyStreamTruncated, r)
 	}
@@ -1859,8 +1887,13 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 		return
 	}
 
+	ctx := c.Request.Context()
 	select {
 	case resp := <-pending.Response:
+		if ctx.Err() != nil {
+			markUnservedResponse(c, pending)
+			return
+		}
 		c.Set(auditKeyAgentID, resp.ProcessedBy)
 		c.Set(auditKeyInputTokens, int64(resp.Usage.PromptTokens))
 		c.Set(auditKeyOutputTokens, int64(0))
@@ -1878,6 +1911,10 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 		c.Data(http.StatusOK, "application/json", resp.RawBytes)
 
 	case err := <-pending.Error:
+		if ctx.Err() != nil {
+			markUnservedResponse(c, pending)
+			return
+		}
 		var re *domain.RouterError
 		if errors.As(err, &re) {
 			c.Set(auditKeyErrorCode, string(re.Code))
@@ -1886,6 +1923,9 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 		} else {
 			writeRouterError(c, http.StatusInternalServerError, domain.ErrCodeBackendError, err.Error(), domain.SourceBackend)
 		}
+
+	case <-ctx.Done():
+		markUnservedResponse(c, pending)
 
 	case <-time.After(h.timeout):
 		writeRouterError(c, http.StatusGatewayTimeout, domain.ErrCodeRequestTimeout, "Request timeout", domain.SourceRouter)

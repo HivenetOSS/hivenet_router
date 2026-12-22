@@ -4,8 +4,10 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -30,6 +32,19 @@ const ctxKeyBillingTicket = "billing_ticket"
 // ctxKeyStreamTruncated carries why the processor ended a stream the backend
 // broke, for the billing outcome (set by the handler after the stream).
 const ctxKeyStreamTruncated = "billing_stream_truncated"
+
+// ctxKeyUnservedResponse marks a non-streaming request that ended without
+// delivering a response (the client left, or the router shut down). Nothing
+// was served, so it is billed as exact zero rather than against the admission
+// input estimate.
+const ctxKeyUnservedResponse = "billing_unserved_response"
+
+// ctxKeyCtxEnded carries the *atomic.Int64 holding when the request's context ended.
+const ctxKeyCtxEnded = "billing_ctx_ended"
+
+// streamCutByDeadline is the router's StreamTruncated reason for a stream the
+// request deadline cut. It must match the router package's truncDeadline.
+const streamCutByDeadline = "deadline"
 
 // streamDoneWait bounds how long the handler waits for the processor to store
 // a stream's totals after the client went away.
@@ -97,6 +112,12 @@ func (h *Handlers) BillingAdmit() gin.HandlerFunc {
 			return
 		}
 		c.Set(ctxKeyBillingTicket, t)
+		// When this request's context ends, so a disconnect during the shutdown
+		// grace is told apart from the force-close that follows it.
+		ended := &atomic.Int64{}
+		c.Set(ctxKeyCtxEnded, ended)
+		stopWatch := context.AfterFunc(c.Request.Context(), func() { ended.Store(time.Now().UnixNano()) })
+		defer stopWatch()
 		defer finishBilling(c, t)
 		c.Next()
 	}
@@ -127,9 +148,13 @@ func billingTicket(c *gin.Context) *billing.Ticket {
 //   - never reached a backend (no agent, no tokens): discarded, nothing billed;
 //   - answered by a provider (the customer's own, BYOK): discarded, the
 //     customer pays that provider;
+//   - a stream the request deadline cut: aborted/timeout, billed for what was served;
 //   - a stream the backend broke (truncated): interrupted, not billed;
+//   - the router force-closed the connection on shutdown: interrupted, not billed;
 //   - the client went away: aborted, billed for what was served;
-//   - an error after reaching a backend: error, billed for what it reports;
+//   - an error after reaching a backend: error, billed for what it reports (an
+//     error that reports nothing, such as a deadline with no response or a
+//     backend 500, bills nothing);
 //   - otherwise ok.
 //
 // A request billing cut is recorded as aborted by the ticket itself.
@@ -144,22 +169,60 @@ func finishBilling(c *gin.Context, t *billing.Ticket) {
 		t.Discard()
 		return
 	}
-	outcome, reason := billing.OutcomeOK, ""
+	outcome, reason := billingOutcome(c)
+	if c.GetString(auditKeyCachedSource) == cachedSourceExact {
+		t.SetCached(auditInt(c, auditKeyCachedInputTokens)) // only what the backend reported
+	}
+	if c.GetBool(ctxKeyUnservedResponse) {
+		t.Finish(0, 0, true, outcome, reason)
+		return
+	}
+	if outcome == billing.OutcomeError && in == 0 && out == 0 {
+		// The request failed before any output, and the handler recorded zero
+		// tokens: the deadline passed with no response, or the backend errored
+		// without usage. Bill nothing: an estimate must not raise those zeros.
+		t.FinishUnserved(outcome, reason)
+		return
+	}
+	t.Finish(in, out, c.GetBool(ctxKeyUsageExact), outcome, reason)
+}
+
+// cutByShutdown reports whether the request's context ended because Shutdown
+// force-closed its connection: it ended at or after the force-close. A request that
+// ended earlier, while the grace was still running, was a client leaving. A context
+// whose end was not recorded yet ended just now, so it counts as after.
+func cutByShutdown(c *gin.Context) bool {
+	at := forceClosedAt.Load()
+	if at == 0 {
+		return false
+	}
+	if ended, ok := c.Value(ctxKeyCtxEnded).(*atomic.Int64); ok {
+		if t := ended.Load(); t != 0 {
+			return t >= at
+		}
+	}
+	return true
+}
+
+// billingOutcome classifies how the request ended, in the order finishBilling documents.
+func billingOutcome(c *gin.Context) (outcome, reason string) {
+	outcome = billing.OutcomeOK
 	switch status := c.Writer.Status(); {
 	// Truncation first: drainStream leaves it empty when the client really
 	// left, so a set reason is a platform failure. A client that closes on
 	// the error frame must not turn it into a charge.
+	case c.GetString(ctxKeyStreamTruncated) == streamCutByDeadline:
+		outcome, reason = billing.OutcomeAborted, billing.ReasonTimeout
 	case c.GetString(ctxKeyStreamTruncated) != "":
 		outcome, reason = billing.OutcomeInterrupted, c.GetString(ctxKeyStreamTruncated)
+	case c.Request.Context().Err() != nil && cutByShutdown(c):
+		outcome, reason = billing.OutcomeInterrupted, billing.ReasonShutdown
 	case c.Request.Context().Err() != nil:
 		outcome, reason = billing.OutcomeAborted, billing.ReasonClientGone
 	case status >= 400 && c.GetString(auditKeyErrorCode) != "":
 		outcome = billing.OutcomeError
 	}
-	if c.GetString(auditKeyCachedSource) == cachedSourceExact {
-		t.SetCached(auditInt(c, auditKeyCachedInputTokens)) // only what the backend reported
-	}
-	t.Finish(in, out, c.GetBool(ctxKeyUsageExact), outcome, reason)
+	return outcome, reason
 }
 
 func auditInt(c *gin.Context, key string) int {
