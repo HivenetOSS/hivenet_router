@@ -128,7 +128,7 @@ Clients should therefore handle:
 | `insufficient_credits` | `402` | `router` | The [billing service](/security/billing) says this account may not use inference now: no credits left, blocked, or this router's share during a billing outage is spent. Also the in-stream frame of a stream billing stopped |
 | `model_redirected` | `307` | `router` | Another site serves the model: repeat the request at the `Location` URL ([Cross-site redirect](/routing/cross-site-redirect)) |
 | Not guaranteed | `413` | Server | The request body exceeds `HIVENET_ROUTER_MAX_REQUEST_BYTES` |
-| `rate_limit_exceeded` | `429` | `router` | RPM, serverless per-key occupancy, ITPM, or OTPM limit exhausted |
+| `rate_limit_exceeded` | `429` | `router` | RPM, serverless per-key occupancy, ITPM, OTPM, or per-model request limit exhausted |
 | `token_limit_exceeded` | `429` | `router` | Daily token admission or output accounting rejected the request |
 | `concurrency_limit_exceeded` | `429` | `router` | Model occupancy or in-flight budget remained full, or the healthy serving pool breached `shed_if` |
 | `no_agents_available` | `503` | `router` | The policy chain found no eligible agent |
@@ -592,8 +592,9 @@ For a `mode: serverless` policy, this code also reports:
 - `per-key occupancy share exceeded, please retry`
 - `input token rate exceeded, please retry`
 - `output token rate exceeded, please retry`
+- `request rate for this model exceeded, please retry` (the per-key request rate a model's [certified limits](/routing/policy-yaml-reference#certified) derive)
 
-These responses include `Retry-After: 1`. Occupancy and input-token limits reject the current request. Output tokens are charged after a response finishes, so an exhausted output bucket rejects a subsequent request.
+These responses include `Retry-After: 1`, except the per-model request rate, whose `Retry-After` is the time one request takes to refill. Occupancy and input-token limits reject the current request. Output tokens are charged after a response finishes, so an exhausted output bucket rejects a subsequent request.
 
 #### Missing per-model quota declaration
 

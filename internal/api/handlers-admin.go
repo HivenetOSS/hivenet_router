@@ -67,6 +67,9 @@ func (h *Handlers) PutPolicy(c *gin.Context) {
 		return
 	}
 	p, err := policy.LoadBytes(body)
+	if err == nil {
+		err = h.checkPolicyKeys(p)
+	}
 	if err != nil {
 		if h.policyReloadObserver != nil {
 			h.policyReloadObserver("api", "error")
@@ -80,6 +83,22 @@ func (h *Handlers) PutPolicy(c *gin.Context) {
 	}
 	log.Infof("Routing policy updated via PUT /admin/policy")
 	c.JSON(http.StatusOK, gin.H{"status": "policy updated"})
+}
+
+// SetPolicyKeyCheck sets the check a policy pushed through PUT /admin/policy
+// or PUT /admin/policy/models/{name} must pass against the API keys in
+// force before it replaces the active one: the same cross-config admission
+// invariants a policy reload checks (a serverless key's own input bucket
+// must hold one maximum-size prompt of every model it reaches). Call once
+// during wiring; nil (the default) checks nothing.
+func (h *Handlers) SetPolicyKeyCheck(check func([]*policy.Policy) error) { h.policyKeyCheck = check }
+
+// checkPolicyKeys runs the policy key check on p, if one is set.
+func (h *Handlers) checkPolicyKeys(p *policy.Policy) error {
+	if h.policyKeyCheck == nil {
+		return nil
+	}
+	return h.policyKeyCheck([]*policy.Policy{p})
 }
 
 // GetModelPolicies handles GET /admin/policy/models.
@@ -141,6 +160,9 @@ func (h *Handlers) PutModelPolicy(c *gin.Context) {
 		return
 	}
 	p, err := policy.LoadModelDocBytes(body)
+	if err == nil {
+		err = h.checkPolicyKeys(p)
+	}
 	if err != nil {
 		if h.policyReloadObserver != nil {
 			h.policyReloadObserver("api", "error")
@@ -252,6 +274,11 @@ type apiKeyEntryRequest struct {
 	// too, because it is a fraction of the replica pool's admit budget rather
 	// than a per-minute rate). Valid range (0, 1]; 0 means unset.
 	MaxOccupancyShare float64 `json:"max_occupancy_share"`
+
+	// ServerlessLimitFactor scales the per-key limits a serverless model
+	// derives from its certified numbers, matching the static auth.yaml
+	// field of the same name. Valid range (0, 100]; 0 means unset (1).
+	ServerlessLimitFactor float64 `json:"serverless_limit_factor"`
 }
 
 // upsertAPIKeyRequest is the JSON body for PUT /admin/api-keys/:id.
@@ -273,6 +300,8 @@ type upsertAPIKeyRequest struct {
 	HomeCountry       string          `json:"home_country"`        // see apiKeyEntryRequest
 	Reservation       string          `json:"reservation"`         // see apiKeyEntryRequest
 	ExternalFallback  *apiKeyFallback `json:"external_fallback"`   // see apiKeyEntryRequest
+
+	ServerlessLimitFactor float64 `json:"serverless_limit_factor"` // see apiKeyEntryRequest
 }
 
 // apiKeyFallback is the wire form of a key's external fallback.
@@ -315,9 +344,11 @@ func (k apiKeyEntryRequest) toEntry() (auth.DynamicKeyEntry, error) {
 	if err := policy.ValidateKeyStrategies(k.RoutingStrategies); err != nil {
 		return auth.DynamicKeyEntry{}, fmt.Errorf("key %q: %w", k.ID, err)
 	}
-	// The share sits at the key level, like the static auth.yaml field; the
-	// registry validates its (0,1] range on every mutation.
+	// The share and the factor sit at the key level, like the static
+	// auth.yaml fields; the registry validates their ranges on every
+	// mutation.
 	quota.MaxOccupancyShare = k.MaxOccupancyShare
+	quota.ServerlessLimitFactor = k.ServerlessLimitFactor
 	return auth.DynamicKeyEntry{
 		ID:            k.ID,
 		KeyHash:       k.KeyHash,
@@ -508,6 +539,8 @@ func (h *Handlers) UpsertAPIKey(c *gin.Context) {
 		HomeCountry:       req.HomeCountry,
 		Reservation:       req.Reservation,
 		ExternalFallback:  req.ExternalFallback,
+
+		ServerlessLimitFactor: req.ServerlessLimitFactor,
 	}.toEntry()
 	if err == nil {
 		h.keyRegistry.KeepStoredCredential(&entry)

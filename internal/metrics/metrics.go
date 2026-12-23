@@ -213,7 +213,8 @@ type RouterMetrics struct {
 
 	// admissionRejections counts requests rejected by an admission gate, labelled
 	// by the gate that rejected it. reason ∈ {b1, b2, b3, b4_occupancy, b4_itpm,
-	// b4_otpm}; the existing per-tenant RPM path reports via tenantRateLimited.
+	// b4_otpm, b4_rpm}; the existing per-tenant RPM path reports via
+	// tenantRateLimited (b4_rpm is the serverless per-model request rate).
 	// Labels: reason, model.
 	admissionRejections *prometheus.CounterVec
 
@@ -611,7 +612,7 @@ func NewRouterMetrics() *RouterMetrics {
 		admissionRejections: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "hivenet_admission_rejections_total",
-				Help: "Requests rejected by an admission gate, by gate/reason (b1, b2, b3, b4_occupancy, b4_itpm, b4_otpm) and model.",
+				Help: "Requests rejected by an admission gate, by gate/reason (b1, b2, b3, b4_occupancy, b4_itpm, b4_otpm, b4_rpm) and model.",
 			},
 			[]string{"reason", "model"},
 		),
@@ -1467,7 +1468,7 @@ func (m *RouterMetrics) TenantSetPerModelTPDLimit(tenantID, model string, tpd in
 
 // AdmissionRejected counts a request rejected by an admission gate, labelled by
 // the gate/reason and model. reason ∈ {b1, b2, b3, b4_occupancy, b4_itpm,
-// b4_otpm}. B3 shed rate is rate(...{reason="b3"}); "429 by reason" sums over all.
+// b4_otpm, b4_rpm}. B3 shed rate is rate(...{reason="b3"}); "429 by reason" sums over all.
 func (m *RouterMetrics) AdmissionRejected(reason, model string) {
 	m.admissionRejections.With(prometheus.Labels{"reason": reason, "model": model}).Inc()
 }

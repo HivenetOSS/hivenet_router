@@ -782,7 +782,7 @@ Response:
 
 The request body is limited to 1 MiB (`1048576` bytes).
 
-Hivenet Router parses and validates the YAML before replacing the active policy. Invalid YAML, unsupported fields, or invalid provider-fallback configuration return HTTP `400`.
+Hivenet Router parses and validates the YAML before replacing the active policy. Invalid YAML, unsupported fields, or invalid provider-fallback configuration return HTTP `400`. So does a policy that would break an API key in force: on a `mode: serverless` policy, a key's own nonzero `input_tokens_per_minute` must be at least `max_input_tokens`, the same check a reload runs. A global policy cannot carry a [`certified`](/routing/policy-yaml-reference#certified) block.
 
 <Warning>
   Policies written through the administration API are ephemeral. A router restart reloads the policy supplied through `--policy-file`, or the built-in default when no file is configured.
@@ -901,6 +901,8 @@ models:
 ```
 
 A model can belong to only one named policy document. Hivenet Router returns HTTP `409` when another named policy already claims one of the models.
+
+The document is checked against the API keys in force like the global policy: one that would break a key's own `input_tokens_per_minute` returns HTTP `400` and changes nothing.
 
 A policy name may contain `/`, but no empty, `.` or `..` segment: reading, writing or deleting a policy by such a name returns HTTP `400`.
 
@@ -1046,6 +1048,7 @@ Response:
 | `allowed_models` | No | Model allowlist; empty means unrestricted |
 | `quota` | No | Flat or per-model quota configuration; the flat shape also accepts serverless input and output tokens per minute |
 | `max_occupancy_share` | No | Serverless key-level share of replica-scaled KV occupancy; `0` is unset, otherwise valid through `1` |
+| `serverless_limit_factor` | No | Multiplies the serverless limits a model derives from its [certified limits](/routing/policy-yaml-reference#certified), for each limit the key does not set itself; `0` is unset (factor `1`), otherwise valid through `100` |
 | `routing_strategies` | No | Ranking strategies the key may use, the first its default; empty leaves routing to the models' policies ([details](/routing/policy-yaml-reference#strategy-chosen-by-the-api-key)) |
 | `scope_max` | No | Widest scope the key's requests may be served in: `all` (default), `EU` or `country:XX` ([details](/routing/cross-site-redirect#scope)) |
 | `home_country` | No | ISO 3166-1 alpha-2 country used as the scope of a request without `X-Hivenet-Scope`; must lie inside `scope_max` |
@@ -1068,6 +1071,7 @@ A key hash cannot belong to two different IDs. Delete the existing entry before 
 `PUT /admin/api-keys/{id}` and `POST /admin/api-keys/replace` enforce the same admission invariants as static configuration:
 
 - `max_occupancy_share` must be `0` or in `(0, 1]`.
+- `serverless_limit_factor` must be `0` or in `(0, 100]`.
 - `external_fallback` needs a supported `provider`, a `model` and an `api_key`, and is refused on a key whose `scope_max` is narrower than `all`. A push for the same provider that leaves `api_key` out, or sends back the preview a read returned, keeps the stored credential; a preview with nothing stored to keep is refused. `PUT` replaces the whole entry: a push without `external_fallback` removes it.
 - `reservation` must be 1 to 64 letters, digits, `.`, `_` or `-`.
 - `scope_max` must be `all`, `EU` or `country:XX`; `home_country` an ISO 3166-1 alpha-2 code inside `scope_max`.
@@ -1075,9 +1079,11 @@ A key hash cannot belong to two different IDs. Delete the existing entry before 
 - `input_tokens_per_minute` and `output_tokens_per_minute` cannot be negative.
 - For every reachable `mode: serverless` model, a nonzero `input_tokens_per_minute` must be at least that policy's `max_input_tokens`.
 
-A violation returns HTTP `400` and leaves the registry unchanged. Policy reloads run the reverse check against both static and dynamic keys; a policy that would invalidate an existing key is rejected and the previous policy remains active.
+A violation returns HTTP `400` and leaves the registry unchanged. Policy reloads and policy pushes (`PUT /admin/policy`, `PUT /admin/policy/models/{name}`) run the reverse check against both static and dynamic keys; a policy that would invalidate an existing key is rejected (HTTP `400` for a push) and the previous policy remains active.
 
-The API stores the values supplied by the caller. It does not load `router_limits.yaml` or invoke `auth.DeriveKeyDefaults` automatically.
+The API stores the values supplied by the caller. Limits a key does not set come from its models' [certified limits](/routing/admission-control#limits-derived-from-the-models-certified-limits) when their policies carry them.
+
+With `--key-store=badger`, the factor is persisted with the key. A router version from before `serverless_limit_factor` existed ignores the field in a stored record (the key then works with a factor of `1`), and a key it writes back loses the factor until the next push.
 
 ### Use per-model quotas
 

@@ -4,16 +4,17 @@
 package auth
 
 // ModelLimits holds the per-model numbers the serverless per-key defaults are
-// derived from — the values a benchmark campaign certifies for a model
-// (router_limits.yaml). Deriving from these, rather than copying a frozen block
-// of constants, keeps each model's caps tied to its own measured envelope.
+// derived from — the values a benchmark campaign certifies for a model,
+// carried by its policy's certified block (policy.CertifiedLimits). Deriving
+// from these, rather than copying a frozen block of constants, keeps each
+// model's caps tied to its own measured envelope.
 type ModelLimits struct {
 	AdmitBudgetTokens int // KV-occupancy admit budget B (tokens)
 	MaxModelLen       int // engine max context window (tokens)
 	MaxInputTokens    int // per-request input cap (tokens)
 	ITPMCeiling       int // physical input-tokens/min ceiling for the SKU
 	OTPMCeiling       int // physical output-tokens/min ceiling for the SKU
-	SellableRPM       int // max(per_sku_reference.*.sellable_rpm): never-throttle floor
+	SellableRPM       int // highest sellable request rate over the traffic types: never-throttle floor
 }
 
 // KeyDefaults are the serverless per-key B4 caps derived for one model.

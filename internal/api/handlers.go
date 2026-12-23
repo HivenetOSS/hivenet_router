@@ -286,7 +286,8 @@ type Handlers struct {
 	minuteLimiter *auth.MinuteRateLimiter
 
 	// onAdmissionReject is called when an admission gate rejects a request, with
-	// the gate/reason (b1, b2, b3, b4_occupancy, b4_itpm, b4_otpm) and model.
+	// the gate/reason (b1, b2, b3, b4_occupancy, b4_itpm, b4_otpm, b4_rpm)
+	// and model.
 	// Wired to the admission-rejections counter. Nil-safe.
 	onAdmissionReject func(reason, model string)
 
@@ -325,6 +326,11 @@ type Handlers struct {
 
 	// billing is the billing service client; nil = billing off.
 	billing *billing.Gate
+
+	// policyKeyCheck runs the cross-config admission invariants of a policy
+	// pushed through the admin API against the API keys in force
+	// (SetPolicyKeyCheck); nil = no check.
+	policyKeyCheck func([]*policy.Policy) error
 }
 
 // NewHandlers initializes a Handlers instance with all required dependencies.
@@ -928,8 +934,9 @@ func (h *Handlers) enforceOccupancyBudget(c *gin.Context, req *domain.ChatReques
 	// "this fraction of what the pool can hold" as replicas come and go. This is
 	// anti-abuse fairness, not box safety (the global budget above is), so the
 	// shares are intentionally oversubscribed and no admit fraction is applied.
-	if pol.IsServerless() && requestPool(c) == domain.SharedPool && poolBudget > 0 && h.keyAdmission != nil {
-		if share := quotaLimitsFromContext(c).MaxOccupancyShare; share > 0 {
+	// The key's own share, else the one its model's certified limits derive.
+	if limits, ok := h.keyLimits(c, req.Model); ok && poolBudget > 0 && h.keyAdmission != nil {
+		if share := limits.OccupancyShare; share > 0 {
 			_, keyID, _ := callerIDs(c)
 			budget := int(share * float64(poolBudget))
 			// Never waits, even for a request released by a wake: it would
@@ -952,7 +959,8 @@ func (h *Handlers) enforceOccupancyBudget(c *gin.Context, req *domain.ChatReques
 
 // quotaLimitsFromContext returns the calling key's resolved quota limits, or a
 // zero value when none were stashed (no auth). The serverless per-key caps live
-// on the flat fields; a per-model key leaves them zero, so B4 is inert for it.
+// on the flat fields; a per-model key leaves them zero, so only its model's
+// derived limits apply to it (see keyLimits).
 func quotaLimitsFromContext(c *gin.Context) auth.QuotaLimits {
 	if raw, ok := c.Get("quota_limits"); ok {
 		if limits, ok := raw.(auth.QuotaLimits); ok {
@@ -962,35 +970,79 @@ func quotaLimitsFromContext(c *gin.Context) auth.QuotaLimits {
 	return auth.QuotaLimits{}
 }
 
-// enforcePerKeyRates applies the serverless per-key token-per-minute caps: it
-// charges the request's estimated input tokens (inputEstimate — the same value
-// the occupancy budget reserved, so the two gates never disagree about a
-// request's size) against the key's ITPM bucket and rejects when the key's OTPM
-// bucket is already drained by recent output. Both deny with 429
-// rate_limit_exceeded + Retry-After. Inert unless the request lands on a
-// serverless policy and the key declares the cap. Returns false after writing
-// the 429.
-func (h *Handlers) enforcePerKeyRates(c *gin.Context, req *domain.ChatRequest, m reqMeta, inputEstimate int) bool {
-	if h.minuteLimiter == nil || h.executor == nil {
-		return true
+// keyLimits returns the serverless per-key limits of the calling key on
+// model (policy.Policy.KeyLimits: the key's own values, else the ones the
+// model's certified limits derive), and false when none apply: the model's
+// policy is not serverless, or the request goes to a reserved pool, where
+// the reservation is the entitlement.
+//
+// A request with no API key (no authentication) gets no derived limit:
+// every such request would share one bucket, so one model's per-key limits
+// would bound all the anonymous traffic together. It keeps the behaviour
+// from before derived limits: only the (empty) key values apply.
+func (h *Handlers) keyLimits(c *gin.Context, model string) (auth.KeyDefaults, bool) {
+	if h.executor == nil {
+		return auth.KeyDefaults{}, false
 	}
-	pol := h.executor.EffectivePolicy(req.Model)
-	// Dedicated replicas are reserved: no per-key caps (the reservation is
-	// the entitlement).
+	pol := h.executor.EffectivePolicy(model)
 	if pol == nil || !pol.IsServerless() || requestPool(c) != domain.SharedPool {
+		return auth.KeyDefaults{}, false
+	}
+	q := quotaLimitsFromContext(c)
+	if c.GetString("key_id") == "" {
+		return auth.KeyDefaults{
+			OccupancyShare:        q.MaxOccupancyShare,
+			InputTokensPerMinute:  q.InputTokensPerMinute,
+			OutputTokensPerMinute: q.OutputTokensPerMinute,
+		}, true
+	}
+	return pol.KeyLimits(q), true
+}
+
+// enforcePerKeyRates applies the serverless per-key rate caps: it charges
+// the request's estimated input tokens (inputEstimate — the same value the
+// occupancy budget reserved, so the two gates never disagree about a
+// request's size) against the key's ITPM bucket, rejects when the key's OTPM
+// bucket is already drained by recent output, and charges one request to
+// the key's per-model request bucket when the model's certified limits set
+// one. All deny with 429 rate_limit_exceeded + Retry-After. Inert unless the
+// request lands on a serverless policy and a cap applies to the key (its
+// own, or its model's derived one). Returns false after writing the 429.
+func (h *Handlers) enforcePerKeyRates(c *gin.Context, req *domain.ChatRequest, m reqMeta, inputEstimate int) bool {
+	limits, ok := h.keyLimits(c, req.Model)
+	if !ok {
 		return true
 	}
-	limits := quotaLimitsFromContext(c)
-	// Check the non-deducting OTPM gate before charging the ITPM bucket, so an
-	// output-rate rejection never spends input-rate tokens.
-	if limits.OutputTokensPerMinute > 0 && h.minuteLimiter.OutputExhausted(m.tenantID, m.keyID, req.Model, limits.OutputTokensPerMinute) {
+	// The per-model request bucket: apart from the flat per-key RPM bucket,
+	// which QuotaMiddleware charged already and which also applies.
+	rpm := limits.RequestsPerMinute
+	if h.limiter == nil {
+		rpm = 0
+	}
+	rpmModel := auth.ServerlessRPMModel(req.Model)
+	// Check the non-deducting gates before charging a bucket, so a
+	// rejection by one never spends another: OTPM and the request bucket
+	// first, then the ITPM charge, then the request charge.
+	if h.minuteLimiter != nil && limits.OutputTokensPerMinute > 0 && h.minuteLimiter.OutputExhausted(m.tenantID, m.keyID, req.Model, limits.OutputTokensPerMinute) {
 		h.fireAdmissionReject("b4_otpm", req.Model)
 		return h.writeRateLimited(c, m, req.Model, "output token rate exceeded, please retry")
 	}
-	if limits.InputTokensPerMinute > 0 {
+	if rpm > 0 {
+		if p, ok := h.limiter.(auth.RequestPeeker); ok && !p.RequestAvailable(m.tenantID, m.keyID, rpmModel, rpm) {
+			h.fireAdmissionReject("b4_rpm", req.Model)
+			return writeRequestRateLimited(c, rpm)
+		}
+	}
+	if h.minuteLimiter != nil && limits.InputTokensPerMinute > 0 {
 		if !h.minuteLimiter.AllowInputTokens(m.tenantID, m.keyID, req.Model, limits.InputTokensPerMinute, inputEstimate) {
 			h.fireAdmissionReject("b4_itpm", req.Model)
 			return h.writeRateLimited(c, m, req.Model, "input token rate exceeded, please retry")
+		}
+	}
+	if rpm > 0 {
+		if allowed, _, _ := h.limiter.AllowRequest(m.tenantID, m.keyID, rpmModel, rpm); !allowed {
+			h.fireAdmissionReject("b4_rpm", req.Model)
+			return writeRequestRateLimited(c, rpm)
 		}
 	}
 	return true
@@ -999,16 +1051,16 @@ func (h *Handlers) enforcePerKeyRates(c *gin.Context, req *domain.ChatRequest, m
 // chargeOutputRate meters completion tokens against the key's OTPM bucket after
 // a serverless response, so a burst of output throttles the key's next requests.
 // Best-effort and post-hoc: the response is already delivered. No-op unless the
-// request is serverless and the key declares an OTPM cap.
+// request is serverless and an OTPM cap applies to the key.
 func (h *Handlers) chargeOutputRate(c *gin.Context, req *domain.ChatRequest, m reqMeta, completionTokens int) {
-	if h.minuteLimiter == nil || h.executor == nil || completionTokens <= 0 {
+	if h.minuteLimiter == nil || completionTokens <= 0 {
 		return
 	}
-	pol := h.executor.EffectivePolicy(req.Model)
-	if pol == nil || !pol.IsServerless() || requestPool(c) != domain.SharedPool {
+	limits, ok := h.keyLimits(c, req.Model)
+	if !ok {
 		return
 	}
-	if otpm := quotaLimitsFromContext(c).OutputTokensPerMinute; otpm > 0 {
+	if otpm := limits.OutputTokensPerMinute; otpm > 0 {
 		h.minuteLimiter.ChargeOutputTokens(m.tenantID, m.keyID, req.Model, otpm, completionTokens)
 	}
 }
@@ -1018,16 +1070,17 @@ func (h *Handlers) chargeOutputRate(c *gin.Context, req *domain.ChatRequest, m r
 // admission charged it (pending.EstimatedInputTokens), so the per-minute
 // input rate counts the prompt the backend processed. Post-hoc like
 // chargeOutputRate; an overestimate is not refunded. Needs the backend's
-// exact count (exact).
+// exact count (exact). Like admission, it charges only the shared pool: a
+// reserved pool's requests were never charged the estimate either.
 func (h *Handlers) chargeInputShortfall(c *gin.Context, req *domain.ChatRequest, m reqMeta, pending *domain.PendingRequest, promptTokens int, exact bool) {
-	if h.minuteLimiter == nil || h.executor == nil || !exact || pending.EstimatedInputTokens <= 0 || promptTokens <= pending.EstimatedInputTokens {
+	if h.minuteLimiter == nil || !exact || pending.EstimatedInputTokens <= 0 || promptTokens <= pending.EstimatedInputTokens {
 		return
 	}
-	pol := h.executor.EffectivePolicy(req.Model)
-	if pol == nil || !pol.IsServerless() {
+	limits, ok := h.keyLimits(c, req.Model)
+	if !ok {
 		return
 	}
-	if itpm := quotaLimitsFromContext(c).InputTokensPerMinute; itpm > 0 {
+	if itpm := limits.InputTokensPerMinute; itpm > 0 {
 		h.minuteLimiter.ChargeInputTokens(m.tenantID, m.keyID, req.Model, itpm, promptTokens-pending.EstimatedInputTokens)
 	}
 }
@@ -1038,6 +1091,19 @@ func (h *Handlers) writeRateLimited(c *gin.Context, m reqMeta, model, msg string
 	h.fireTokenLimited(m, model)
 	c.Header("Retry-After", "1")
 	writeRouterError(c, http.StatusTooManyRequests, domain.ErrCodeRateLimitExceeded, msg, domain.SourceRouter)
+	return false
+}
+
+// writeRequestRateLimited emits the 429 rate_limit_exceeded of the
+// serverless per-model request bucket, with a Retry-After of the time one
+// request takes to refill at rpm per minute (at least 1 s). Unlike
+// writeRateLimited it fires no token-limited callback: no token budget
+// refused the request (hivenet_admission_rejections_total{reason="b4_rpm"}
+// counts it). Always returns false.
+func writeRequestRateLimited(c *gin.Context, rpm int) bool {
+	c.Header("Retry-After", strconv.Itoa(max(1, (60+rpm-1)/max(rpm, 1))))
+	writeRouterError(c, http.StatusTooManyRequests, domain.ErrCodeRateLimitExceeded,
+		"request rate for this model exceeded, please retry", domain.SourceRouter)
 	return false
 }
 

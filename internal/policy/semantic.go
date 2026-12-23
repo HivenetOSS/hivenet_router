@@ -225,7 +225,7 @@ func validateModelDoc(p *Policy) error {
 	}
 	if len(p.FallbackChain) > 0 || p.Mode != "" ||
 		p.MaxInputTokens != 0 || p.ImagesMax != 0 || p.AdmitBudgetTokens != 0 ||
-		p.MaxInflight != 0 || len(p.ShedIf) > 0 {
+		p.MaxInflight != 0 || len(p.ShedIf) > 0 || p.Certified != nil {
 		return fmt.Errorf("policy: routing_policy.strategy is required when a document sets fallback, mode or admission fields")
 	}
 	return validateSemantic(p)

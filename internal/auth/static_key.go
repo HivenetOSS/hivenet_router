@@ -84,6 +84,10 @@ func NewStaticKeyProvider(entries []APIKeyEntry) (*StaticKeyProvider, error) {
 			return nil, err
 		}
 		quota.MaxOccupancyShare = e.MaxOccupancyShare
+		if err := validateLimitFactor(label, e.ServerlessLimitFactor); err != nil {
+			return nil, err
+		}
+		quota.ServerlessLimitFactor = e.ServerlessLimitFactor
 		if err := validateKeyScope(label, e.ScopeMax, e.HomeCountry); err != nil {
 			return nil, err
 		}

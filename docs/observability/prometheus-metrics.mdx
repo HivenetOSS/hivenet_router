@@ -1794,7 +1794,7 @@ The `reason` label identifies the gate:
 | `b4_occupancy` | Serverless per-key occupancy share |
 | `b4_itpm` | Serverless per-key input tokens per minute |
 | `b4_otpm` | Serverless per-key output tokens per minute |
-| `b4_rpm` | Request-per-minute limit |
+| `b4_rpm` | Serverless per-key request rate for one model, derived from the model's certified limits |
 
 The budget and backstop gauges can change as healthy replicas join or leave. Existing reservations remain visible in the occupancy gauges while the new denominators affect subsequent admissions.
 

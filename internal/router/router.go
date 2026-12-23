@@ -1425,6 +1425,7 @@ func (r *Router) newHTTPServer() *api.Server {
 	handlers.SetResolver(semantic.NewResolver(semantic.NewPinStore(r.cfg.SemanticPinMax, r.cfg.SemanticPinMaxPerKey)))
 	handlers.SetSemanticObserver(r.metrics.SemanticDecision)
 	handlers.SetKeyPushRejectedObserver(r.metrics.APIKeyPushRejected)
+	handlers.SetPolicyKeyCheck(r.checkAdmissionAgainstKeys)
 	if r.decisionLog != nil { // opened in NewRouter; nil = disabled
 		handlers.SetDecisionLog(r.decisionLog)
 	}
@@ -1506,7 +1507,7 @@ func (r *Router) sweepLimiterState() int {
 
 // checkAdmissionAgainstKeys validates proposed policies against the API keys
 // currently in force — the static list on disk plus the dynamic registry — so a
-// policy reload cannot introduce a serverless key whose input bucket no longer
+// policy reload or an admin API policy push cannot introduce a serverless key whose input bucket no longer
 // covers a model's context, regardless of how that key was created. A key-read
 // error is logged and treated as "cannot validate" (nil) so an unrelated
 // auth.yaml problem does not block a policy reload — that problem surfaces on
@@ -1514,7 +1515,7 @@ func (r *Router) sweepLimiterState() int {
 func (r *Router) checkAdmissionAgainstKeys(policies []*policy.Policy) error {
 	keys, err := admissionKeysFromConfig(r.cfg)
 	if err != nil {
-		log.Warnf("SIGHUP: could not read auth keys to validate policy admission invariants (%v) — skipping that check", err)
+		log.Warnf("policy change: could not read auth keys to validate policy admission invariants (%v) — skipping that check", err)
 		keys = nil
 	}
 	keys = append(keys, dynamicKeysAsEntries(r.keyRegistry)...)

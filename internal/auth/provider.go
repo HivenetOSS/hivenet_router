@@ -61,6 +61,14 @@ type QuotaLimits struct {
 	OutputTokensPerMinute int
 	MaxOccupancyShare     float64
 
+	// ServerlessLimitFactor scales the per-key limits a serverless model
+	// derives from its certified numbers, for a key that does not set its
+	// own value (see policy.Policy.KeyLimits): 2 doubles them, 0.5 halves
+	// them. Zero means unset (a factor of 1). Like MaxOccupancyShare it comes
+	// from a key-level field (serverless_limit_factor), not the quota block,
+	// and it applies in either quota shape.
+	ServerlessLimitFactor float64
+
 	// PerModel, when non-nil, replaces the flat fields above. Keys are model
 	// names as they appear in request bodies. A nil map is the legacy shape;
 	// an empty non-nil map is invalid and rejected at load.

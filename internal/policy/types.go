@@ -65,6 +65,11 @@ type Policy struct {
 	// Both are valid only in per-model documents (LoadModelDocBytes).
 	Profile *ModelProfile `yaml:"profile" json:"profile,omitempty"`
 	Alias   *AliasSpec    `yaml:"alias"   json:"alias,omitempty"`
+
+	// Certified carries the model's certified limits, from which the router
+	// derives each key's serverless limits (see KeyDefaults). Valid only in a
+	// per-model document with mode: serverless; see certified.go.
+	Certified *CertifiedLimits `yaml:"certified" json:"certified,omitempty"`
 }
 
 // PolicyMode selects the admission-limit profile for a policy's replicas.

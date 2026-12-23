@@ -133,6 +133,21 @@ func bucketKey(tenantID, keyID, model string) string {
 	return k + "\x00" + model
 }
 
+// ServerlessRPMModel is the model argument of AllowRequest for the
+// serverless per-(key, model) request rate a model's certified limits set
+// (see policy.Policy.KeyLimits). The "s" segment keeps that bucket apart
+// from the per-model quota shape's own (key, model) bucket, which counts
+// the same requests against another limit: model names are printable, so
+// no model name collides with it.
+func ServerlessRPMModel(model string) string { return "s\x00" + model }
+
+// RequestPeeker is implemented by limiters that can tell whether a request
+// bucket has a request left without charging it, so a caller that checks
+// two buckets refuses on either without spending the other.
+type RequestPeeker interface {
+	RequestAvailable(tenantID, keyID, model string, requestsPerMinute int) bool
+}
+
 // tenantUsageKey names the daily counter that sums a tenant's usage over all
 // its keys and models: its usage today, and the bucket its daily budget
 // (DailyBudget.TenantTokensPerDay) is checked against.
@@ -475,6 +490,17 @@ func (l *InMemoryLimiter) AllowRequest(tenantID, keyID, model string, rpm int) (
 		remaining = 0
 	}
 	return true, remaining, nil
+}
+
+// RequestAvailable reports whether the key's RPM bucket for model has a
+// request left, charging nothing. With shared counters it reads this
+// router's view of the site bucket, so a request it allows may still be
+// refused by the AllowRequest that follows.
+func (l *InMemoryLimiter) RequestAvailable(tenantID, keyID, model string, rpm int) bool {
+	if rpm <= 0 {
+		return true
+	}
+	return l.getOrCreateRPM(bucketKey(tenantID, keyID, model), rpm).Tokens() >= 1
 }
 
 func (l *InMemoryLimiter) AllowInputTokens(b DailyBudget, n int) (bool, int, error) {

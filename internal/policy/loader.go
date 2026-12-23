@@ -140,6 +140,9 @@ func LoadBytes(data []byte) (*Policy, error) {
 	if err := Validate(&p); err != nil {
 		return nil, err
 	}
+	if err := validateCertified(&p, false); err != nil {
+		return nil, err
+	}
 	warnCapacityGate(&p)
 	return &p, nil
 }
@@ -163,6 +166,9 @@ func LoadModelDocBytes(data []byte) (*Policy, error) {
 		return nil, err
 	}
 	if err := validateSemantic(&p); err != nil {
+		return nil, err
+	}
+	if err := validateCertified(&p, true); err != nil {
 		return nil, err
 	}
 	warnCapacityGate(&p)
