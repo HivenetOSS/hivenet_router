@@ -82,12 +82,14 @@ const defaultEvictCooldown = 2 * time.Second
 const maxReconnectsPerAgent = 1
 
 type RequestProcessor struct {
-	requestQueue chan *domain.PendingRequest
-	executor     *policy.Executor
-	httpHost     *p2phttp.Host // libp2p HTTP host used to make outbound requests to agents
-	metrics      *metrics.RouterMetrics
-	counters     *metrics.UniversalCounterStore
-	sem          chan struct{} // semaphore that caps concurrent in-flight forwards
+	// maxResponseBytes caps a non-streaming agent answer (WithMaxResponseBytes).
+	maxResponseBytes int64
+	requestQueue     chan *domain.PendingRequest
+	executor         *policy.Executor
+	httpHost         *p2phttp.Host // libp2p HTTP host used to make outbound requests to agents
+	metrics          *metrics.RouterMetrics
+	counters         *metrics.UniversalCounterStore
+	sem              chan struct{} // semaphore that caps concurrent in-flight forwards
 	// providerBaseURLs overrides provider endpoints by name (see
 	// WithProviderBaseURLs); nil = the providers' public APIs.
 	providerBaseURLs map[string]string
@@ -165,6 +167,50 @@ func NewRequestProcessor(
 // Intended for tests.
 func WithPeerCloser(pc PeerCloser) ProcessorOption {
 	return func(p *RequestProcessor) { p.peers = pc }
+}
+
+// WithMaxResponseBytes caps the body of a non-streaming agent answer the
+// processor reads (see config.MaxAgentResponseBytes); 0 keeps the default.
+func WithMaxResponseBytes(n int64) ProcessorOption {
+	return func(p *RequestProcessor) {
+		if n > 0 {
+			p.maxResponseBytes = n
+		}
+	}
+}
+
+// defaultMaxResponseBytes is the cap on a non-streaming agent answer when
+// none is configured.
+const defaultMaxResponseBytes = 64 << 20
+
+// errResponseTooLarge reports an agent answer above the cap.
+var errResponseTooLarge = errors.New("agent response too large")
+
+// readAgentBody reads a non-streaming agent answer, refusing one above
+// p.maxResponseBytes (errResponseTooLarge) instead of buffering it whole.
+func (p *RequestProcessor) readAgentBody(r io.Reader) ([]byte, error) {
+	limit := p.maxResponseBytes
+	if limit <= 0 {
+		limit = defaultMaxResponseBytes
+	}
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, errResponseTooLarge
+	}
+	return b, nil
+}
+
+// tooLargeError is the client error for an agent answer above the cap.
+func (p *RequestProcessor) tooLargeError() error {
+	limit := p.maxResponseBytes
+	if limit <= 0 {
+		limit = defaultMaxResponseBytes
+	}
+	return domain.NewRouterError(domain.ErrCodeBackendError,
+		fmt.Sprintf("Agent response larger than %d bytes", limit), domain.SourceRouter)
 }
 
 // WithOnAgentRouted sets fn to be called with the model each time a request
@@ -781,12 +827,15 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		defer resp.Body.Close()
 		forwardSpan.SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
 
-		rawBytes, err := io.ReadAll(resp.Body)
+		rawBytes, err := p.readAgentBody(resp.Body)
 		if err != nil {
 			if clientGoneOf(pending) {
 				return nil, rttMs, context.Canceled
 			}
 			p.metrics.RequestFailed(region, engine, model, pending.TenantID)
+			if errors.Is(err, errResponseTooLarge) {
+				return nil, rttMs, p.tooLargeError()
+			}
 			return nil, rttMs, fmt.Errorf("failed to read agent response: %w", err)
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -916,12 +965,15 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	}
 
 	// Non-streaming: buffer and parse the full response.
-	rawBytes, err := io.ReadAll(resp.Body)
+	rawBytes, err := p.readAgentBody(resp.Body)
 	if err != nil {
 		if clientGoneOf(pending) {
 			return nil, rttMs, context.Canceled
 		}
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
+		if errors.Is(err, errResponseTooLarge) {
+			return nil, rttMs, p.tooLargeError()
+		}
 		return nil, rttMs, fmt.Errorf("failed to read agent response body: %w", err)
 	}
 	chatResp.RawBytes = rawBytes

@@ -8,6 +8,8 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"strings"
+	"unicode"
 
 	"hivenet_router/internal/auth"
 	"hivenet_router/internal/config"
@@ -153,8 +155,42 @@ func (s *AuthServer) validateMetadata(meta *pb.AgentMetadata) error {
 	if meta.ReservedFor != "" && !domain.ValidReservation(meta.ReservedFor) {
 		return fmt.Errorf("reserved_for %q must be 1-64 letters, digits, '.', '_' or '-'", meta.ReservedFor)
 	}
+	for _, f := range []struct {
+		name string
+		v    string
+		max  int
+	}{
+		{"model", meta.Model, 256}, {"version", meta.Version, 128}, {"engine", meta.Engine, 64},
+		{"region", meta.Region, 128}, {"organization", meta.Organization, 128}, {"machine", meta.Machine, 256},
+		{"llm_pretty_name", meta.LlmPrettyName, 128}, {"llm_info", meta.LlmInfo, 1024},
+		{"capability", meta.Capability, 32}, {"gpu_model", meta.GpuModel, 64},
+	} {
+		if len(f.v) > f.max {
+			return fmt.Errorf("%s is %d bytes, more than %d", f.name, len(f.v), f.max)
+		}
+		if strings.ContainsFunc(f.v, isControl) {
+			return fmt.Errorf("%s contains a control character", f.name)
+		}
+	}
+	if len(meta.Tags) > maxMetadataTags {
+		return fmt.Errorf("%d tags, more than %d", len(meta.Tags), maxMetadataTags)
+	}
+	for _, t := range meta.Tags {
+		if len(t) > 64 || strings.ContainsFunc(t, isControl) {
+			return fmt.Errorf("a tag is longer than 64 bytes or contains a control character")
+		}
+	}
 	return nil
 }
+
+// maxMetadataTags bounds the tags an agent declares.
+const maxMetadataTags = 32
+
+// maxAuthRequestBytes bounds one gRPC message (an authentication request
+// with its metadata); a real one is well under a kilobyte.
+const maxAuthRequestBytes = 64 << 10
+
+func isControl(r rune) bool { return unicode.IsControl(r) }
 
 // StartServer starts the gRPC server with TLS enabled.
 // The TLS certificate is derived from the JWT secret via DeriveGRPCCredentials,
@@ -173,6 +209,7 @@ func StartServer(port string, authServer *AuthServer, tlsCert tls.Certificate) e
 	}
 	grpcServer := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsCfg)),
+		grpc.MaxRecvMsgSize(maxAuthRequestBytes),
 		grpc.UnaryInterceptor(recoverUnary),
 	)
 	pb.RegisterAuthServiceServer(grpcServer, authServer)

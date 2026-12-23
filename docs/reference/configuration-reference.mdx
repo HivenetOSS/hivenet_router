@@ -334,6 +334,8 @@ The additional room covers reconnect overlap during restarts and fleet rollouts.
 | `--max-concurrent` | — | `50` | Maximum simultaneous router-to-agent request forwards |
 | `--request-timeout` | `HIVENET_ROUTER_REQUEST_TIMEOUT` | `10m` | Deadline for the complete router-side request operation, including the wait for room in the occupancy budget. The router sends the agent the time left, and the agent stops the backend call when it runs out, so the engine does not keep generating a response the router has already answered with `504` |
 | — | `HIVENET_ROUTER_MAX_REQUEST_BYTES` | `10485760` | Maximum request body size for `/v1/*` endpoints in bytes; `0` disables the limit |
+| `HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES` | `67108864` | Maximum body of a non-streaming agent answer, in bytes; a larger one gets `502 backend_error` |
+| — | `HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES` | `67108864` | Maximum body of a non-streaming agent answer (chat, embeddings, reranking, errors), which the router reads whole; a larger one gets `502 backend_error`. Streamed answers are not affected |
 
 ### Built-in policy
 

@@ -20,31 +20,60 @@ import (
 // Provides creation, validation, expiration, and cleanup of sessions.
 type SessionManager struct {
 	sessions map[string]*domain.Session // Map of sessionToken -> Session
+	pending  map[string]string          // agent ID -> token of its session not yet registered
 	mu       sync.RWMutex               // Protects concurrent access to sessions
 	ttl      time.Duration              // Default time-to-live for each session
 }
+
+// PendingSessionTTL is how long a session lives until the agent registers
+// with it (LinkPeerID). An agent registers right after it authenticates, so
+// an unregistered session costs memory only briefly, whatever the session TTL.
+const PendingSessionTTL = 2 * time.Minute
 
 // NewSessionManager creates a new session manager with a TTL for sessions.
 func NewSessionManager(ttl time.Duration) *SessionManager {
 	return &SessionManager{
 		sessions: make(map[string]*domain.Session),
+		pending:  make(map[string]string),
 		ttl:      ttl,
 	}
 }
 
 // CreateSession generates a new session for the given agent and metadata.
 // Returns the session token string which will be used for authentication.
+//
+// An agent has at most one session not yet registered: a new one replaces
+// it, and it expires after PendingSessionTTL until LinkPeerID binds it. So
+// authenticating again and again does not pile sessions up.
 func (m *SessionManager) CreateSession(agentID string, metadata *pb.AgentMetadata) string {
 
 	// Generate a random, 32-byte session token
 	token := generateSessionToken()
 
+	session := domain.NewSession(agentID, metadata, m.ttl)
+	if pendingEnd := session.CreatedAt.Add(PendingSessionTTL); pendingEnd.Before(session.ExpiresAt) {
+		session.ExpiresAt = pendingEnd
+	}
+
 	// Store the session in-memory
 	m.mu.Lock()
-	m.sessions[token] = domain.NewSession(agentID, metadata, m.ttl)
+	if old, ok := m.pending[agentID]; ok {
+		if prev := m.sessions[old]; prev != nil && prev.PeerID == "" {
+			delete(m.sessions, old)
+		}
+	}
+	m.sessions[token] = session
+	m.pending[agentID] = token
 	m.mu.Unlock()
 
 	return token
+}
+
+// dropPendingLocked forgets token as its agent's pending session.
+func (m *SessionManager) dropPendingLocked(token string, s *domain.Session) {
+	if s != nil && m.pending[s.AgentID] == token {
+		delete(m.pending, s.AgentID)
+	}
 }
 
 // ValidateSession checks whether a session token is valid and not expired.
@@ -61,6 +90,7 @@ func (m *SessionManager) ValidateSession(token string) (*domain.Session, bool) {
 		return nil, false
 	}
 	if session.IsExpired() {
+		m.dropPendingLocked(token, session)
 		delete(m.sessions, token)
 		return nil, false
 	}
@@ -87,6 +117,11 @@ func (m *SessionManager) LinkPeerID(token string, id peer.ID) bool {
 	if session.PeerID != "" && session.PeerID != id {
 		return false
 	}
+	if session.PeerID == "" {
+		// Registered: the session now lives its full TTL.
+		session.ExpiresAt = session.CreatedAt.Add(m.ttl)
+		m.dropPendingLocked(token, session)
+	}
 	session.PeerID = id
 	return true
 }
@@ -95,6 +130,7 @@ func (m *SessionManager) LinkPeerID(token string, id peer.ID) bool {
 func (m *SessionManager) DeleteSession(token string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.dropPendingLocked(token, m.sessions[token])
 	delete(m.sessions, token)
 }
 
@@ -106,6 +142,7 @@ func (m *SessionManager) CleanupExpired() int {
 	count := 0
 	for token, session := range m.sessions {
 		if session.IsExpired() {
+			m.dropPendingLocked(token, session)
 			delete(m.sessions, token)
 			count++
 		}

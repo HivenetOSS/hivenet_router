@@ -5,7 +5,9 @@ package router
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -122,5 +124,74 @@ func TestReportedRouters_NeedTwoPools(t *testing.T) {
 	add("orgB", fake) // a second pool reports it: it counts again
 	if got := r.reportedRouters(); !slices.Contains(got, fake) {
 		t.Errorf("a router reported by two pools is missing: %v", got)
+	}
+}
+
+// countingBody yields n bytes of 'a' and counts what was read.
+type countingBody struct{ left, read int64 }
+
+func (c *countingBody) Read(p []byte) (int, error) {
+	if c.left == 0 {
+		return 0, io.EOF
+	}
+	n := min(int64(len(p)), c.left)
+	for i := int64(0); i < n; i++ {
+		p[i] = 'a'
+	}
+	c.left -= n
+	c.read += n
+	return int(n), nil
+}
+
+// The three agent control messages are read before the session check, so
+// their size is bounded for any peer.
+func TestAgentControlBodiesBounded(t *testing.T) {
+	r := &Router{sessionManager: auth.NewSessionManager(time.Hour), agents: NewAgentRegistry()}
+	for name, h := range map[string]http.HandlerFunc{
+		"/register": r.handleAgentRegister, "/heartbeat": r.handleAgentHeartbeat, "/routing-signals": r.handleRoutingSignals,
+	} {
+		body := &countingBody{left: 64 << 20}
+		in := io.MultiReader(strings.NewReader(`{"session_token":"`), body, strings.NewReader(`"}`))
+		rec := httptest.NewRecorder()
+		h(rec, httptest.NewRequest(http.MethodPost, name, in))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", name, rec.Code)
+		}
+		if body.read > 2*maxAgentControlBody {
+			t.Errorf("%s: read %d bytes of a 64 MiB body, want at most about %d", name, body.read, maxAgentControlBody)
+		}
+	}
+}
+
+func TestValidAgentID(t *testing.T) {
+	for _, v := range []string{"", "acme-0", "dep_1.2:3"} {
+		if !validAgentID(v) {
+			t.Errorf("%q refused", v)
+		}
+	}
+	for _, v := range []string{strings.Repeat("x", maxAgentIDLen+1), "a b", "a\nb"} {
+		if validAgentID(v) {
+			t.Errorf("%q accepted", v)
+		}
+	}
+}
+
+// A non-streaming agent answer above the cap is refused, not buffered.
+func TestReadAgentBodyCapped(t *testing.T) {
+	p := &RequestProcessor{}
+	WithMaxResponseBytes(1024)(p)
+	if b, err := p.readAgentBody(strings.NewReader(strings.Repeat("a", 1024))); err != nil || len(b) != 1024 {
+		t.Fatalf("1024 bytes at a 1024 cap: %d, %v", len(b), err)
+	}
+	body := &countingBody{left: 1 << 30}
+	if _, err := p.readAgentBody(body); err != errResponseTooLarge {
+		t.Fatalf("1 GiB answer: err %v, want errResponseTooLarge", err)
+	}
+	if body.read > 2048 {
+		t.Fatalf("read %d bytes of a 1 GiB answer at a 1024 cap", body.read)
+	}
+	var re *domain.RouterError
+	if err := p.tooLargeError(); !errors.As(err, &re) || re.Code != domain.ErrCodeBackendError {
+		t.Fatalf("too-large error %v, want backend_error (502)", err)
 	}
 }

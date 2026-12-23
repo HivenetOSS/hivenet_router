@@ -81,6 +81,30 @@ type agentRegistrationPayload struct {
 	EngineVersion string `json:"engine_version,omitempty"`
 }
 
+// maxAgentControlBody bounds the body of /register, /heartbeat and
+// /routing-signals. They are read before the session is checked, so the
+// bound applies to any peer that reaches the libp2p port; a real one is a
+// few kilobytes.
+const maxAgentControlBody = 1 << 20
+
+// maxAgentIDLen bounds the deployment and replica IDs an agent registers
+// with: they label metrics, logs and registration events.
+const maxAgentIDLen = 128
+
+// validAgentID reports whether an agent-supplied deployment or replica ID is
+// empty or at most maxAgentIDLen printable ASCII characters.
+func validAgentID(v string) bool {
+	if len(v) > maxAgentIDLen {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x21 || v[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 // boundedEngineVersion keeps an agent-reported engine version to what can
 // name a release or build: at most 64 printable ASCII characters, else
 // unknown ("").
@@ -772,6 +796,7 @@ func (r *Router) Start() error {
 	// Create request processor now that httpHost is ready
 	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
+		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes),
 		WithOnAgentRouted(func(model string) {
 			if r.demandFeed != nil {
 				r.demandFeed.MarkRouted(model)
@@ -836,11 +861,17 @@ func (r *Router) Start() error {
 	go r.startHTTPServer()
 
 	go func() {
-		t := time.NewTicker(5 * time.Minute)
+		// Every minute: unregistered sessions expire after
+		// auth.PendingSessionTTL and should not wait long to be freed.
+		t := time.NewTicker(time.Minute)
 		defer t.Stop()
-		for range t.C {
+		for tick := 1; ; tick++ {
+			<-t.C
 			if n := r.sessionManager.CleanupExpired(); n > 0 {
 				log.Infof("Session GC: removed %d expired sessions", n)
+			}
+			if tick%5 != 0 {
+				continue
 			}
 			if n := r.sweepLimiterState(); n > 0 {
 				log.Infof("Limiter GC: removed %d idle rate/occupancy entries", n)
@@ -1886,7 +1917,7 @@ func (r *Router) GetRoutingTable() []api.AgentView {
 // The path seen here is already stripped of the protocol prefix by SetHTTPHandler.
 func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	var payload agentRegistrationPayload
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxAgentControlBody)).Decode(&payload); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -1910,6 +1941,10 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	if payload.PeerID != "" && payload.PeerID != peerID.String() {
 		log.Warnf("handleAgentRegister: body peer_id %.16s does not match the connection peer %s", payload.PeerID, shortID(peerID))
 		http.Error(w, "peer ID does not match the connection", http.StatusForbidden)
+		return
+	}
+	if !validAgentID(payload.DeploymentID) || !validAgentID(payload.ReplicaID) {
+		http.Error(w, fmt.Sprintf("deployment_id and replica_id must be at most %d printable ASCII characters", maxAgentIDLen), http.StatusBadRequest)
 		return
 	}
 
@@ -2027,7 +2062,7 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 // handleAgentHeartbeat updates LastSeen for the agent identified by session token.
 func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) {
 	payload := agentHeartbeatPayload{BackendHealthy: true} // absent field defaults healthy; see agent.go heartbeatPayload
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxAgentControlBody)).Decode(&payload); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -2284,7 +2319,7 @@ func (r *Router) peerConnected(id peer.ID) bool {
 // can still push metrics will not inadvertently reset its unhealthy timer.
 func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) {
 	var payload agentRoutingSignalPayload
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxAgentControlBody)).Decode(&payload); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
