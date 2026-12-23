@@ -176,8 +176,12 @@ type Router struct {
 	grpcTLSCert    tls.Certificate
 	// adminCerts serves HTTPS on the admin listener (nil = no admin TLS).
 	adminCerts *api.CertReloader
-	agents     *AgentRegistry
-	executor   *policy.Executor
+	// httpCerts serves HTTPS on the HTTP API port (nil = plain HTTP).
+	httpCerts *api.CertReloader
+	// onFatal is called when a listener stops while the router runs (SetOnFatal).
+	onFatal  func(error)
+	agents   *AgentRegistry
+	executor *policy.Executor
 	// prefixIndex is the prefix memory of prefix-aware routing (memo, board,
 	// pending notes), fed by the agents through /prefix-state.
 	prefixIndex *prefixindex.Index
@@ -423,6 +427,13 @@ func New(cfg *config.Config) (*Router, error) {
 	if err != nil {
 		return nil, err
 	}
+	httpCerts, err := loadHTTPCerts(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if w := HTTPKeyFileWarning(cfg); w != "" {
+		log.Warn(w)
+	}
 	for _, w := range IsolationWarnings(cfg) {
 		log.Warn(w)
 	}
@@ -497,6 +508,11 @@ func New(cfg *config.Config) (*Router, error) {
 	routerMetrics.Register(boundedlog.NewCollector())
 	if adminCerts != nil {
 		routerMetrics.RegisterAdminTLSCertExpiry(adminCerts.NotAfter)
+		routerMetrics.RegisterTLSCertReloadFailures("admin", adminCerts.Failures)
+	}
+	if httpCerts != nil {
+		routerMetrics.RegisterHTTPTLSCertExpiry(httpCerts.NotAfter)
+		routerMetrics.RegisterTLSCertReloadFailures("http", httpCerts.Failures)
 	}
 	counters := metrics.NewUniversalCounterStore(store, routerMetrics)
 	hardwareStore := metrics.NewHardwareStore(store, routerMetrics)
@@ -631,6 +647,7 @@ func New(cfg *config.Config) (*Router, error) {
 		jwtValidator:         jwtValidator,
 		grpcTLSCert:          tlsCert,
 		adminCerts:           adminCerts,
+		httpCerts:            httpCerts,
 		agents:               agents,
 		executor:             executor,
 		prefixIndex:          prefixIx,
@@ -1124,8 +1141,17 @@ func (r *Router) ShutdownHTTP(ctx context.Context) {
 func (r *Router) serveHTTP(server *api.Server) {
 	if err := server.Start(); err != nil {
 		log.Errorf("HTTP server error: %v", err)
+		// A router without its HTTP or admin API serves nobody and nothing
+		// brings the listener back: end the process, its supervisor restarts it.
+		if r.onFatal != nil {
+			r.onFatal(err)
+		}
 	}
 }
+
+// SetOnFatal sets what runs when the HTTP API or the admin listener stops
+// while the router runs. Call it before Start.
+func (r *Router) SetOnFatal(fn func(error)) { r.onFatal = fn }
 
 // newHTTPServer builds the Gin HTTP API server, with its admin listener when
 // --admin-addr is set.
@@ -1205,6 +1231,12 @@ func (r *Router) newHTTPServer() *api.Server {
 	if r.cfg.AdminAddr != "" {
 		server.SetAdminListener(r.cfg.AdminAddr, r.adminCerts)
 	}
+	if r.httpCerts != nil {
+		server.SetHTTPTLS(r.httpCerts)
+	}
+	// Probes reach /health and /ready on the metrics port too, in plain
+	// HTTP, so the HTTP API port need not be open to them.
+	r.metrics.SetHealthHandler(server.HealthHandler())
 	return server
 }
 

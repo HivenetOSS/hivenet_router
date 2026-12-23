@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,11 +22,16 @@ import (
 const CertReloadInterval = time.Minute
 
 // CertReloader serves a TLS certificate from a PEM certificate and key file
-// and picks up a renewed pair without a restart. A pair that fails to load,
-// has expired, or was issued before the certificate in use is logged at every
-// read until it is replaced, and the certificate in use is kept.
+// and picks up a changed pair without a restart. The files are the source of
+// truth: any pair that loads and is valid now replaces the one in use, an
+// older one put back included, so running and restarted routers serve the
+// same certificate. A pair that fails to load, has expired or is not valid
+// yet is logged and counted at every read until it is replaced, and the
+// certificate in use is kept.
 type CertReloader struct {
 	certFile, keyFile string
+	label             string // "admin", "HTTP API" or "gRPC", in errors and logs
+	failures          atomic.Uint64
 
 	mu       sync.RWMutex
 	cert     *tls.Certificate
@@ -38,7 +44,13 @@ type CertReloader struct {
 // pair is an error, so a router started with a broken certificate refuses to
 // start.
 func NewCertReloader(certFile, keyFile string) (*CertReloader, error) {
-	r := &CertReloader{certFile: certFile, keyFile: keyFile}
+	return NewLabeledCertReloader("admin", certFile, keyFile)
+}
+
+// NewLabeledCertReloader is NewCertReloader for another listener: label
+// names it in errors and logs.
+func NewLabeledCertReloader(label, certFile, keyFile string) (*CertReloader, error) {
+	r := &CertReloader{certFile: certFile, keyFile: keyFile, label: label}
 	if _, err := r.Reload(); err != nil {
 		return nil, err
 	}
@@ -77,30 +89,30 @@ func (r *CertReloader) unchanged(certPEM, keyPEM []byte) bool {
 // Reload re-reads both files and swaps the certificate when they changed.
 // It reports whether a new certificate was loaded. On error the certificate
 // in use (if any) is kept: a pair that does not load, one that has expired,
-// and one issued before the certificate in use (an older certificate put back
-// by mistake) are refused. The issue date decides, not the expiry: a rotation
-// to a shorter-lived certificate must be picked up.
+// and one that is not valid yet are refused. Nothing else is: a certificate
+// issued before the one in use (a rollback, an issuer that backdates) is
+// taken, as a restart would take it.
 func (r *CertReloader) Reload() (bool, error) {
 	certPEM, keyPEM, cert, err := r.readPair()
 	if err != nil {
-		return false, fmt.Errorf("admin TLS certificate %s and key %s: %w", r.certFile, r.keyFile, err)
+		return false, fmt.Errorf("%s TLS certificate %s and key %s: %w", r.label, r.certFile, r.keyFile, err)
 	}
 	if cert.Certificate == nil {
 		return false, nil // unchanged
 	}
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {
-		return false, fmt.Errorf("admin TLS certificate %s: %w", r.certFile, err)
+		return false, fmt.Errorf("%s TLS certificate %s: %w", r.label, r.certFile, err)
 	}
 	cert.Leaf = leaf
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !now.Before(leaf.NotAfter) {
-		return false, fmt.Errorf("admin TLS certificate %s: expired at %s", r.certFile, leaf.NotAfter.UTC().Format(time.RFC3339))
+		return false, fmt.Errorf("%s TLS certificate %s: expired at %s", r.label, r.certFile, leaf.NotAfter.UTC().Format(time.RFC3339))
 	}
-	if r.cert != nil && leaf.NotBefore.Before(r.cert.Leaf.NotBefore) {
-		return false, fmt.Errorf("admin TLS certificate %s: issued at %s, before the certificate in use (%s)", r.certFile, leaf.NotBefore.UTC().Format(time.RFC3339), r.cert.Leaf.NotBefore.UTC().Format(time.RFC3339))
+	if now.Before(leaf.NotBefore) {
+		return false, fmt.Errorf("%s TLS certificate %s: not valid before %s", r.label, r.certFile, leaf.NotBefore.UTC().Format(time.RFC3339))
 	}
 	r.cert, r.certPEM, r.keyPEM, r.notAfter = &cert, certPEM, keyPEM, leaf.NotAfter
 	return true, nil
@@ -120,8 +132,11 @@ func (r *CertReloader) NotAfter() time.Time {
 	return r.notAfter
 }
 
-// Run re-reads the files every interval until stop is closed, logging a
-// renewal and every failed reload (the certificate in use stays).
+// Failures counts the reads that did not give a usable certificate, and the
+// reads that found the certificate in use expired with nothing to replace it.
+func (r *CertReloader) Failures() uint64 { return r.failures.Load() }
+
+// Run re-reads the files every interval until stop is closed (see ReloadAndLog).
 func (r *CertReloader) Run(interval time.Duration, stop <-chan struct{}) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
@@ -130,14 +145,28 @@ func (r *CertReloader) Run(interval time.Duration, stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			changed, err := r.Reload()
-			switch {
-			case err != nil:
-				log.Warnf("%v; keeping the certificate in use (expires %s)", err, r.NotAfter().UTC().Format(time.RFC3339))
-			case changed:
-				log.Infof("admin TLS certificate reloaded from %s (expires %s)", r.certFile, r.NotAfter().UTC().Format(time.RFC3339))
-			}
+			r.ReloadAndLog()
 		}
+	}
+}
+
+// ReloadAndLog is Reload, logging a renewal or a failed reload (the
+// certificate in use stays), and, at every call, a certificate in use that
+// has expired: clients that verify it are refused until the files change.
+func (r *CertReloader) ReloadAndLog() {
+	changed, err := r.Reload()
+	switch {
+	case err != nil:
+		r.failures.Add(1)
+		log.Warnf("%v; keeping the certificate in use (expires %s)", err, r.NotAfter().UTC().Format(time.RFC3339))
+	case changed:
+		log.Infof("%s TLS certificate reloaded from %s (expires %s)", r.label, r.certFile, r.NotAfter().UTC().Format(time.RFC3339))
+	}
+	if na := r.NotAfter(); !changed && !time.Now().Before(na) {
+		if err == nil {
+			r.failures.Add(1)
+		}
+		log.Errorf("%s TLS certificate %s expired at %s and is still served: clients that verify it are refused; replace the files", r.label, r.certFile, na.UTC().Format(time.RFC3339))
 	}
 }
 

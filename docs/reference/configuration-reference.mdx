@@ -242,6 +242,8 @@ tags:
 | `--admin-addr` | `HIVENET_ROUTER_ADMIN_ADDR` | Empty | Serve `/admin/*` on its own listener at this address, and no longer on `--http-port`; empty keeps it on `--http-port` |
 | `--admin-tls-cert-file` | `HIVENET_ROUTER_ADMIN_TLS_CERT_FILE` | — | PEM certificate for HTTPS on `--admin-addr`, with `--admin-tls-key-file`; re-read every minute |
 | `--admin-tls-key-file` | `HIVENET_ROUTER_ADMIN_TLS_KEY_FILE` | — | PEM private key for HTTPS on `--admin-addr`, with `--admin-tls-cert-file` |
+| `--http-tls-cert-file` | `HIVENET_ROUTER_HTTP_TLS_CERT_FILE` | — | PEM certificate for HTTPS on `--http-port`, with `--http-tls-key-file`; re-read every minute. See [HTTPS on the HTTP API port](#https-on-the-http-api-port) |
+| `--http-tls-key-file` | `HIVENET_ROUTER_HTTP_TLS_KEY_FILE` | — | PEM private key for HTTPS on `--http-port`, with `--http-tls-cert-file` |
 | `--grpc-port` | `HIVENET_ROUTER_GRPC_PORT` | `:50051` | Agent-authentication gRPC listen address |
 | `--metrics-port` | `HIVENET_ROUTER_METRICS_PORT` | `:2112` | Prometheus metrics listen address (`:port` for every interface, or `host:port`) |
 | `--metrics-bearer-token-file` | `HIVENET_ROUTER_METRICS_BEARER_TOKEN` | — | Bearer token `/metrics` requires; empty leaves it open |
@@ -273,19 +275,23 @@ With `--admin-addr`, the administration API moves to its own listener:
 
 Both ports are bound before the router starts serving: when either cannot be bound (an address in use, a port already taken by the other) the router logs the error and exits with a non-zero status, and nothing else is left running.
 
-The admin listener closes a connection that has not sent its request headers (and, with TLS, finished its handshake) within 10 seconds, and an idle keep-alive connection after 120 seconds. It sets no read or write timeout, so `/admin/registration-stream` stays open. The HTTP API port applies the same 10-second limit to request headers.
+The admin listener closes a connection that has not sent its request headers (and, with TLS, finished its handshake) within 10 seconds, and an idle keep-alive connection after 120 seconds. It sets no read or write timeout, so `/admin/registration-stream` stays open. The HTTP API port applies the same 10-second limit to request headers, and closes an idle keep-alive connection after 180 seconds (longer than the usual proxy's idle timeout, so the proxy closes first). The admin listener serves at most 256 connections at once.
 
-If the admin listener stops while the router is running, [`/ready`](/use-the-api/admin-endpoints) answers `503` with the reason `admin API unavailable`, so a load balancer takes the router out: it would no longer receive key pushes and revocations.
+On both listeners a request's line and headers are limited to 64 KiB, and a request that is refused before its body is read (no key, an unknown path, a body over the limit) is answered once the rest of the body has arrived or after one second, and its connection is then closed: a client that declares a body and never sends it cannot hold a connection. A body that a handler reads has no time limit, and neither has a streamed response. With TLS the admin listener also speaks HTTP/2.
 
-To probe the admin listener, call `GET /admin/health` on it with the admin key, or use a TCP check on the port: it answers no unauthenticated path.
+If the admin listener stops while the router is running, the router would no longer receive key pushes and revocations, and nothing would bring the listener back. [`/ready`](/use-the-api/admin-endpoints) answers `503` with the reason `admin API unavailable`, and the router then shuts down with a non-zero exit status, so that its supervisor (the kubelet, systemd) restarts it.
+
+To probe the admin listener, call `GET /admin/health` on it with the admin key: it answers no unauthenticated path. A TCP check on the port also works; with TLS each one ends a handshake early, which the router logs at debug level only.
 
 With `--admin-tls-cert-file` and `--admin-tls-key-file` the admin listener serves **HTTPS** (TLS 1.2 minimum; plain HTTP is refused), so the admin key never crosses the network in clear when a service calls the router directly, without a TLS-terminating proxy in between.
 
 - The router re-reads both files every minute and switches to a renewed certificate without a restart, which suits short-lived certificates such as those cert-manager writes into a Kubernetes Secret volume.
-- A pair that fails to load at a later read (a key that does not match, a corrupt file), has expired, or was issued before the certificate in use (an older certificate put back) is logged at every read until it is replaced, and the certificate in use is kept. A certificate issued later is picked up even when it expires sooner, for example when moving to a shorter-lived one. A certificate and key that do not match are read a second time first, so a renewal caught between its two writes is not reported.
+- The files are the source of truth: any pair that loads and is valid now replaces the certificate in use, also one issued earlier (a rollback to the previous certificate, an issuer that backdates), so a running router and a restarted one serve the same certificate.
+- A pair that fails to load at a later read (a key that does not match, a corrupt file), has expired, or is not valid yet is logged at every read until it is replaced, and the certificate in use is kept. A certificate and key that do not match are read a second time first, so a renewal caught between its two writes is not reported.
+- When the certificate in use expires and no valid pair replaces it, the router keeps serving it, stays ready, and logs an error at every read: callers that verify it are refused until the files change.
 - At startup a pair that does not load, or has expired, refuses the start.
-- The router logs a warning, and starts, when the key file is readable by its group or by others: give it mode `0400` or `0600` (for a Kubernetes Secret volume, `defaultMode: 0400`).
-- The expiry of the certificate in use is exported as [`hivenet_admin_tls_cert_expiry_timestamp_seconds`](/observability/prometheus-metrics#admin-listener-certificate): alert on it to catch a renewal that is not picked up.
+- The router logs a warning, and starts, when the key file is readable by every user: give it mode `0400`, `0600` or `0440` (for a Kubernetes Secret volume, `defaultMode: 0400`; with `fsGroup`, which a pod that does not run as root needs, the kubelet makes it `0440`, which is accepted).
+- The expiry of the certificate in use is exported as [`hivenet_admin_tls_cert_expiry_timestamp_seconds`](/observability/prometheus-metrics#admin-listener-certificate), and the reads that gave no usable certificate as `hivenet_tls_cert_reload_failures_total{listener="admin"}`: alert on both to catch a renewal that is not picked up.
 
 The router refuses to start when only one of the two files is set, when they are set without `--admin-addr`, or when `--admin-addr` is the HTTP API port. Two addresses clash when they have the same port (other than `0`) and their hosts overlap: an all-interfaces host (empty, `0.0.0.0`, `::`) on either side, two loopback hosts (`localhost`, `127.0.0.1`, `::1`), or the same address.
 
@@ -298,6 +304,20 @@ hivenet-router \
 ```
 
 A router started with `--multi-tenant` logs a warning when the admin API is served without TLS on an address that is not loopback (the HTTP API port, or an admin listener without a certificate): one admin key reaches every tenant's keys.
+
+### HTTPS on the HTTP API port
+
+With `--http-tls-cert-file` and `--http-tls-key-file` the HTTP API port (`--http-port`) serves **HTTPS** (TLS 1.2 minimum, HTTP/1.1; plain HTTP is refused), so API keys and prompts do not cross the network in clear between a TLS-terminating proxy and the router. Point the proxy at the router over HTTPS and have it verify the certificate. The certificate is read, re-read and checked exactly like the admin listener's above; its expiry is exported as `hivenet_http_tls_cert_expiry_timestamp_seconds` and its failed reads as `hivenet_tls_cert_reload_failures_total{listener="http"}`. The two flags go together and do not need `--admin-addr`.
+
+`GET /health` and `GET /ready` are also served on the metrics port (`--metrics-port`), in plain HTTP and without the metrics token, with the same answers as on the HTTP API port. Point liveness and readiness probes there: they then need no certificate, and the HTTP API port has to be reachable by the proxy only.
+
+```bash
+hivenet-router \
+  --http-port :8080 \
+  --http-tls-cert-file /etc/hivenet-router/http-tls/tls.crt \
+  --http-tls-key-file /etc/hivenet-router/http-tls/tls.key \
+  --metrics-port :2112
+```
 
 ### Metrics
 

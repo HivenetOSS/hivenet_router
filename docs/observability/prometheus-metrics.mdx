@@ -633,6 +633,22 @@ Alert well before expiry:
   labels: {severity: warning}
 ```
 
+With HTTPS on the HTTP API port (`--http-tls-cert-file`) the same gauge exists as `hivenet_http_tls_cert_expiry_timestamp_seconds`.
+
+```promql
+hivenet_tls_cert_reload_failures_total{listener}
+```
+
+Reads of a listener's certificate files (`listener` is `admin` or `http`) that gave no usable certificate (a pair that does not load, has expired or is not valid yet), plus the reads that found the certificate in use expired. The router keeps the certificate in use meanwhile, so a value that grows means a listener is serving an old or expired certificate:
+
+```yaml
+- alert: HivenetTLSCertReloadFailing
+  expr: increase(hivenet_tls_cert_reload_failures_total[10m]) > 0
+  labels: {severity: warning}
+```
+
+`http_server_request_duration_seconds` and `http_server_active_requests` label a request with its HTTP method when it is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`, and with `OTHER` for anything else.
+
 ## Dynamic key pushes
 
 ```promql

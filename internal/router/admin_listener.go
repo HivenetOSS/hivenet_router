@@ -18,12 +18,15 @@ import (
 // and key come together and need --admin-addr, and --admin-addr is not the
 // HTTP API port.
 func ValidateAdminListener(cfg *config.Config) error {
+	if (cfg.HTTPTLSCertFile == "") != (cfg.HTTPTLSKeyFile == "") {
+		return fmt.Errorf("--http-tls-cert-file and --http-tls-key-file (HIVENET_ROUTER_HTTP_TLS_CERT_FILE, HIVENET_ROUTER_HTTP_TLS_KEY_FILE) go together: set both or neither")
+	}
 	if (cfg.AdminTLSCertFile == "") != (cfg.AdminTLSKeyFile == "") {
 		return fmt.Errorf("--admin-tls-cert-file and --admin-tls-key-file (HIVENET_ROUTER_ADMIN_TLS_CERT_FILE, HIVENET_ROUTER_ADMIN_TLS_KEY_FILE) go together: set both or neither")
 	}
 	if cfg.AdminAddr == "" {
 		if cfg.AdminTLSCertFile != "" {
-			return fmt.Errorf("--admin-tls-cert-file needs --admin-addr (HIVENET_ROUTER_ADMIN_ADDR): TLS applies to the admin listener only")
+			return fmt.Errorf("--admin-tls-cert-file needs --admin-addr (HIVENET_ROUTER_ADMIN_ADDR); for HTTPS on the HTTP API port use --http-tls-cert-file")
 		}
 		return nil
 	}
@@ -80,6 +83,15 @@ func loadAdminCerts(cfg *config.Config) (*api.CertReloader, error) {
 	return api.NewCertReloader(cfg.AdminTLSCertFile, cfg.AdminTLSKeyFile)
 }
 
+// loadHTTPCerts loads the HTTP API port's certificate, nil without TLS. A
+// certificate that does not load refuses the start.
+func loadHTTPCerts(cfg *config.Config) (*api.CertReloader, error) {
+	if cfg.HTTPTLSCertFile == "" {
+		return nil, nil
+	}
+	return api.NewLabeledCertReloader("HTTP API", cfg.HTTPTLSCertFile, cfg.HTTPTLSKeyFile)
+}
+
 // adminTLSWarning is what a multi-tenant router logs when the admin token
 // (which reaches every tenant's keys) can cross the network in clear: the
 // admin API served without TLS (on the HTTP API port, or on an admin listener
@@ -89,7 +101,7 @@ func adminTLSWarning(cfg *config.Config) string {
 		return ""
 	}
 	if cfg.AdminAddr == "" {
-		if isLoopbackAddr(cfg.HTTPPort) {
+		if isLoopbackAddr(cfg.HTTPPort) || cfg.HTTPTLSCertFile != "" {
 			return ""
 		}
 		return fmt.Sprintf("--multi-tenant with the admin API on the HTTP API port %s without TLS: the admin token, which reaches every tenant's keys, crosses the network in clear; set --admin-addr with --admin-tls-cert-file and --admin-tls-key-file", cfg.HTTPPort)
@@ -101,17 +113,29 @@ func adminTLSWarning(cfg *config.Config) string {
 }
 
 // AdminKeyFileWarning is what the router logs, without refusing to start,
-// when the admin TLS private key file is readable by its group or by others
-// (a Kubernetes Secret volume's default mode, 0644, is): anyone who can read
-// it can impersonate the admin listener. Empty when the mode is owner-only,
-// without TLS, or when the file cannot be read (loading it reports that).
+// when the admin TLS private key file is readable by others (a Kubernetes
+// Secret volume's default mode, 0644, is): anyone who can read it can
+// impersonate the admin listener. Group read is accepted: a pod that does
+// not run as root reads a Secret volume through fsGroup, and the kubelet then
+// adds group read (0440) whatever defaultMode says. Empty when others cannot
+// read it, without TLS, or when the file cannot be read (loading it reports
+// that).
 func AdminKeyFileWarning(cfg *config.Config) string {
-	if cfg.AdminTLSKeyFile == "" {
+	return keyFileWarning("--admin-tls-key-file", cfg.AdminTLSKeyFile)
+}
+
+// HTTPKeyFileWarning is AdminKeyFileWarning for --http-tls-key-file.
+func HTTPKeyFileWarning(cfg *config.Config) string {
+	return keyFileWarning("--http-tls-key-file", cfg.HTTPTLSKeyFile)
+}
+
+func keyFileWarning(flag, file string) string {
+	if file == "" {
 		return ""
 	}
-	fi, err := os.Stat(cfg.AdminTLSKeyFile)
-	if err != nil || fi.Mode().Perm()&0o044 == 0 {
+	fi, err := os.Stat(file)
+	if err != nil || fi.Mode().Perm()&0o004 == 0 {
 		return ""
 	}
-	return fmt.Sprintf("--admin-tls-key-file %s is readable by its group or others (mode %04o): make it readable by the router's user only (0400 or 0600; for a Kubernetes Secret volume, defaultMode 0400)", cfg.AdminTLSKeyFile, fi.Mode().Perm())
+	return fmt.Sprintf("%s %s is readable by every user (mode %04o): make it readable by the router's user or group only (0400, 0600 or 0440; for a Kubernetes Secret volume, defaultMode 0400, which fsGroup turns into 0440)", flag, file, fi.Mode().Perm())
 }

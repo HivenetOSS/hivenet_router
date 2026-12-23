@@ -94,9 +94,10 @@ func TestAdminListener_MultiTenantWarnsWithoutTLS(t *testing.T) {
 	}
 }
 
-// TestAdminKeyFileWarning: a TLS key file readable by its group or others is
-// warned about (the router still starts); an owner-only key, no TLS, or a
-// file that cannot be read (loading it reports that) is not.
+// TestAdminKeyFileWarning: a TLS key file readable by every user is warned
+// about (the router still starts); an owner-only key, one readable by its
+// group (what a Secret volume with fsGroup gives a non-root pod), no TLS, or
+// a file that cannot be read (loading it reports that) is not.
 func TestAdminKeyFileWarning(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "tls.key")
@@ -108,7 +109,7 @@ func TestAdminKeyFileWarning(t *testing.T) {
 		t.Errorf("without TLS: %q", w)
 	}
 	cfg.AdminAddr, cfg.AdminTLSCertFile, cfg.AdminTLSKeyFile = ":8443", filepath.Join(dir, "tls.crt"), key
-	for mode, warns := range map[os.FileMode]bool{0o600: false, 0o400: false, 0o640: true, 0o644: true, 0o604: true} {
+	for mode, warns := range map[os.FileMode]bool{0o600: false, 0o400: false, 0o440: false, 0o640: false, 0o644: true, 0o604: true} {
 		if err := os.Chmod(key, mode); err != nil {
 			t.Fatal(err)
 		}

@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -95,6 +96,8 @@ func main() {
 	adminAddr := flag.String("admin-addr", cfg.AdminAddr, "Serve the admin API (/admin/*) on its own listener at this address (e.g. \":8443\"), and no longer on --http-port; empty = /admin/* on --http-port (env: HIVENET_ROUTER_ADMIN_ADDR)")
 	adminTLSCertFile := flag.String("admin-tls-cert-file", cfg.AdminTLSCertFile, "PEM certificate for HTTPS on --admin-addr, with --admin-tls-key-file; re-read every minute, so a renewed certificate needs no restart (env: HIVENET_ROUTER_ADMIN_TLS_CERT_FILE)")
 	adminTLSKeyFile := flag.String("admin-tls-key-file", cfg.AdminTLSKeyFile, "PEM private key for HTTPS on --admin-addr, with --admin-tls-cert-file (env: HIVENET_ROUTER_ADMIN_TLS_KEY_FILE)")
+	httpTLSCertFile := flag.String("http-tls-cert-file", cfg.HTTPTLSCertFile, "PEM certificate for HTTPS on --http-port, with --http-tls-key-file; re-read every minute, so a renewed certificate needs no restart. /health and /ready are also served on --metrics-port, in plain HTTP, for probes (env: HIVENET_ROUTER_HTTP_TLS_CERT_FILE)")
+	httpTLSKeyFile := flag.String("http-tls-key-file", cfg.HTTPTLSKeyFile, "PEM private key for HTTPS on --http-port, with --http-tls-cert-file (env: HIVENET_ROUTER_HTTP_TLS_KEY_FILE)")
 	metricsBearerTokenFile := flag.String("metrics-bearer-token-file", "", "Path to file containing a bearer token that /metrics requires (env: HIVENET_ROUTER_METRICS_BEARER_TOKEN); the series name every tenant and key")
 	maxConcurrentForwards := flag.Int("max-concurrent", cfg.MaxConcurrentForwards, "Max concurrent in-flight request forwards to agents")
 	policyFile := flag.String("policy-file", cfg.PolicyFile, "Path to routing policy YAML file (optional; omit to use built-in default)")
@@ -175,6 +178,8 @@ func main() {
 	cfg.AdminAddr = strings.TrimSpace(*adminAddr)
 	cfg.AdminTLSCertFile = strings.TrimSpace(*adminTLSCertFile)
 	cfg.AdminTLSKeyFile = strings.TrimSpace(*adminTLSKeyFile)
+	cfg.HTTPTLSCertFile = strings.TrimSpace(*httpTLSCertFile)
+	cfg.HTTPTLSKeyFile = strings.TrimSpace(*httpTLSKeyFile)
 	cfg.MaxConcurrentForwards = *maxConcurrentForwards
 	cfg.PolicyFile = *policyFile
 	cfg.PolicyModelDir = *policyModelDir
@@ -350,7 +355,11 @@ func main() {
 	log.Info("Hivenet Router")
 	log.Info("=================")
 	log.Info("Network:")
-	log.Infof("  HTTP API:            %s", cfg.HTTPPort)
+	if cfg.HTTPTLSCertFile != "" {
+		log.Infof("  HTTP API:            %s (HTTPS)", cfg.HTTPPort)
+	} else {
+		log.Infof("  HTTP API:            %s", cfg.HTTPPort)
+	}
 	switch {
 	case cfg.AdminAddr == "":
 		log.Infof("  Admin API:           %s (on the HTTP API port)", cfg.HTTPPort)
@@ -485,6 +494,17 @@ func main() {
 	// On SIGINT (Ctrl+C) or SIGTERM (kill), close the router cleanly:
 	// this shuts down the libp2p host (disconnecting all agents) and releases storage resources.
 	sigChan := make(chan os.Signal, 1)
+	// A listener that stops while the router runs (see api.Server.ServeAdmin)
+	// ends the process through the same shutdown as a signal, with a
+	// non-zero status, so that its supervisor restarts it.
+	var listenerFailed atomic.Bool
+	r.SetOnFatal(func(error) {
+		listenerFailed.Store(true)
+		select {
+		case sigChan <- syscall.SIGTERM:
+		default:
+		}
+	})
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
@@ -505,6 +525,9 @@ func main() {
 		r.ShutdownHTTP(shutdownCtx)
 		cancel()
 		exitCode := 0
+		if listenerFailed.Load() {
+			exitCode = 1
+		}
 		if err := closeRouter(r); errors.Is(err, router.ErrCloseTimeout) {
 			// A close stage was abandoned: say so in the exit status too, so
 			// an abandoned close is visible without reading the log.

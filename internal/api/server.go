@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	stdlog "log"
 	"net"
 	"net/http"
 	"strings"
@@ -129,8 +131,13 @@ type Server struct {
 	// does. Nil = /admin/* on httpServer, as before.
 	adminServer *http.Server
 	adminCerts  *CertReloader
-	stopReload  chan struct{}
-	stopOnce    sync.Once
+	// httpCerts, when set (SetHTTPTLS), serves the HTTP API port over HTTPS.
+	httpCerts *CertReloader
+	// fatal is why a listener stopped while the router runs: Start returns
+	// it, and the router exits so that its supervisor restarts it.
+	fatal      atomic.Pointer[error]
+	stopReload chan struct{}
+	stopOnce   sync.Once
 	// adminDown is set when the admin listener stops while the router runs:
 	// /ready then answers 503, since key pushes and revocations no longer
 	// reach this router.
@@ -248,9 +255,13 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 		refused:           refused,
 		// ReadHeaderTimeout only bounds reading a request's headers, so it
 		// does not cut a long request body or a streamed response.
-		httpServer: &http.Server{Addr: port, Handler: engine, ReadHeaderTimeout: readHeaderTimeout},
-		inflight:   inflight,
-		adminDown:  adminDown,
+		httpServer: &http.Server{
+			Addr: port, Handler: unreadBodyCloser(engine), ReadHeaderTimeout: readHeaderTimeout,
+			IdleTimeout: httpIdleTimeout, MaxHeaderBytes: maxHeaderBytes,
+			ErrorLog: serverErrorLog, DisableGeneralOptionsHandler: true,
+		},
+		inflight:  inflight,
+		adminDown: adminDown,
 	}
 
 	// Register all HTTP routes/endpoints (Keep routing logic separate from startup).
@@ -442,7 +453,105 @@ func (s *Server) registerRoutes() {
 const (
 	readHeaderTimeout = 10 * time.Second
 	adminIdleTimeout  = 120 * time.Second
+	// httpIdleTimeout closes an idle keep-alive connection to the HTTP API
+	// port. It is longer than the idle timeout of the usual proxies in front
+	// (60 to 90 s), so the proxy closes first and never reuses a connection
+	// the router is closing.
+	httpIdleTimeout = 180 * time.Second
+	// maxHeaderBytes bounds a request's line and headers (net/http's default
+	// is 1 MiB): the method and the path label logs and metrics.
+	maxHeaderBytes = 64 << 10
+	// unreadBodyGrace is how long the server waits for the rest of a body
+	// the handler did not read (a request refused before its body, such as a
+	// 401), before it answers and closes the connection.
+	unreadBodyGrace = time.Second
+	// maxAdminConns bounds the connections the admin listener serves at
+	// once. Its callers are a handful of services; the bound keeps a flood
+	// of connections or TLS handshakes from taking the CPU of the client path.
+	maxAdminConns = 256
 )
+
+// serverErrorLog sends net/http's own log lines (a failed TLS handshake, a
+// probe that connects and closes) to the router's logger at debug level,
+// instead of raw lines on stderr that anyone reaching a port can produce.
+var serverErrorLog = stdlog.New(debugLogWriter{}, "", 0)
+
+type debugLogWriter struct{}
+
+func (debugLogWriter) Write(p []byte) (int, error) {
+	log.Debugf("http server: %s", strings.TrimRight(string(p), "\n"))
+	return len(p), nil
+}
+
+// bodyTracker records whether a request body was read to its end.
+type bodyTracker struct {
+	io.ReadCloser
+	done bool
+}
+
+func (b *bodyTracker) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.done = true // io.EOF, or an error after which nothing more is read
+	}
+	return n, err
+}
+
+// unreadBodyCloser bounds what net/http does when a handler returns without
+// reading the request body (a request refused before its body: 401, 404,
+// 413). net/http then reads the rest of the body before it writes the
+// answer, with no deadline, so a client that declares a body and never sends
+// it would hold the connection and its goroutine for ever, without a key.
+// The read gets unreadBodyGrace; a body still missing closes the connection
+// after the answer. A body the handler read is not touched, so a long
+// request body or a streamed response is never cut.
+func unreadBodyCloser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil || r.Body == http.NoBody {
+			next.ServeHTTP(w, r)
+			return
+		}
+		bt := &bodyTracker{ReadCloser: r.Body}
+		r.Body = bt
+		next.ServeHTTP(w, r)
+		if !bt.done {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(unreadBodyGrace))
+		}
+	})
+}
+
+// limitListener accepts at most n connections at once: Accept waits for a
+// connection to close when n are open.
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func newLimitListener(ln net.Listener, n int) net.Listener {
+	return &limitListener{Listener: ln, sem: make(chan struct{}, n)}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+type limitConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
 
 // SetAdminListener moves the admin API to its own listener at addr: from
 // then on /admin/* is served only there, and the HTTP API port answers it 404
@@ -452,18 +561,50 @@ const (
 // minimum) and re-reads the certificate every CertReloadInterval. Call it
 // before Listen or Start.
 func (s *Server) SetAdminListener(addr string, certs *CertReloader) {
-	s.httpServer.Handler = s.onlyPaths(false)
+	s.httpServer.Handler = unreadBodyCloser(s.onlyPaths(false))
 	s.adminServer = &http.Server{
-		Addr:              addr,
-		Handler:           s.onlyPaths(true),
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       adminIdleTimeout,
+		Addr:                         addr,
+		Handler:                      unreadBodyCloser(s.onlyPaths(true)),
+		ReadHeaderTimeout:            readHeaderTimeout,
+		IdleTimeout:                  adminIdleTimeout,
+		MaxHeaderBytes:               maxHeaderBytes,
+		ErrorLog:                     serverErrorLog,
+		DisableGeneralOptionsHandler: true,
 	}
 	s.adminCerts = certs
 	if certs != nil {
 		s.adminServer.TLSConfig = certs.TLSConfig()
+		if s.stopReload == nil {
+			s.stopReload = make(chan struct{})
+		}
+	}
+}
+
+// SetHTTPTLS serves the HTTP API port over HTTPS (TLS 1.2 minimum, HTTP/1.1
+// as without TLS) with certs, re-read every CertReloadInterval, so that API
+// keys and prompts do not cross the network in clear between a proxy and the
+// router. Call it before Listen or Start.
+func (s *Server) SetHTTPTLS(certs *CertReloader) {
+	s.httpCerts = certs
+	cfg := certs.TLSConfig()
+	cfg.NextProtos = []string{"http/1.1"}
+	s.httpServer.TLSConfig = cfg
+	if s.stopReload == nil {
 		s.stopReload = make(chan struct{})
 	}
+}
+
+// HealthHandler serves GET /health and GET /ready as the HTTP API port does,
+// and 404 for anything else: for a listener that only probes reach (the
+// metrics port), so the HTTP API port need not be open to them.
+func (s *Server) HealthHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || (r.URL.Path != "/health" && r.URL.Path != "/ready") {
+			http.NotFound(w, r)
+			return
+		}
+		s.engine.ServeHTTP(w, r)
+	})
 }
 
 // canonicalPath reports whether p is an absolute path with no empty, "." or
@@ -571,6 +712,9 @@ func (s *Server) Listen() error {
 			return fmt.Errorf("admin listener %s: %w", s.adminServer.Addr, err)
 		}
 	}
+	if adminLn != nil {
+		adminLn = newLimitListener(adminLn, maxAdminConns)
+	}
 	s.httpLn, s.adminLn = ln, adminLn
 	return nil
 }
@@ -598,9 +742,19 @@ func (s *Server) Start() error {
 	if adminLn != nil {
 		go s.ServeAdmin(adminLn)
 	}
-	log.Infof("HTTP API starting on %s", httpLn.Addr())
-	err := s.httpServer.Serve(httpLn)
+	var err error
+	if s.httpCerts != nil {
+		go s.httpCerts.Run(CertReloadInterval, s.stopReload)
+		log.Infof("HTTP API starting on %s (HTTPS, certificate expires %s)", httpLn.Addr(), s.httpCerts.NotAfter().UTC().Format(time.RFC3339))
+		err = s.httpServer.ServeTLS(httpLn, "", "")
+	} else {
+		log.Infof("HTTP API starting on %s", httpLn.Addr())
+		err = s.httpServer.Serve(httpLn)
+	}
 	if errors.Is(err, http.ErrServerClosed) {
+		if fatal := s.fatal.Load(); fatal != nil {
+			return *fatal // the admin listener stopped: see ServeAdmin
+		}
 		return nil
 	}
 	if s.adminServer != nil {
@@ -633,7 +787,7 @@ func addrOf(ln net.Listener) net.Addr {
 }
 
 // ServeAdmin serves the admin API (SetAdminListener) on ln until Shutdown or
-// until ln fails, which makes /ready answer 503. Start calls it with the
+// until ln fails, which makes /ready answer 503 and Start return the error. Start calls it with the
 // listener Listen bound.
 func (s *Server) ServeAdmin(ln net.Listener) {
 	var err error
@@ -646,8 +800,15 @@ func (s *Server) ServeAdmin(ln net.Listener) {
 		err = s.adminServer.Serve(ln)
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		// Key pushes and revocations no longer reach this router, and nothing
+		// would bring the listener back: report not ready and stop the HTTP
+		// API too, so Start returns the error and the router exits. Its
+		// supervisor restarts it, and it serves again once it has its keys.
 		s.adminDown.Store(true)
-		log.Errorf("admin API server error: %v; reporting not ready", err)
+		err = fmt.Errorf("admin API server stopped: %w", err)
+		s.fatal.Store(&err)
+		log.Errorf("%v; reporting not ready and stopping", err)
+		_ = s.httpServer.Close()
 	}
 }
 

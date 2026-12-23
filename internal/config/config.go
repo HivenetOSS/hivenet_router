@@ -32,12 +32,23 @@ type Config struct {
 	// AdminTLSCertFile and AdminTLSKeyFile, both set, serve the admin
 	// listener over HTTPS (TLS 1.2 minimum) with this PEM certificate and
 	// key. The files are re-read every minute, so a renewed certificate is
-	// picked up without a restart; an expired pair, or one that expires
-	// before the certificate in use, is refused. They require AdminAddr.
+	// picked up without a restart; a pair that does not load, has expired
+	// or is not valid yet is refused and the one in use is kept. They
+	// require AdminAddr.
 	// Flags: --admin-tls-cert-file, --admin-tls-key-file
 	// Env: HIVENET_ROUTER_ADMIN_TLS_CERT_FILE, HIVENET_ROUTER_ADMIN_TLS_KEY_FILE
 	AdminTLSCertFile string
 	AdminTLSKeyFile  string
+	// HTTPTLSCertFile and HTTPTLSKeyFile, both set, serve the HTTP API port
+	// (HTTPPort) over HTTPS (TLS 1.2 minimum) with this PEM certificate and
+	// key, re-read every minute like the admin listener's: API keys and
+	// prompts then do not cross the network in clear between a proxy and
+	// the router. /health and /ready are also on the metrics port, in plain
+	// HTTP, for probes.
+	// Flags: --http-tls-cert-file, --http-tls-key-file
+	// Env: HIVENET_ROUTER_HTTP_TLS_CERT_FILE, HIVENET_ROUTER_HTTP_TLS_KEY_FILE
+	HTTPTLSCertFile string
+	HTTPTLSKeyFile  string
 	// P2PAnnounceAddr overrides the address advertised to agents via the gRPC
 	// auth response. Required when the router runs behind NAT or inside Docker,
 	// where the local listen address is not reachable from outside.
@@ -505,6 +516,8 @@ func LoadFromEnv() *Config {
 	cfg.AdminAddr = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_ADMIN_ADDR"))
 	cfg.AdminTLSCertFile = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_ADMIN_TLS_CERT_FILE"))
 	cfg.AdminTLSKeyFile = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_ADMIN_TLS_KEY_FILE"))
+	cfg.HTTPTLSCertFile = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_HTTP_TLS_CERT_FILE"))
+	cfg.HTTPTLSKeyFile = strings.TrimSpace(os.Getenv("HIVENET_ROUTER_HTTP_TLS_KEY_FILE"))
 	if v := os.Getenv("HIVENET_ROUTER_P2P_PORT"); v != "" {
 		cfg.P2PPort = v
 	}

@@ -648,11 +648,12 @@ func TestCertReloader_RefusesBrokenPairAtStart(t *testing.T) {
 	}
 }
 
-// TestCertReloader_RefusesExpiredOrOlder: an expired pair refuses the start;
-// on a reload an expired pair, or one issued before the certificate in use (an
-// older certificate put back), is refused at every read and the certificate in
-// use is kept; a newer pair after it is picked up, also when it expires sooner.
-func TestCertReloader_RefusesExpiredOrOlder(t *testing.T) {
+// TestCertReloader_FilesAreTheTruth: an expired pair refuses the start; on a
+// reload a pair that has expired or is not valid yet is refused at every read
+// and the certificate in use is kept; any pair valid now is taken, also one
+// issued before the certificate in use (a rollback, a backdating issuer), as
+// a restart would take it.
+func TestCertReloader_FilesAreTheTruth(t *testing.T) {
 	dir := t.TempDir()
 	certFile, keyFile, _ := writeCertUntil(t, dir, 1, time.Now().Add(-time.Minute))
 	if _, err := api.NewCertReloader(certFile, keyFile); err == nil || !strings.Contains(err.Error(), "expired") {
@@ -669,36 +670,62 @@ func TestCertReloader_RefusesExpiredOrOlder(t *testing.T) {
 		return c.Leaf.SerialNumber
 	}
 	for _, tc := range []struct {
-		name     string
-		notAfter time.Time
-		want     string
+		name                string
+		notBefore, notAfter time.Time
+		want                string
 	}{
-		{"expired", time.Now().Add(-time.Minute), "expired"},
-		{"older than the one in use", time.Now().Add(5 * time.Hour), "before the certificate in use"},
+		{"expired", time.Now().Add(-time.Hour), time.Now().Add(-time.Minute), "expired"},
+		{"not valid yet", time.Now().Add(10 * time.Minute), time.Now().Add(5 * time.Hour), "not valid before"},
 	} {
-		writeCertUntil(t, dir, 7, tc.notAfter)
+		writeCertValid(t, dir, 7, tc.notBefore, tc.notAfter)
 		if changed, err := r.Reload(); changed || err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: changed=%v err=%v, want refused (%q)", tc.name, changed, err, tc.want)
 		}
 		if serving().Cmp(current.SerialNumber) != 0 || !r.NotAfter().Equal(current.NotAfter) {
 			t.Fatalf("%s: the certificate in use must be kept", tc.name)
 		}
-		if changed, err := r.Reload(); changed || err == nil {
-			t.Fatalf("%s, read again unchanged: changed=%v err=%v, want refused again", tc.name, changed, err)
+		before := r.Failures()
+		r.ReloadAndLog()
+		if r.Failures() != before+1 {
+			t.Fatalf("%s, read again: the failed reload is not counted", tc.name)
 		}
 	}
-	_, _, newer := writeCert(t, dir, 20)
-	if changed, err := r.Reload(); !changed || err != nil || serving().Cmp(newer.SerialNumber) != 0 {
-		t.Fatalf("a newer pair after a refused one: changed=%v err=%v", changed, err)
-	}
 
-	// Issued later but expiring sooner: a rotation to a shorter-lived one.
-	_, _, shorter := writeCertValid(t, dir, 30, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
-	if !shorter.NotBefore.After(newer.NotBefore) || !shorter.NotAfter.Before(newer.NotAfter) {
-		t.Fatal("the test certificate must be issued later and expire sooner")
+	// A rollback: a valid certificate issued a day before the one in use.
+	_, _, older := writeCertValid(t, dir, 20, time.Now().Add(-30*24*time.Hour), time.Now().Add(48*time.Hour))
+	if !older.NotBefore.Before(current.NotBefore) {
+		t.Fatal("the test certificate must be issued before the one in use")
 	}
-	if changed, err := r.Reload(); !changed || err != nil || serving().Cmp(shorter.SerialNumber) != 0 {
-		t.Fatalf("a shorter-lived certificate issued later: changed=%v err=%v, want served", changed, err)
+	if changed, err := r.Reload(); !changed || err != nil || serving().Cmp(older.SerialNumber) != 0 {
+		t.Fatalf("an older valid certificate put back: changed=%v err=%v, want served", changed, err)
+	}
+	// A restarted router serves the same one.
+	if r2, err := api.NewCertReloader(certFile, keyFile); err != nil {
+		t.Fatal(err)
+	} else if c, _ := r2.GetCertificate(nil); c.Leaf.SerialNumber.Cmp(serving()) != 0 {
+		t.Fatal("a restarted router serves another certificate than a running one")
+	}
+}
+
+// TestCertReloader_ExpiredInUseIsCounted: when the certificate in use
+// expires and the files did not change, every read counts a failure (and
+// logs an error): nothing else would show it.
+func TestCertReloader_ExpiredInUseIsCounted(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile, _ := writeCertValid(t, dir, 3, time.Now().Add(-time.Hour), time.Now().Add(2*time.Second))
+	r, err := api.NewCertReloader(certFile, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ReloadAndLog()
+	if r.Failures() != 0 {
+		t.Fatalf("a valid certificate counted %d failures", r.Failures())
+	}
+	time.Sleep(2100 * time.Millisecond)
+	r.ReloadAndLog()
+	r.ReloadAndLog()
+	if r.Failures() != 2 {
+		t.Fatalf("an expired certificate in use: %d failures after two reads, want 2", r.Failures())
 	}
 }
 
