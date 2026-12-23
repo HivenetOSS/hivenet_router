@@ -161,14 +161,21 @@ func (h *Handlers) WakeHold() gin.HandlerFunc {
 		// The wake limits, before the request enters the pending demand:
 		// a refused request wakes nothing. Reserved pools are never
 		// limited: their owner pays for the replicas.
+		// A request the hold limits refuse is checked first: it is not
+		// held, so it must not start (and pay for) a wake either.
 		limited := requestPool(c) == domain.SharedPool && h.wakeCfg.Gate.Enabled()
+		poolKey := domain.PoolKey(model, requestPool(c))
+		if limited && h.wake.RefuseIfFull(poolKey, holdCaller(c), c.GetString("tenant_id")) {
+			newHeldResponse(c).fail(holdFullMessage(model))
+			return
+		}
 		if limited && !h.admitWake(c, model, budget) {
 			return
 		}
 
 		resp := newHeldResponse(c)
 		deadline := time.Now().Add(budget)
-		outcome, release := h.wake.Hold(c.Request.Context(), domain.PoolKey(model, requestPool(c)), holdCaller(c), demandID(c), wake.Options{
+		outcome, release := h.wake.Hold(c.Request.Context(), poolKey, holdCaller(c), demandID(c), wake.Options{
 			Budget:      budget,
 			KeepAlive:   h.wakeCfg.KeepAlive,
 			OnKeepAlive: resp.keepAlive,
@@ -200,11 +207,17 @@ func (h *Handlers) WakeHold() gin.HandlerFunc {
 		default: // wake.Expired, wake.Full
 			msg := fmt.Sprintf("model %s is waking up; retry in %d seconds", model, int(wakeRetryAfter.Seconds()))
 			if outcome == wake.Full {
-				msg = fmt.Sprintf("model %s is waking up and too many requests are already waiting for it; retry in %d seconds", model, int(wakeRetryAfter.Seconds()))
+				msg = holdFullMessage(model)
 			}
 			resp.fail(msg)
 		}
 	}
+}
+
+// holdFullMessage is the message of the 503 model_waking a request gets
+// when a hold limit is reached.
+func holdFullMessage(model string) string {
+	return fmt.Sprintf("model %s is waking up and too many requests are already waiting for it; retry in %d seconds", model, int(wakeRetryAfter.Seconds()))
 }
 
 // admitWake applies the wake limits to a request that finds model at zero in
@@ -215,7 +228,10 @@ func (h *Handlers) WakeHold() gin.HandlerFunc {
 // without authentication every request has the same one, so the per-owner
 // limit then bounds the whole location. A request refused by a later gate
 // (a 429 from a key limit, a 400) has already started its wake and stays
-// counted: the model wakes for it.
+// counted: the model wakes for it. WakeHold checks the hold limits before
+// it, so a request they refuse starts no wake; only a slot taken by a
+// concurrent request between that check and the hold can still leave a
+// started wake with its request refused (503 model_waking).
 func (h *Handlers) admitWake(c *gin.Context, model string, budget time.Duration) bool {
 	d := h.wakeCfg.Gate.Start(c.Request.Context(), model, c.GetString("tenant_id"), budget+wakeMarkMargin)
 	switch d.Verdict {

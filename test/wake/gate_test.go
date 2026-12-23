@@ -154,6 +154,7 @@ type fakeSite struct {
 	size   int
 	starts int
 	ends   int
+	renews int
 }
 
 func (f *fakeSite) StartWake(context.Context, string, string, int, int, time.Duration) (shared.WakeCheck, error) {
@@ -164,6 +165,13 @@ func (f *fakeSite) StartWake(context.Context, string, string, int, int, time.Dur
 		return shared.WakeCheck{}, errors.New("store down")
 	}
 	return f.check, nil
+}
+
+func (f *fakeSite) RenewWake(context.Context, string, time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.renews++
+	return nil
 }
 
 func (f *fakeSite) EndWake(context.Context, string) error {
@@ -219,5 +227,78 @@ func TestGate_StoreDownUsesShare(t *testing.T) {
 	g1 := wake.NewGate(1, 0, &fakeSite{fail: true, size: 5}, nil)
 	if d := g1.Start(ctx, "a", "o", ttl); d.Verdict != shared.WakeStarted {
 		t.Fatalf("a limit of 1 across 5 routers: %v, want one wake", d.Verdict)
+	}
+}
+
+// A join renews this router's mark: a retry after the first request's mark
+// expired, but within a mark TTL of the last join, still joins for free.
+// Without the renewal, it would start (and pay for) a second wake.
+func TestGate_JoinRenewsLocalMark(t *testing.T) {
+	g, c := localGate(2, 0, nil)
+	ctx := context.Background()
+	if d := g.Start(ctx, "m", "o", ttl); d.Verdict != shared.WakeStarted {
+		t.Fatalf("first: %v", d.Verdict)
+	}
+	c.add(ttl - time.Second)
+	if d := g.Start(ctx, "m", "o", ttl); d.Verdict != shared.WakeJoined {
+		t.Fatalf("join before the mark expired: %v", d.Verdict)
+	}
+	c.add(30 * time.Second) // past the first mark, within ttl of the join
+	if d := g.Start(ctx, "m", "o", ttl); d.Verdict != shared.WakeJoined {
+		t.Fatalf("retry within ttl of the last join: %v, want joined (no second wake)", d.Verdict)
+	}
+	c.add(ttl + time.Second) // past every renewal
+	if d := g.Start(ctx, "m", "o", ttl); d.Verdict != shared.WakeStarted {
+		t.Fatalf("after the last mark expired: %v, want a new wake", d.Verdict)
+	}
+}
+
+// A join through requests this router holds renews the site's mark too,
+// without counting, at most once every few seconds per pool.
+func TestGate_LocalJoinRenewsSiteMark(t *testing.T) {
+	site := &fakeSite{check: shared.WakeCheck{Verdict: shared.WakeStarted}, size: 2}
+	c := &clock{t: startOfHour}
+	g := wake.NewGate(2, 0, site, func(string) bool { return true })
+	g.SetClock(c.now)
+	ctx := context.Background()
+	for range 5 {
+		if d := g.Start(ctx, "m", "o", ttl); d.Verdict != shared.WakeJoined {
+			t.Fatalf("held here: %v, want joined", d.Verdict)
+		}
+	}
+	if site.starts != 0 || site.renews != 1 {
+		t.Fatalf("starts %d renews %d, want 0 and 1 (throttled)", site.starts, site.renews)
+	}
+	c.add(6 * time.Second)
+	g.Start(ctx, "m", "o", ttl)
+	if site.renews != 2 {
+		t.Errorf("renews %d after the throttle window, want 2", site.renews)
+	}
+}
+
+// The join found by the locked recheck (the store down, a request of this
+// router held for the pool between Start's first check and the count)
+// renews this router's mark like any join: once that request is no longer
+// held, a retry within the mark TTL still joins.
+func TestGate_LockedRecheckJoinRenewsMark(t *testing.T) {
+	site := &fakeSite{fail: true, size: 1}
+	var calls int
+	var mu sync.Mutex
+	pending := func(string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		return calls == 2 // held only when the locked recheck looks
+	}
+	c := &clock{t: startOfHour}
+	g := wake.NewGate(1, 0, site, pending)
+	g.SetClock(c.now)
+	ctx := context.Background()
+	if d := g.Start(ctx, "m", "o", ttl); d.Verdict != shared.WakeJoined {
+		t.Fatalf("held at the recheck: %v, want joined", d.Verdict)
+	}
+	c.add(ttl / 2)
+	if d := g.Start(ctx, "m", "o", ttl); d.Verdict != shared.WakeJoined {
+		t.Fatalf("retry within the mark TTL of the join: %v, want joined", d.Verdict)
 	}
 }

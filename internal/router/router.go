@@ -933,6 +933,11 @@ func (r *Router) Start() (err error) {
 				r.demandFeed.MarkRouted(poolKey)
 			}
 		}),
+		WithOnAgentSent(func(poolKey string) {
+			if r.demandFeed != nil {
+				r.demandFeed.MarkSent(poolKey)
+			}
+		}),
 		WithPrefixKeys(prefixKeys(r.cfg, r.salter)),
 		WithPrefixScope(prefixScope(r.salter)),
 		WithProviderBaseURLs(r.cfg.ProviderBaseURLs),
@@ -1537,17 +1542,24 @@ func (r *Router) sweepLimiterState() int {
 }
 
 // checkAdmissionAgainstKeys validates proposed policies against the API keys
-// currently in force — the static list on disk plus the dynamic registry — so a
-// policy reload or an admin API policy push cannot introduce a serverless key whose input bucket no longer
-// covers a model's context, regardless of how that key was created. A key-read
-// error is logged and treated as "cannot validate" (nil) so an unrelated
-// auth.yaml problem does not block a policy reload — that problem surfaces on
-// the auth reload path instead.
+// in force and about to be — the static keys serving traffic now, the
+// static list on disk (which the next auth reload loads), and the dynamic
+// registry — so a policy reload or an admin API policy push cannot
+// introduce a serverless key whose input bucket no longer covers a model's
+// context, regardless of how that key was created. An auth.yaml that cannot
+// be read is logged and left out, so an unrelated auth.yaml problem does
+// not block a policy change (it surfaces on the auth reload path instead);
+// the keys in force are still checked.
 func (r *Router) checkAdmissionAgainstKeys(policies []*policy.Policy) error {
 	keys, err := admissionKeysFromConfig(r.cfg)
 	if err != nil {
-		log.Warnf("policy change: could not read auth keys to validate policy admission invariants (%v) — skipping that check", err)
+		log.Warnf("policy change: could not read auth keys from the auth config file to validate policy admission invariants (%v) — checking the keys in force only", err)
 		keys = nil
+	}
+	if r.apiAuth != nil {
+		if static, ok := r.apiAuth.Load().(*auth.StaticKeyProvider); ok {
+			keys = append(keys, static.AdmissionEntries()...)
+		}
 	}
 	keys = append(keys, dynamicKeysAsEntries(r.keyRegistry)...)
 	return ValidateAdmissionInvariants(policies, keys)

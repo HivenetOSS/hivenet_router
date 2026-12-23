@@ -14,7 +14,7 @@ import (
 	"hivenet_router/internal/wake"
 )
 
-// The lone-wake signal: after the pool was seen at zero, each request routed
+// The lone-wake signal: after the pool was seen at zero, each request sent
 // to it counts, with one event per count up to the cap and none after.
 func TestFeed_RoutedSinceWake(t *testing.T) {
 	src := &demandSource{m: map[string]wake.DemandEntry{}}
@@ -28,22 +28,22 @@ func TestFeed_RoutedSinceWake(t *testing.T) {
 
 	// The wake: the request is routed before the feed hears the pool is up.
 	src.set("a", 0, 1)
-	f.MarkRouted("a")
+	f.MarkSent("a")
 	if e := next(t, ch); e.Active != 1 || e.RoutedSinceWake != 1 {
 		t.Fatalf("after the waking request: %+v, want active 1, routed_since_wake 1", e)
 	}
-	f.MarkRouted("a")
+	f.MarkSent("a")
 	if e := next(t, ch); e.RoutedSinceWake != 2 {
 		t.Fatalf("second request: %+v, want 2", e)
 	}
 	for want := 3; want <= wake.RoutedSinceWakeCap; want++ {
-		f.MarkRouted("a")
+		f.MarkSent("a")
 		if e := next(t, ch); e.RoutedSinceWake != want {
 			t.Fatalf("request %d: %+v", want, e)
 		}
 	}
 	for range 5 {
-		f.MarkRouted("a")
+		f.MarkSent("a")
 	}
 	quiet(t, ch) // capped: no more events
 
@@ -54,7 +54,7 @@ func TestFeed_RoutedSinceWake(t *testing.T) {
 		t.Fatalf("back at zero: %+v, want routed_since_wake 0", e)
 	}
 	src.set("a", 0, 1)
-	f.MarkRouted("a")
+	f.MarkSent("a")
 	if e := next(t, ch); e.RoutedSinceWake != 1 {
 		t.Fatalf("after the second wake: %+v, want 1", e)
 	}
@@ -98,7 +98,7 @@ func TestFeed_RoutedSinceWakeRaceWithTheRead(t *testing.T) {
 		routeDuringRead = false
 		mu.Unlock()
 		if route {
-			f.MarkRouted("a") // routed right after Active was read as 0
+			f.MarkSent("a") // routed right after Active was read as 0
 		}
 		return map[string]wake.DemandEntry{"a": {Active: 0}}
 	}, time.Hour)
@@ -149,5 +149,29 @@ func TestFeed_OnWoken(t *testing.T) {
 	case k := <-woken:
 		t.Fatalf("unexpected woken %q", k)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// The count is of requests sent (MarkSent), whatever their outcome: a
+// request still running, or one that failed, counts at once; a successful
+// answer (MarkRouted) moves only last_routed.
+func TestFeed_RoutedSinceWakeCountsSends(t *testing.T) {
+	src := &demandSource{m: map[string]wake.DemandEntry{}}
+	src.set("a", 1, 0)
+	f := startFeed(t, src)
+	_, ch, cancel := f.Subscribe()
+	defer cancel()
+	src.set("a", 0, 1)
+	f.MarkSent("a") // sent, no answer yet
+	if e := next(t, ch); e.RoutedSinceWake != 1 || !e.LastRouted.IsZero() {
+		t.Fatalf("after a send: %+v, want routed_since_wake 1 and no last_routed yet", e)
+	}
+	f.MarkRouted("a") // its answer
+	if e := next(t, ch); e.RoutedSinceWake != 1 || e.LastRouted.IsZero() {
+		t.Fatalf("after the answer: %+v, want routed_since_wake still 1 and last_routed set", e)
+	}
+	f.MarkSent("a") // a second request that will fail: no MarkRouted
+	if e := next(t, ch); e.RoutedSinceWake != 2 {
+		t.Fatalf("after a failed send: %+v, want 2", e)
 	}
 }

@@ -555,13 +555,13 @@ data: {"model":"llama-3-70b","pending":0,"active":1,"last_routed":"2026-11-23T12
 | `pending` | Distinct requests waiting for the model in the pool: the same count as `hivenet_pending_demand{model, pool}` |
 | `active` | Healthy agents of the pool that serve the model on this router |
 | `last_routed` | Time of the first request for the model routed to an agent at least 30 seconds after the previous mark; absent before the first. It may be up to 30 seconds older than the latest routed request. An autoscaler uses it to keep a woken model up while it serves traffic: keep its idle timeout well above 30 seconds |
-| `routed_since_wake` | Requests this router sent to an agent of the pool since it last saw the pool at zero, up to `10`; always sent. A pool the router has not seen at zero since it started reports `10`, as its history is unknown. See [Lone wakes](/routing/hold-at-zero#lone-wakes) |
+| `routed_since_wake` | Requests this router sent to an agent of the pool since it last saw the pool at zero, up to `10`, counted when sent whatever their outcome (a request retried on another agent counts twice); always sent. A pool the router has not seen at zero since it started reports `10`, as its history is unknown. See [Lone wakes](/routing/hold-at-zero#lone-wakes) |
 | `removed` | `true` on the last event of a model the sibling map no longer places here with `scale_from_zero: true`, or, with `?pools=true`, of a dedicated pool no request waits for any more; its counts are `0` |
 | `ts` | Time of the change, RFC 3339 |
 
 By default only the shared pool of each model is reported, as before dedicated pools could be held. `?pools=true` adds every dedicated pool that has requests waiting (`?pools=false`, or no parameter, is the default; any other value is a `400`). A dedicated pool's entry exists only while requests wait for it, so its `last_routed` is not a signal to keep its replicas up: use `hivenet_routing_requests_routed_total{tenant_id}` for that.
 
-A change is sent as soon as a request enters or leaves the demand, or an agent for the model registers. While the model serves traffic, `last_routed` moves, and an event is sent, at most once every 30 seconds. After a wake, each of the first 10 routed requests also sends an event, with `routed_since_wake` from `1` to `10`; none after. Other changes, such as an agent turning unhealthy, are sent within one second. The server sends an SSE comment every 25 seconds to keep idle connections alive.
+A change is sent as soon as a request enters or leaves the demand, or an agent for the model registers. While the model serves traffic, `last_routed` moves, and an event is sent, at most once every 30 seconds. After a wake, each of the first 10 requests sent to an agent also sends an event, with `routed_since_wake` from `1` to `10`; none after. Other changes, such as an agent turning unhealthy, are sent within one second. The server sends an SSE comment every 25 seconds to keep idle connections alive.
 
 The endpoint answers `501` when hold at zero is disabled (no `--site-id`).
 

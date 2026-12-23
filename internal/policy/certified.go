@@ -90,7 +90,10 @@ func (p *Policy) KeyLimits(q auth.QuotaLimits) auth.KeyDefaults {
 		out.InputTokensPerMinute = max(scale(d.InputTokensPerMinute, f), p.MaxInputTokens)
 	}
 	if out.OutputTokensPerMinute <= 0 {
-		out.OutputTokensPerMinute = scale(d.OutputTokensPerMinute, f)
+		// A small otpm_ceiling can truncate the derived rate to 0, which
+		// would mean "no limit": a certified ceiling always derives at
+		// least 1.
+		out.OutputTokensPerMinute = scale(max(d.OutputTokensPerMinute, 1), f)
 	}
 	out.RequestsPerMinute = scale(d.RequestsPerMinute, f)
 	return out

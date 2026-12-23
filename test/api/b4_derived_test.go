@@ -9,6 +9,7 @@
 package api_test
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -334,5 +335,44 @@ func TestB4Derived_NoKeyNoDerivedLimits(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("anonymous request %d: %d (reason %q), want 200", i, w.Code, reason)
 		}
+	}
+}
+
+// leaseFleet is a site of two routers whose shared store answers and
+// never syncs during the test: each router may spend half of what a bucket
+// held at the last sync (its per-sync lease).
+type leaseFleet struct{}
+
+func (leaseFleet) Record(byte, string, int, int) {}
+func (leaseFleet) Size() int                     { return 2 }
+func (leaseFleet) DegradedEpoch() uint64         { return 0 }
+func (leaseFleet) SyncSeq() uint64               { return 1 }
+func (leaseFleet) Silent() int                   { return 0 }
+func (leaseFleet) SilentEpoch() uint64           { return 0 }
+func (leaseFleet) ResyncEpoch() uint64           { return 0 }
+func (leaseFleet) DailyTotal(context.Context, string) (int, string, error) {
+	return 0, "", nil
+}
+
+// With shared counters a router's request bucket can still hold tokens
+// while its per-sync lease is spent: the request is refused by the request
+// bucket before the input bucket is charged, so the refusal spends no
+// input tokens.
+func TestB4Derived_RequestLeaseRefusalSpendsNoInputTokens(t *testing.T) {
+	q := make(chan *domain.PendingRequest, 1)
+	var reason string
+	h, minute, rpm := derivedHandlers(q, certifiedPolicy(5), &reason) // RPM 10, lease 10/2 = 5
+	rpm.SetFleet(leaseFleet{})
+	key := auth.QuotaLimits{InputTokensPerMinute: 6 * 14, OutputTokensPerMinute: 1 << 20}
+	for i := 0; i < 5; i++ {
+		if r := sendDerived(t, h, q, "/v1/chat/completions", 40, key); r.code != http.StatusOK {
+			t.Fatalf("request %d: %d, want 200", i, r.code)
+		}
+	}
+	if r := sendDerived(t, h, q, "/v1/chat/completions", 40, key); r.code != http.StatusTooManyRequests || reason != "b4_rpm" {
+		t.Fatalf("sixth request: %d reason %q, want 429 b4_rpm (lease spent)", r.code, reason)
+	}
+	if !minute.AllowInputTokens("t1", "k1", "m", 6*14, 14) {
+		t.Error("the request refused by the lease was charged to the input bucket")
 	}
 }

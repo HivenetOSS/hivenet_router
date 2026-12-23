@@ -97,9 +97,10 @@ type Feed struct {
 	routedMu sync.Mutex
 	routed   map[string]time.Time
 	// sinceWake counts, per pool seen at zero since the router started,
-	// the requests routed since (capped); guarded by routedMu.
+	// the requests sent to its agents since (MarkSent, capped); guarded by
+	// routedMu.
 	sinceWake map[string]int
-	// routedN counts every routed request per pool, so publish can tell
+	// routedN counts every request sent per pool (MarkSent), so publish can tell
 	// which ones came after it read the pool at zero (routedSinceWake);
 	// guarded by routedMu.
 	routedN map[string]uint64
@@ -156,9 +157,27 @@ func (f *Feed) MarkRouted(poolKey string) {
 	if moved {
 		f.routed[poolKey] = now
 	}
+	f.routedMu.Unlock()
+	if moved {
+		f.Notify()
+	}
+}
+
+// MarkSent records that a request for the pool key was sent to an agent of
+// the pool, whatever its outcome: the count behind RoutedSinceWake. It is
+// called when the request leaves for the agent, not when the response
+// ends, so a long request, or one that fails, counts at once. Each attempt
+// sent counts: a request retried on another agent of the pool counts
+// twice. A nil Feed does nothing.
+func (f *Feed) MarkSent(poolKey string) {
+	if f == nil {
+		return
+	}
+	f.routedMu.Lock()
 	f.routedN[poolKey]++
 	// Counted only for a pool seen at zero, and only up to the cap: each
 	// count under it is an event, none after.
+	moved := false
 	if n, known := f.sinceWake[poolKey]; known && n < RoutedSinceWakeCap {
 		f.sinceWake[poolKey] = n + 1
 		moved = true
@@ -174,7 +193,7 @@ func (f *Feed) MarkRouted(poolKey string) {
 // serves it, so the next request routed to it comes after a wake. Holding a
 // request notifies the feed, so the pool is seen at zero before the wake
 // that request causes. before is the pool's routedN when publish read
-// active: requests routed since then, after a wake that publish did not
+// active: requests sent since then, after a wake that publish did not
 // see yet, still count.
 func (f *Feed) routedSinceWake(poolKey string, active int, before uint64) int {
 	f.routedMu.Lock()

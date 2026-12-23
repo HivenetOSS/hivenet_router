@@ -92,6 +92,21 @@ func (s *Store) StartWake(ctx context.Context, pool, owner string, perOwner, tot
 	}, nil
 }
 
+// RenewWake keeps the pool's wake in progress for markTTL more, counting
+// nothing: a router that joins a wake through its own held requests,
+// without asking the site, still renews the site's mark, so another router
+// (or a retry after a hold that expired) joins the wake instead of starting
+// and paying for a new one.
+func (s *Store) RenewWake(ctx context.Context, pool string, markTTL time.Duration) error {
+	c, err := s.connected()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	return c.Do(ctx, c.B().Set().Key(s.key("wake", "mark", pool)).Value("1").PxMilliseconds(max(markTTL.Milliseconds(), 1)).Build()).Error()
+}
+
 // EndWake removes the pool's wake mark, so the next time the pool is at
 // zero its wake is counted again. Best effort: a mark left behind expires
 // on its own. It fails at once while the store does not answer.

@@ -233,3 +233,50 @@ func TestWakeLimit_OffByDefault(t *testing.T) {
 		s.waitHeld(t, m, 1)
 	}
 }
+
+// A request the hold limits refuse is not held, so it starts no wake: with
+// room for one held request in all, another owner's request for a second
+// model at zero gets 503 model_waking and its owner's single wake stays
+// unused; once the slot frees, the same request starts its wake.
+func TestWakeLimit_HoldFullStartsNoWake(t *testing.T) {
+	s := newWakeLimitSite(t, 1, 0, testKeys(t))
+	small := wake.NewHolder(wake.Limits{PerModel: 10, PerCaller: 10, Total: 1}, s.count, nil)
+	small.SetPollInterval(time.Hour)
+	cfg := noKeepAlive
+	cfg.Gate = wake.NewGate(1, 0, nil, small.Pending)
+	cfg.OnWakeLimitRefused = func(scope string) { s.mu.Lock(); s.refused[scope]++; s.mu.Unlock() }
+	cfg.OnWakeStarted = func(model string) { s.mu.Lock(); s.started[model]++; s.mu.Unlock() }
+	s.holder = small
+	s.h.SetWake(small, cfg)
+
+	sendAsync(s.testSite, chatPath, bodyFor("m"), otherBearer())
+	s.waitHeld(t, "m", 1)
+
+	w := send(s.testSite, chatPath, bodyFor("m2"), bearer())
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), string(domain.ErrCodeModelWaking)) {
+		t.Fatalf("status %d body %s, want 503 model_waking (hold limit reached)", w.Code, w.Body)
+	}
+	s.mu.Lock()
+	started := s.started["m2"]
+	s.mu.Unlock()
+	if started != 0 {
+		t.Fatalf("a request the hold limits refused started a wake of m2 (%d)", started)
+	}
+
+	s.wakeUp("m")
+	deadline := time.Now().Add(2 * time.Second)
+	for small.Held() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the request held for m was not released")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	// tenant-1's one wake was not spent by the refused request.
+	sendAsync(s.testSite, chatPath, bodyFor("m2"), bearer())
+	s.waitHeld(t, "m2", 1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started["m2"] != 1 || s.refused[wake.ScopeOwner] != 0 {
+		t.Errorf("wakes started %v refusals %v, want m2 started once and no refusal", s.started, s.refused)
+	}
+}

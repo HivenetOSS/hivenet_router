@@ -1022,7 +1022,11 @@ func (h *Handlers) enforcePerKeyRates(c *gin.Context, req *domain.ChatRequest, m
 	rpmModel := auth.ServerlessRPMModel(req.Model)
 	// Check the non-deducting gates before charging a bucket, so a
 	// rejection by one never spends another: OTPM and the request bucket
-	// first, then the ITPM charge, then the request charge.
+	// first, then the ITPM charge, then the request charge. The request
+	// peek applies the same shared-counter rules as the charge, so the
+	// charge refuses after the ITPM charge only when a concurrent request
+	// of the same key took the last request in between: that costs at most
+	// this request's input tokens.
 	if h.minuteLimiter != nil && limits.OutputTokensPerMinute > 0 && h.minuteLimiter.OutputExhausted(m.tenantID, m.keyID, req.Model, limits.OutputTokensPerMinute) {
 		h.fireAdmissionReject("b4_otpm", req.Model)
 		return h.writeRateLimited(c, m, req.Model, "output token rate exceeded, please retry")

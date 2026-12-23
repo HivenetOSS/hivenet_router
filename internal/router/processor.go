@@ -119,6 +119,10 @@ type RequestProcessor struct {
 	// (domain.PoolKey) each time a request is sent to an agent (not to an
 	// external provider) (WithOnAgentRouted).
 	onAgentRouted func(poolKey string)
+	// onAgentSent, when set, is called with the request's pool key each
+	// time the request is sent to an agent, before the response, whatever
+	// its outcome (the demand feed's count since a wake).
+	onAgentSent func(poolKey string)
 
 	// prefixKeys key the prefix anchors (prefix-aware routing); prefixScope
 	// returns the scope of a tenant's anchors (nil: one scope for everyone).
@@ -277,10 +281,24 @@ func WithForwardShare(fn func(poolKey string) int) ProcessorOption {
 }
 
 // WithOnAgentRouted sets fn to be called with the request's pool key
-// (domain.PoolKey: the model for the shared pool) each time a request is
-// sent to an agent. It must be cheap: it runs on every request.
+// (domain.PoolKey: the model for the shared pool) each time an agent
+// answers a request successfully. It must be cheap: it runs on every
+// request.
 func WithOnAgentRouted(fn func(poolKey string)) ProcessorOption {
 	return func(p *RequestProcessor) { p.onAgentRouted = fn }
+}
+
+// WithOnAgentSent sets fn to be called with the request's pool key each
+// time a request is sent to an agent, before its response and whatever its
+// outcome. It must be cheap: it runs on every request.
+func WithOnAgentSent(fn func(poolKey string)) ProcessorOption {
+	return func(p *RequestProcessor) { p.onAgentSent = fn }
+}
+
+func (p *RequestProcessor) agentSent(poolKey string) {
+	if p.onAgentSent != nil {
+		p.onAgentSent(poolKey)
+	}
 }
 
 func (p *RequestProcessor) agentRouted(poolKey string) {
@@ -879,6 +897,10 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		return nil, 0, domain.NewRouterError(domain.ErrCodeAgentDisconnected,
 			fmt.Sprintf("failed to establish client for agent: %v", err), domain.SourceRouter)
 	}
+
+	// The request leaves for the agent now: it counts as sent, however it
+	// ends.
+	p.agentSent(domain.PoolKey(model, pending.Pool))
 
 	tracer := otel.Tracer("hivenet-router")
 	spanCtx, forwardSpan := tracer.Start(parentCtx, "forward_to_agent",

@@ -39,7 +39,8 @@ certified:
 // bounded by the request rate the policy derives (and one key's refusals do
 // not touch the other's bucket), the refusal is counted under reason
 // b4_rpm, and a policy pushed through the admin API that would break a
-// key's own input bucket is refused.
+// key's own input bucket is refused, checked against the keys in force even
+// when auth.yaml on disk was changed but not reloaded.
 func TestServerlessDerivedKeyLimitsEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping e2e stack in -short mode")
@@ -112,6 +113,31 @@ func TestServerlessDerivedKeyLimitsEndToEnd(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != c.want {
 			t.Fatalf("PUT /admin/policy with max_input_tokens %d: %d %s, want %d", c.maxInput, resp.StatusCode, out, c.want)
+		}
+	}
+
+	// auth.yaml edited to raise the third key's bucket to 10000, not
+	// reloaded: the key in force still has 5000, so the push is still
+	// refused. So it is with an auth.yaml that cannot be read.
+	raised, err := os.ReadFile(cfg.AuthConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(raised), "input_tokens_per_minute: 5000", "input_tokens_per_minute: 10000", 1)
+	for _, content := range []string{edited, "not: [valid"} {
+		if err := os.WriteFile(cfg.AuthConfigFile, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPut, baseURL+"/admin/policy/models/stub", strings.NewReader(doc))
+		req.Header.Set("Authorization", "Bearer "+admin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(out), "input_tokens_per_minute") {
+			t.Fatalf("PUT a policy breaking the key in force (auth.yaml changed on disk, not reloaded): %d %s, want 400", resp.StatusCode, out)
 		}
 	}
 }

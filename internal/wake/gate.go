@@ -18,6 +18,9 @@ import (
 // while the store does not answer is the limit divided by it.
 type SiteWakes interface {
 	StartWake(ctx context.Context, pool, owner string, perOwner, total int, markTTL time.Duration) (shared.WakeCheck, error)
+	// RenewWake keeps the pool's wake in progress for markTTL more,
+	// counting nothing.
+	RenewWake(ctx context.Context, pool string, markTTL time.Duration) error
 	EndWake(ctx context.Context, pool string) error
 	Size() int
 }
@@ -57,24 +60,32 @@ type Decision struct {
 // the store does not answer, or without one, the router decides alone: it
 // counts locally, against its share of each limit while a store is
 // configured (limit ÷ routers, at least 1) and the whole limit without one,
-// and a wake is in progress while this router started it or holds requests
-// for the pool. It is safe for concurrent use.
+// and a wake is in progress while this router holds requests for the pool,
+// or started or joined it less than a mark TTL ago. Every join renews the
+// marks, this router's and the site's, so a wake stays in progress for a
+// mark TTL after its last request. It is safe for concurrent use.
 type Gate struct {
 	perOwner, total int
 	site            SiteWakes                 // nil: this router alone
 	pending         func(poolKey string) bool // this router holds requests for the pool
 	now             func() time.Time
 
-	mu     sync.Mutex
-	owners map[string]*hourCount
-	all    hourCount
-	waking map[string]time.Time // pool key → until when this router's wake mark holds
-	ended  map[string]time.Time // pool key → when Woken last told the site
+	mu      sync.Mutex
+	owners  map[string]*hourCount
+	all     hourCount
+	waking  map[string]time.Time // pool key → until when this router's wake mark holds
+	ended   map[string]time.Time // pool key → when Woken last told the site
+	renewed map[string]time.Time // pool key → when a join last renewed the site's mark
 }
 
 // endEvery bounds how often Woken removes a pool's site mark: the requests
 // a wake releases all report it at once, and one removal is enough.
 const endEvery = time.Second
+
+// renewEvery bounds how often joins renew a pool's site mark: one store
+// call per pool every few seconds, not one per request. The mark lives a
+// hold budget plus a margin, so a renewal this much late loses nothing.
+const renewEvery = 5 * time.Second
 
 // hourCount is one scope's local counts for the current and previous fixed
 // hours.
@@ -108,6 +119,7 @@ func NewGate(perOwner, total int, site SiteWakes, pending func(poolKey string) b
 		owners:   make(map[string]*hourCount),
 		waking:   make(map[string]time.Time),
 		ended:    make(map[string]time.Time),
+		renewed:  make(map[string]time.Time),
 	}
 }
 
@@ -123,14 +135,16 @@ func (g *Gate) Enabled() bool { return g != nil && (g.perOwner > 0 || g.total > 
 // that a wake that failed is not joined forever.
 //
 // A wake this router is already part of is joined before the site is
-// asked: while it holds requests for the pool (or started the wake itself
-// on its own), the pool is waking here, even if another router saw it up
-// first and removed the site's mark.
+// asked: while it holds requests for the pool (or started or joined the
+// wake less than a mark TTL ago), the pool is waking here, even if another
+// router saw it up first and removed the site's mark. Such a join renews
+// the marks without counting.
 func (g *Gate) Start(ctx context.Context, poolKey, owner string, markTTL time.Duration) Decision {
 	if !g.Enabled() {
 		return Decision{Verdict: shared.WakeStarted}
 	}
 	if g.wakingHere(poolKey) {
+		g.renew(ctx, poolKey, markTTL)
 		return Decision{Verdict: shared.WakeJoined}
 	}
 	if g.site != nil {
@@ -155,6 +169,37 @@ func (g *Gate) wakingHere(poolKey string) bool {
 		return true
 	}
 	return g.pending != nil && g.pending(poolKey)
+}
+
+// renew keeps poolKey's wake in progress for markTTL from now: this
+// router's mark at once, the site's (when there is a store) at most once
+// every renewEvery. Counts nothing; best effort.
+func (g *Gate) renew(ctx context.Context, poolKey string, markTTL time.Duration) {
+	now := g.now()
+	g.mu.Lock()
+	g.extendLocked(poolKey, now, markTTL)
+	last, seen := g.renewed[poolKey]
+	tell := g.site != nil && (!seen || now.Sub(last) >= renewEvery)
+	if tell {
+		g.renewed[poolKey] = now
+	}
+	for pool, t := range g.renewed {
+		if now.Sub(t) >= renewEvery {
+			delete(g.renewed, pool)
+		}
+	}
+	g.mu.Unlock()
+	if tell {
+		_ = g.site.RenewWake(ctx, poolKey, markTTL)
+	}
+}
+
+// extendLocked moves this router's wake mark of poolKey to at least
+// markTTL after now. Caller holds g.mu.
+func (g *Gate) extendLocked(poolKey string, now time.Time, markTTL time.Duration) {
+	if until := now.Add(markTTL); g.waking[poolKey].Before(until) {
+		g.waking[poolKey] = until
+	}
 }
 
 // Woken tells the Gate that poolKey has a healthy agent: its wake is over,
@@ -203,11 +248,14 @@ func (g *Gate) startLocal(poolKey, owner string, markTTL time.Duration) Decision
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	// Checked again under the lock that counts: two requests racing past
-	// Start's check must not both start the wake.
+	// Start's check must not both start the wake. A join renews this
+	// router's mark (the store, if any, did not answer).
 	if until, ok := g.waking[poolKey]; ok && now.Before(until) {
+		g.extendLocked(poolKey, now, markTTL)
 		return Decision{Verdict: shared.WakeJoined}
 	}
 	if g.pending != nil && g.pending(poolKey) {
+		g.extendLocked(poolKey, now, markTTL)
 		return Decision{Verdict: shared.WakeJoined}
 	}
 	o := g.owners[owner]

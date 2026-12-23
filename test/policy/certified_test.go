@@ -198,3 +198,19 @@ func TestKeyLimits_NoCertifiedKeepsKeyValues(t *testing.T) {
 		t.Errorf("limits = %+v, want the key's own values only", got)
 	}
 }
+
+// TestKeyLimits_SmallOTPMCeilingStillLimits: a certified otpm_ceiling of 1
+// or 2 truncates share × ceiling to 0, which as a limit means "none"; the
+// derived output rate stays at least 1, with or without a factor.
+func TestKeyLimits_SmallOTPMCeilingStillLimits(t *testing.T) {
+	for _, ceiling := range []string{"1", "2"} {
+		doc := strings.Replace(certifiedDoc, "otpm_ceiling: 50000", "otpm_ceiling: "+ceiling, 1)
+		p := loadCertified(t, doc)
+		for _, f := range []float64{0, 0.5, 1} {
+			l := p.KeyLimits(auth.QuotaLimits{ServerlessLimitFactor: f})
+			if l.OutputTokensPerMinute < 1 {
+				t.Errorf("otpm_ceiling %s, factor %v: output rate = %d, want at least 1 (0 is no limit)", ceiling, f, l.OutputTokensPerMinute)
+			}
+		}
+	}
+}

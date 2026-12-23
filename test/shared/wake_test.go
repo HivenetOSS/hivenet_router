@@ -230,3 +230,30 @@ func TestWakeJoinRenewsTheMark(t *testing.T) {
 		t.Fatalf("after the mark expired: %v, want refused (acme's one wake is used)", v)
 	}
 }
+
+// A router that joins a wake through the requests it holds, without asking
+// the site, still renews the site's mark: past the starting request's mark,
+// a request on another router joins the wake instead of being counted again
+// (here, refused: the owner's one wake is used).
+func TestWakeLocalJoinRenewsTheSiteMark(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rs := newFleet(t, mr, 2)
+	ctx := context.Background()
+	const ttl = 10 * time.Second
+	ga := wake.NewGate(1, 0, rs[0].store, func(p string) bool { return p == "m" })
+	gb := wake.NewGate(1, 0, rs[1].store, func(string) bool { return false })
+	if c, err := rs[0].store.StartWake(ctx, "m", "acme", 1, 0, ttl); err != nil || c.Verdict != shared.WakeStarted {
+		t.Fatalf("A starts: %v %v", c.Verdict, err)
+	}
+	mr.FastForward(8 * time.Second)
+	if d := ga.Start(ctx, "m", "acme", ttl); d.Verdict != shared.WakeJoined {
+		t.Fatalf("A, holding requests for m: %v, want joined", d.Verdict)
+	}
+	if pttl := mr.TTL("hivenet:{pc}:wake:mark:m"); pttl <= 2*time.Second {
+		t.Fatalf("site mark TTL %v after A's local join, want renewed to about %v", pttl, ttl)
+	}
+	mr.FastForward(8 * time.Second) // 16 s after the start, 8 s after A's join
+	if d := gb.Start(ctx, "m", "acme", ttl); d.Verdict != shared.WakeJoined {
+		t.Fatalf("B at 16 s: %+v, want joined (A's join renewed the site mark)", d)
+	}
+}
