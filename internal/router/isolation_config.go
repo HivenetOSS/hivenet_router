@@ -170,6 +170,7 @@ type namedSecret struct{ name, value string }
 func otherSecrets(cfg *config.Config) []namedSecret {
 	out := []namedSecret{
 		{"JWT secret, which agents hold", cfg.JWTSecret},
+		{"prefix-hash key, which agents hold", cfg.PrefixHashKey},
 		{"key-store secret", cfg.KeyStoreSecret},
 		{"Valkey password", cfg.SyncValkeyPassword},
 		{"/metrics bearer token, which every scraper holds", cfg.MetricsBearerToken},

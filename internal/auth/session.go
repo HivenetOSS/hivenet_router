@@ -9,6 +9,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -42,6 +44,9 @@ type SessionManager struct {
 	mu      sync.RWMutex  // Protects concurrent access to sessions and revoked
 	ttl     time.Duration // Default time-to-live for each session
 	key     [32]byte      // signs the tokens this manager issues
+	// agentKeys are the IDs of the agent token keys in use: a signed session
+	// is opened only with a token one of them verified (see SetAgentKeys).
+	agentKeys map[string]bool
 }
 
 // PendingSessionTTL is how long an issued token can be used to register (or
@@ -146,6 +151,89 @@ func (m *SessionManager) issued(token string) (*domain.Session, bool) {
 	}, true
 }
 
+// SignedSession is what a session opened with a signed agent token keeps:
+// the token's replica, the key that verified it, and the token's expiry,
+// which the session never outlives.
+type SignedSession struct {
+	Replica string
+	KeyID   string
+	Expires time.Time
+}
+
+// ErrAgentKeyRemoved refuses a signed session whose token was verified by
+// a key that is no longer in use.
+var ErrAgentKeyRemoved = errors.New("the key that signed this token was removed")
+
+// CreateSignedSession opens the session of an agent that presented a signed
+// token. Unlike CreateSession, the session is stored at once, before the
+// agent registers: it carries the token's replica and key, which the checks
+// at registration and a key removal need. It returns the session token and
+// the session's lifetime: the configured TTL, or less when the agent token
+// expires sooner. It refuses a token verified by a key that is not in use
+// (SetAgentKeys): a key removed while the token was being verified never
+// opens a session.
+func (m *SessionManager) CreateSignedSession(agentID string, metadata *pb.AgentMetadata, signed SignedSession) (string, time.Duration, error) {
+	token := generateSessionToken()
+	ttl := m.ttl
+	if left := time.Until(signed.Expires); left < ttl {
+		ttl = left
+	}
+	s := domain.NewSession(agentID, metadata, ttl)
+	s.Replica, s.KeyID = signed.Replica, signed.KeyID
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.agentKeys[signed.KeyID] {
+		return "", 0, ErrAgentKeyRemoved
+	}
+	m.sessions[token] = s
+	return token, ttl, nil
+}
+
+// TTL returns the configured session lifetime.
+func (m *SessionManager) TTL() time.Duration { return m.ttl }
+
+// SetAgentKeys records the agent token keys in use, and ends every session
+// opened with a token that another key verified. It returns the peers those
+// sessions were linked to, to disconnect. Sessions are only opened with a key
+// in use and only ended here, under the same lock, so a session opened while
+// a key is being removed ends too.
+func (m *SessionManager) SetAgentKeys(keyIDs []string) []peer.ID {
+	live := make(map[string]bool, len(keyIDs))
+	for _, id := range keyIDs {
+		live[id] = true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.agentKeys = live
+	var peers []peer.ID
+	for token, s := range m.sessions {
+		if s.KeyID == "" || live[s.KeyID] {
+			continue
+		}
+		if s.PeerID != "" {
+			peers = append(peers, s.PeerID)
+		}
+		delete(m.sessions, token)
+	}
+	return peers
+}
+
+// DeletePeerSessions ends every session linked to the peer. As with
+// DeleteSession, the token of a session ended here cannot be used to register
+// again.
+func (m *SessionManager) DeletePeerSessions(id peer.ID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for token, s := range m.sessions {
+		if s.PeerID == id {
+			delete(m.sessions, token)
+			if issued, young := m.issued(token); young {
+				m.revoked[sha256.Sum256([]byte(token))] = issued.ExpiresAt
+			}
+		}
+	}
+}
+
 // ValidateSession checks whether a session token is valid and not expired:
 // the session of a registered agent, or a token this manager issued that can
 // still be used to register (its session then has no PeerID, and is not
@@ -185,9 +273,18 @@ func (m *SessionManager) LinkPeerID(token string, id peer.ID) bool {
 	defer m.mu.Unlock()
 
 	if session, exists := m.sessions[token]; exists {
+		if session.IsExpired() {
+			return false
+		}
 		// A session belongs to the first peer that registers with it.
-		// Re-linking the same peer is fine; another peer is refused.
-		return !session.IsExpired() && session.PeerID == id
+		// Re-linking the same peer is fine; another peer is refused. Only
+		// a signed session (CreateSignedSession) is stored before a peer
+		// registered with it.
+		if session.PeerID == "" {
+			session.PeerID = id
+			return true
+		}
+		return session.PeerID == id
 	}
 	if _, revoked := m.revoked[sha256.Sum256([]byte(token))]; revoked {
 		return false
@@ -233,4 +330,17 @@ func (m *SessionManager) CleanupExpired() int {
 		}
 	}
 	return count
+}
+
+// generateSessionToken creates a cryptographically random 32-byte hexadecimal
+// session token, for a signed session (CreateSignedSession). Panics if the OS
+// CSPRNG is unavailable: a broken entropy source is not a recoverable
+// condition, and issuing a weak or duplicate token would be a silent security
+// failure.
+func generateSessionToken() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("crypto/rand unavailable: %v", err))
+	}
+	return hex.EncodeToString(b)
 }

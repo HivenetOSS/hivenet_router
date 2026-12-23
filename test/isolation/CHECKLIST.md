@@ -103,6 +103,7 @@ go test ./test/... -run 'TestIsolation|TestChecklist|TestContentGuard' -count=1
 | 5.10 | With agent identity hidden, only an allowlist of backend response headers reaches the client. | done | `TestIsolation_HiddenIdentityFiltersBackendHeaders` |
 | 5.11 | Scoped admin tokens (`--admin-tokens-file`): each token reaches only the admin routes of its scopes, so a token taken from a read-only job cannot change any customer's keys; a route with no scope is refused to every scoped token; the file holds SHA-256s only and cannot be combined with the unscoped `HIVENET_ROUTER_ADMIN_API_KEYS`; multi-tenant mode without it warns. | done | `TestAdminScope_EachTokenOnlyItsRoutes`, `TestAdminScope_DenyByDefault`, `TestAdminRoutes_EveryRouteHasAScope`, `TestAdminTokens_NotWithTheOldKeys`, `TestAdminTokens_E2E`, `TestIsolation_MultiTenantWarnsWithoutAdminTokens` |
 | 5.12 | The audit log's `source_ip` cannot be set by a client: `X-Forwarded-For` and `X-Real-IP` count only from the proxies of `--trusted-proxies`, none by default. | done | `TestTrustedProxies_AuditSourceIP` |
+| 5.13 | Signed agent tokens (`--agent-token-public-keys-file`): an agent's replica, model, reservation and country come from a token signed for it with a key it never holds; an agent declaring other values, registering as another replica, copying a connected replica's token, or presenting a modified token or one signed with the shared JWT secret is refused, and the target tenant's requests never reach it; a removed public key ends its sessions; the gRPC certificate comes from files checked against a CA; multi-tenant mode without signed tokens warns. | done | `TestSignedAgentTokens_E2E`, `TestSignedAgentTokens_GRPC`, `TestAgentTokens_Refused`, `TestAgentTokens_MatchDeclared`, `TestAgentTokens_Rotation`, `TestSignedSessions`, `TestCheckAgentAuth`, `TestAgentTokenWarnings` |
 
 ## 6. Multi-tenant mode
 
@@ -122,7 +123,7 @@ go test ./test/... -run 'TestIsolation|TestChecklist|TestContentGuard' -count=1
 | 7.2 | G2: client credentials are stripped before the agent. | done | `TestBackendAPIKeyEndToEnd` |
 | 7.3 | G4: TLS for `/v1` in-process. | out of scope | none: TLS terminates in front of the router |
 | 7.4 | G5: one collision-free request ID end to end, a distinct one on each retry. | done | `TestRequestID_GeneratedIsV7`, `TestRequestID_RouterAlwaysMints`, `TestRequestID_PendingRequestUsesMiddlewareID`, `TestRetrySendsItsOwnRequestID` |
-| 7.5 | G6: per-agent credentials; agent-reported metadata verified. | out of scope | none: agents run only on operator infrastructure; per-agent credentials are tracked separately |
+| 7.5 | G6: per-agent credentials; agent-reported metadata verified. | done | `TestSignedAgentTokens_E2E`, `TestAgentTokens_MatchDeclared` (signed agent tokens, 5.13: replica, model, reservation and country verified; organization, machine, tags, region and GPU model stay declared and isolate nothing) |
 | 7.6 | G7: a type that makes body logging impossible. | done | `TestContentGuard`, `TestContentGuard_PrintfLogsOnly`, `TestContentGuard_LogArgs`, `TestContentGuard_Fixture` |
 | 7.7 | vLLM ②: GPU memory residue between successive tenants. | platform | none: GPU reset at hand-off (doc 16) |
 

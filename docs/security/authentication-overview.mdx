@@ -80,6 +80,10 @@ export HIVENET_ROUTER_JWT_SECRET="<shared-secret>"
 
 An agent joins each router in two stages. In a [multi-router site](/deploy/multiple-routers), it authenticates and maintains an independent session with every router. All routers and agents in the site use the same shared JWT secret.
 
+<Note>
+  This section describes the default, a shared JWT secret. When several tenants share the routers, use [signed agent tokens](/security/agent-tokens) instead: each agent presents a token signed for its replica, with its reservation, model and country, the router verifies it with a public key, and the gRPC certificate comes from files checked against a CA.
+</Note>
+
 <Steps>
   <Step title="Authenticate over gRPC">
     The agent:
@@ -527,7 +531,7 @@ Hivenet Router protects different network paths differently.
 
 | Path | Transport protection |
 | --- | --- |
-| Agent → Router gRPC authentication | TLS 1.3 with a pinned key derived from the JWT secret |
+| Agent → Router gRPC authentication | TLS 1.3 with a pinned key derived from the JWT secret, or, with [signed agent tokens](/security/agent-tokens), a certificate from files checked against a CA |
 | Router ↔ Agent libp2p traffic | Noise encryption; the agent accepts only routers with authenticated sessions |
 | Client → Router HTTP API | No built-in TLS termination |
 
@@ -553,7 +557,8 @@ Authentication does not replace network security. Restrict:
 
 | Secret | Shared with | Used for |
 | --- | --- | --- |
-| Agent JWT secret | Router and every agent | Agent JWT validation and gRPC TLS identity |
+| Agent JWT secret | Router and every agent | Agent JWT validation and gRPC TLS identity (not used with signed agent tokens) |
+| Agent signing key | Its issuer only; routers hold the public key | [Signed agent tokens](/security/agent-tokens) |
 | Client API key | One or more applications | `/v1/*` authentication, model access, and quotas |
 | Admin API key | Operators and control services | `/admin/*` authentication |
 | Provider API key | Router only | OpenAI or Anthropic fallback |

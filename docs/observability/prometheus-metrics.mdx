@@ -716,6 +716,40 @@ Reads of a listener's certificate files (`listener` is `admin` or `http`) that g
 
 `http_server_request_duration_seconds` and `http_server_active_requests` label a request with its HTTP method when it is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`, and with `OTHER` for anything else.
 
+## Signed agent tokens
+
+Exported with [signed agent tokens](/security/agent-tokens) (`--agent-token-public-keys-file`).
+
+```promql
+hivenet_agent_auth_refused_total{reason}
+hivenet_grpc_tls_cert_expiry_timestamp_seconds
+```
+
+`hivenet_agent_auth_refused_total` counts the agents refused, by `reason`:
+
+| Reason | The agent |
+| --- | --- |
+| `malformed` | sent something that is not a token |
+| `signature` | sent a token no public key in use verifies, or not signed with `EdDSA` (a token signed with the old JWT secret, a modified token) |
+| `expired` | sent an expired token, or one with less than 10 minutes left |
+| `audience` | sent a token for another router pool |
+| `claims` | sent a token with a claim missing, of the wrong type or format, not valid yet, or valid for more than 25 hours |
+| `claim_mismatch` | declared another model, reservation or country than its token's |
+| `metadata` | sent a valid token with metadata the router refuses (a required field missing, a malformed country or reservation) |
+| `replica_mismatch` | registered as another replica than its token's |
+| `duplicate_replica` | registered as a replica another connected agent already serves on this router (a copied token, or the real replica coming back while a copy serves) |
+| `revoked` | had its session ended, or refused, because the public key that verified its token was removed |
+
+Outside a planned key change, any of these is worth a look; `claim_mismatch`, `replica_mismatch`, `duplicate_replica` and `signature` are what an agent trying to take another tenant's replicas produces:
+
+```yaml
+- alert: HivenetAgentRefused
+  expr: sum by (reason) (increase(hivenet_agent_auth_refused_total{reason=~"signature|claim_mismatch|replica_mismatch|duplicate_replica"}[10m])) > 0
+  labels: {severity: warning}
+```
+
+`hivenet_grpc_tls_cert_expiry_timestamp_seconds` is the expiry of the certificate the agents' gRPC endpoint serves from `--grpc-tls-cert-file`, re-read every minute and on `SIGHUP`. Alert on it as on the admin listener certificate.
+
 ## Dynamic key pushes
 
 ```promql

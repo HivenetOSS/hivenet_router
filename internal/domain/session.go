@@ -25,6 +25,13 @@ type Session struct {
 	Metadata  *pb.AgentMetadata // Immutable after creation (model, engine, region, capacity)
 	CreatedAt time.Time
 	ExpiresAt time.Time
+
+	// Replica and KeyID are set when the agent presented a signed agent
+	// token: the replica the token names (its sub), which the agent must
+	// register as, and the public key that verified it, whose removal ends
+	// the session. Empty with the shared JWT secret.
+	Replica string
+	KeyID   string
 }
 
 // NewSession creates a new session

@@ -174,7 +174,15 @@ type Router struct {
 	storage        storage.RoutingStorage
 	sessionManager *auth.SessionManager
 	jwtValidator   *auth.JWTValidator
-	grpcTLSCert    tls.Certificate
+	// grpcCert returns the certificate of the agents' gRPC endpoint;
+	// grpcCerts reloads it from files (nil when derived from the JWT secret).
+	grpcCert  func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	grpcCerts *api.CertReloader
+	// agentTokens verifies signed agent tokens (nil: the JWT secret).
+	agentTokens *auth.AgentTokenVerifier
+	// agentKeysMu orders the reloads of the agent token keys (ticker and
+	// SIGHUP), so the session manager always ends with the latest keys.
+	agentKeysMu sync.Mutex
 	// adminCerts serves HTTPS on the admin listener (nil = no admin TLS).
 	adminCerts *api.CertReloader
 	// readyWaiting is what syncReadiness said at the last /ready probe ("" =
@@ -404,6 +412,8 @@ func validateKeyStoreConfig(cfg *config.Config, keyRegistry *auth.DynamicKeyProv
 		return fmt.Errorf("key store: key-store secret too short (%d bytes): minimum %d", len(cfg.KeyStoreSecret), keyStoreSecretMinLen)
 	case cfg.KeyStoreSecret == cfg.JWTSecret:
 		return fmt.Errorf("key store: the key-store secret must differ from the JWT secret (agents hold the JWT secret)")
+	case cfg.KeyStoreSecret == cfg.PrefixHashKey:
+		return fmt.Errorf("key store: the key-store secret must differ from the prefix-hash key (agents hold the prefix-hash key)")
 	}
 	return nil
 }
@@ -437,6 +447,23 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := ValidateAdminListener(cfg); err != nil {
 		return nil, err
 	}
+	if err := ValidateAgentAuth(cfg); err != nil {
+		return nil, err
+	}
+	var agentTokens *auth.AgentTokenVerifier
+	if cfg.SignedAgentTokens() {
+		var err error
+		if agentTokens, err = auth.NewAgentTokenVerifier(cfg.AgentTokenPublicKeysFile, cfg.AgentTokenAudience); err != nil {
+			return nil, err
+		}
+	}
+	grpcCert, grpcCerts, err := grpcCertificate(cfg)
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range AgentTokenWarnings(cfg, grpcCerts) {
+		log.Warn(w)
+	}
 	adminCerts, err := loadAdminCerts(cfg)
 	if err != nil {
 		return nil, err
@@ -462,12 +489,6 @@ func New(cfg *config.Config) (*Router, error) {
 			return nil, fmt.Errorf("--multi-tenant refuses to write audit lines, which name every tenant and key, to stdout with the application output: %w", err)
 		}
 		log.Errorf("%v: audit lines, which name every tenant and key, go to stdout with the application output", err)
-	}
-	if cfg.JWTSecret == "" {
-		return nil, fmt.Errorf("JWT secret is not configured — set --jwt-secret or HIVENET_ROUTER_JWT_SECRET")
-	}
-	if len(cfg.JWTSecret) < 32 {
-		return nil, fmt.Errorf("JWT secret too short (%d bytes): minimum 32 bytes required for HS256 (RFC 7518 §3.2)", len(cfg.JWTSecret))
 	}
 	// Build HTTP auth providers from config (or defaults if AuthConfigFile is empty).
 	apiProv, adminProv, keyRegistry, err := auth.ProvidersFromConfig(cfg)
@@ -514,13 +535,10 @@ func New(cfg *config.Config) (*Router, error) {
 		return nil, fmt.Errorf("failed to initialize storage: %w", err)
 	}
 
-	tlsCert, _, err := auth.DeriveGRPCCredentials([]byte(cfg.JWTSecret))
-	if err != nil {
-		store.Close() //nolint:errcheck
-		return nil, fmt.Errorf("derive gRPC TLS credentials: %w", err)
-	}
-
 	sessionManager := auth.NewSessionManager(cfg.SessionTTL)
+	if agentTokens != nil {
+		sessionManager.SetAgentKeys(agentTokens.KeyIDs())
+	}
 	jwtValidator := auth.NewJWTValidator([]byte(cfg.JWTSecret))
 	agents := NewAgentRegistry()
 	registrationNotifier := NewRegistrationNotifier()
@@ -536,6 +554,9 @@ func New(cfg *config.Config) (*Router, error) {
 	if httpCerts != nil {
 		routerMetrics.RegisterHTTPTLSCertExpiry(httpCerts.NotAfter)
 		routerMetrics.RegisterTLSCertReloadFailures("http", httpCerts.Failures)
+	}
+	if grpcCerts != nil {
+		routerMetrics.RegisterGRPCTLSCertExpiry(grpcCerts.NotAfter)
 	}
 	counters := metrics.NewUniversalCounterStore(store, routerMetrics)
 	hardwareStore := metrics.NewHardwareStore(store, routerMetrics)
@@ -675,7 +696,9 @@ func New(cfg *config.Config) (*Router, error) {
 		storage:              store,
 		sessionManager:       sessionManager,
 		jwtValidator:         jwtValidator,
-		grpcTLSCert:          tlsCert,
+		grpcCert:             grpcCert,
+		grpcCerts:            grpcCerts,
+		agentTokens:          agentTokens,
 		adminCerts:           adminCerts,
 		httpCerts:            httpCerts,
 		agents:               agents,
@@ -967,6 +990,10 @@ func (r *Router) Start() (err error) {
 		// No digest: this file holds the tokens themselves.
 		return metrics.CredentialFileSample{Loaded: true, Entries: r.metrics.MetricsTokens(), LastRead: last, Failures: r.metricsTokenFailed.Load()}
 	})
+	go r.watchAgentTokens(processorCtx)
+	if r.grpcCerts != nil {
+		go r.grpcCerts.Run(api.CertReloadInterval, processorCtx.Done())
+	}
 	// A reservation an exit path forgot to release would hold its budget
 	// forever, with or without a shared store.
 	go r.reapLeakedReservations(processorCtx)
@@ -1189,7 +1216,10 @@ func (r *Router) startGRPCServer() {
 		r.p2pHost,
 	)
 	authServer.SetSiteRouters(r.siteRouters)
-	if err := grpc.StartServer(r.cfg.GRPCPort, authServer, r.grpcTLSCert); err != nil {
+	if r.agentTokens != nil {
+		authServer.SetAgentTokens(r.agentTokens, r.metrics.AgentAuthRefused)
+	}
+	if err := grpc.StartServer(r.cfg.GRPCPort, authServer, r.grpcCert); err != nil {
 		log.Errorf("gRPC server error: %v", err)
 	}
 }
@@ -1497,10 +1527,14 @@ func (r *Router) watchPolicyReload() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGHUP)
 	for range sigCh {
-		if r.cfg.PolicyFile == "" && r.cfg.PolicyModelDir == "" && r.cfg.AuthConfigFile == "" && r.cfg.AdminTokensFile == "" {
-			log.Info("SIGHUP received but none of --policy-file, --policy-model-dir, --auth-config-file or --admin-tokens-file is configured — ignoring")
+		if r.cfg.PolicyFile == "" && r.cfg.PolicyModelDir == "" && r.cfg.AuthConfigFile == "" && r.cfg.AdminTokensFile == "" && r.cfg.AgentTokenPublicKeysFile == "" {
+			log.Info("SIGHUP received but none of --policy-file, --policy-model-dir, --auth-config-file, --admin-tokens-file or --agent-token-public-keys-file is configured — ignoring")
 			continue
 		}
+		// The agent token public keys (a removed key ends its agents'
+		// sessions), and the gRPC certificate they verify the router with.
+		r.ReloadAgentTokenKeys()
+		r.ReloadGRPCCertificate()
 
 		// Reload auth providers on every SIGHUP. When --auth-config-file is set this
 		// re-parses the file and re-reads HIVENET_ROUTER_ADMIN_API_KEYS from ENV, enabling
@@ -2407,6 +2441,15 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// An agent with a signed agent token registers as the replica its token
+	// names, never as another.
+	if err := r.checkSignedRegistration(session, payload.ReplicaID); err != nil {
+		log.Warnf("handleAgentRegister: agent %s refused: %v", shortID(peerID), err)
+		r.sessionManager.DeleteSession(payload.SessionToken)
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+
 	// Bind the peer ID to the session so that heartbeat and routing-signal
 	// handlers can resolve the agent in O(1) via session.PeerID instead of
 	// scanning the full agent registry with ForEach. A session can be bound to
@@ -2459,7 +2502,18 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	}
 
 	agent := domain.NewAgent(peerID, metadata, payload.SessionToken)
-	connected := r.installAgent(agent)
+	var connected bool
+	if session.Replica != "" {
+		var err error
+		if connected, err = r.installSignedAgent(agent); err != nil {
+			r.refuseRegistration(peerID, payload.SessionToken)
+			log.Warnf("handleAgentRegister: agent %s refused: %v", shortID(peerID), err)
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+	} else {
+		connected = r.installAgent(agent)
+	}
 	r.storage.RegisterAgent(peerID, metadata, payload.SessionToken) //nolint:errcheck // best-effort persistence; in-memory registry is authoritative
 	if !connected {
 		r.storage.UpdateAgentStatus(peerID, false, time.Now()) //nolint:errcheck // best-effort, as above
@@ -2726,6 +2780,11 @@ func (r *Router) agentDisconnected(peerID peer.ID) {
 func (r *Router) installAgent(a *domain.Agent) bool {
 	r.connHealthMu.Lock()
 	defer r.connHealthMu.Unlock()
+	return r.installAgentLocked(a)
+}
+
+// installAgentLocked is installAgent with connHealthMu held.
+func (r *Router) installAgentLocked(a *domain.Agent) bool {
 	connected := r.peerConnected(a.ID)
 	if !connected {
 		a.SetHealthy(false)

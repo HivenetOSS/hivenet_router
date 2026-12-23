@@ -106,6 +106,11 @@ The current agent reads these Hivenet Router environment variables directly:
 
 ```text
 HIVENET_ROUTER_JWT_SECRET
+HIVENET_AGENT_TOKEN
+HIVENET_AGENT_TOKEN_FILE
+HIVENET_AGENT_ROUTER_CA_FILE
+HIVENET_AGENT_ROUTER_TLS_SERVER_NAME
+HIVENET_AGENT_PREFIX_HASH_KEY
 HIVENET_ROUTER_GPU_MODEL
 HIVENET_ROUTER_DEPLOYMENT_ID
 HIVENET_ROUTER_REPLICA_ID
@@ -667,7 +672,11 @@ Request-per-minute quota buckets remain in memory even when the Badger quota bac
 
 | Flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
-| `--jwt-secret-file` | `HIVENET_ROUTER_JWT_SECRET` | Required | Read the shared agent secret from a file, or provide its raw value through the environment |
+| `--jwt-secret-file` | `HIVENET_ROUTER_JWT_SECRET` | Required without signed agent tokens | Read the shared agent secret from a file, or provide its raw value through the environment |
+| `--agent-token-public-keys-file` | `HIVENET_ROUTER_AGENT_TOKEN_PUBLIC_KEYS_FILE` | Empty (JWT secret) | [Signed agent tokens](/security/agent-tokens): one or two Ed25519 public keys that verify the agents' tokens; re-read every minute and on `SIGHUP`. Needs `--agent-token-audience` and `--grpc-tls-cert-file` |
+| `--agent-token-audience` | `HIVENET_ROUTER_AGENT_TOKEN_AUDIENCE` | Empty | The pool name signed agent tokens must be issued for |
+| `--grpc-tls-cert-file`, `--grpc-tls-key-file` | `HIVENET_ROUTER_GRPC_TLS_CERT_FILE`, `HIVENET_ROUTER_GRPC_TLS_KEY_FILE` | Empty (derived from the JWT secret) | Certificate and key of the agents' gRPC endpoint, re-read every minute and on `SIGHUP`. Required with signed agent tokens, refused without them |
+| `--prefix-hash-key-file` | `HIVENET_ROUTER_PREFIX_HASH_KEY` | Empty (derived from the JWT secret) | Key of the prompt prefix hashes agents report, the same on routers and agents, at least 32 bytes; not a credential. With signed agent tokens and no key, prefix-aware routing is off |
 | `--auth-config-file` | `HIVENET_ROUTER_AUTH_CONFIG` | Empty | Path to `auth.yaml` |
 | `--admin-tokens-file` | `HIVENET_ROUTER_ADMIN_TOKENS_FILE` | Empty | [Scoped admin tokens](/use-the-api/admin-endpoints#scoped-admin-tokens): each token's name, SHA-256 and scopes; re-read every minute. Not with `HIVENET_ROUTER_ADMIN_API_KEYS` |
 | `--trusted-proxies` | `HIVENET_ROUTER_TRUSTED_PROXIES` | Empty | Proxies (addresses or CIDRs, comma-separated) whose `X-Forwarded-For` and `X-Real-IP` give the client's address in the audit and access logs. Empty: no proxy is trusted. See [Source IP and proxies](/observability/audit-logging#source-ip-and-proxies) |
@@ -693,7 +702,7 @@ An invalid value stops startup.
 
 ### Agent JWT secret
 
-The router requires a shared secret containing at least:
+Without [signed agent tokens](/security/agent-tokens), the router requires a shared secret containing at least:
 
 ```text
 32 bytes
@@ -977,7 +986,12 @@ The complete current router flag set is:
 | — | `HIVENET_ROUTER_BILLING_SPOOL_DIR` | Empty (outage buffer in memory) |
 | — | `HIVENET_ROUTER_BILLING_TTL` | `45s` |
 | — | `HIVENET_ROUTER_BILLING_STALE_CEILING` | `2h` |
-| `--jwt-secret-file` | `HIVENET_ROUTER_JWT_SECRET` contains the raw value | Required |
+| `--jwt-secret-file` | `HIVENET_ROUTER_JWT_SECRET` contains the raw value | Required without signed agent tokens |
+| `--agent-token-public-keys-file` | `HIVENET_ROUTER_AGENT_TOKEN_PUBLIC_KEYS_FILE` | Empty |
+| `--agent-token-audience` | `HIVENET_ROUTER_AGENT_TOKEN_AUDIENCE` | Empty |
+| `--grpc-tls-cert-file` | `HIVENET_ROUTER_GRPC_TLS_CERT_FILE` | Empty |
+| `--grpc-tls-key-file` | `HIVENET_ROUTER_GRPC_TLS_KEY_FILE` | Empty |
+| `--prefix-hash-key-file` | `HIVENET_ROUTER_PREFIX_HASH_KEY` contains the raw value | Empty |
 | `--auth-config-file` | `HIVENET_ROUTER_AUTH_CONFIG` | Empty |
 | `--admin-tokens-file` | `HIVENET_ROUTER_ADMIN_TOKENS_FILE` | Empty |
 | `--trusted-proxies` | `HIVENET_ROUTER_TRUSTED_PROXIES` | Empty |
@@ -1109,7 +1123,11 @@ The agent never forwards the client's router credentials to the backend: `Author
 | `--router-p2p` | — | `/ip4/127.0.0.1/tcp/9000` | Unused; retained for CLI compatibility |
 | `--identity-path` | — | `./agent_identity.key` | Persistent Ed25519 libp2p private-key file |
 | `--p2p-listen-port` | — | `0` | Local libp2p port, bound to `127.0.0.1` only (`0` = random). Agents dial the router and need no inbound port |
-| `--jwt-secret-file` | `HIVENET_ROUTER_JWT_SECRET` | Required | Shared agent-authentication secret |
+| `--jwt-secret-file` | `HIVENET_ROUTER_JWT_SECRET` | Required without a signed agent token | Shared agent-authentication secret; not with a signed agent token |
+| `--agent-token-file` | `HIVENET_AGENT_TOKEN_FILE` (or the token itself in `HIVENET_AGENT_TOKEN`) | Empty | [Signed agent token](/security/agent-tokens) for this replica, read at every authentication |
+| `--router-ca-file` | `HIVENET_AGENT_ROUTER_CA_FILE` | Empty | CA certificates the routers' gRPC certificates must chain to; required with a signed agent token |
+| `--router-tls-server-name` | `HIVENET_AGENT_ROUTER_TLS_SERVER_NAME` | Empty | Name the routers' certificates must carry, instead of each address's host |
+| `--prefix-hash-key-file` | `HIVENET_AGENT_PREFIX_HASH_KEY` contains the raw value | Empty | The routers' prefix-hash key, at least 32 bytes; with a signed agent token and no key, the agent reports no prompt prefixes |
 
 ### Router discovery
 
@@ -1518,6 +1536,8 @@ Agent startup or authentication fails for conditions including:
 | Dynamic client-auth mode | Restart | Cannot switch to or from dynamic mode through SIGHUP |
 | Network addresses and ports | Restart | Listen sockets are created at startup |
 | JWT secret | Coordinated router and agent restart | Changes gRPC identity and agent authentication |
+| Agent token public keys, gRPC certificate | Every minute, or `SIGHUP` | A file that cannot be used leaves the one in use; see [signed agent tokens](/security/agent-tokens) |
+| Agent token file | Next agent authentication | Replica, reservation and country stay those of the startup token: other values need an agent restart |
 | Provider API keys | Router restart | Provider adapters are built at startup |
 | Quota backend | Router restart | Rate limiter is built at startup |
 | Storage path or TTL | Router restart | Database is opened at startup |

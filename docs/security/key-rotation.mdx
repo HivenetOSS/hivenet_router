@@ -286,7 +286,19 @@ The file of `--metrics-bearer-token-file` may hold two tokens, one per line, and
 
 A file that is empty, unreadable or holds more than two tokens is refused, with an error in the log, and the tokens in use stay: an emptied file never opens `/metrics`. A token set with `HIVENET_ROUTER_METRICS_BEARER_TOKEN` instead of the file is fixed until a restart.
 
+## Rotate the agent signing key
+
+With [signed agent tokens](/security/agent-tokens) no restart is needed: the router accepts two public keys at once and re-reads its file every minute.
+
+1. Add the next public key to the routers' `--agent-token-public-keys-file`, next to the current one.
+2. Sign every replica's token with the next key, and write each over its agent's `--agent-token-file`. Agents read the file at every authentication.
+3. After the longest token lifetime (24 hours by default), remove the old public key. A session still opened with an old-key token ends at once, and its agent authenticates again with its new token.
+
+To revoke a leaked key, remove it from the file at once: the agents whose tokens it signed are disconnected within a minute (or at once with `SIGHUP`) and cannot come back with those tokens.
+
 ## Rotate the agent JWT secret
+
+With signed agent tokens the JWT secret is not used: delete it from the routers and the agents instead of rotating it (see [Switch a site to signed tokens](/security/agent-tokens#switch-a-site-to-signed-tokens)).
 
 The router and every agent use one shared secret for:
 

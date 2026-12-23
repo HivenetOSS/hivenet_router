@@ -156,6 +156,10 @@ type RouterMetrics struct {
 	// cache-salt secret differs from this router's (SetCacheSaltSecretMismatch).
 	cacheSaltSecretMismatch prometheus.Gauge
 
+	// agentAuthRefused counts agents refused with a signed agent token, by
+	// reason (AgentAuthRefused).
+	agentAuthRefused *prometheus.CounterVec
+
 	// tenantQuotaRPMLimit exposes the configured RPM limit per tenant (0 = unlimited).
 	// Populated only for keys on the legacy flat quota shape. Per-model keys
 	// leave this series at its seeded 0 value — see tenantPerModelQuotaRPMLimit
@@ -548,6 +552,10 @@ func NewRouterMetrics() *RouterMetrics {
 			Name: "hivenet_cache_isolation_enabled",
 			Help: "1 when the router isolates tenants' prefix caches on the engines that support it (cache salt on), else 0.",
 		}),
+		agentAuthRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hivenet_agent_auth_refused_total",
+			Help: "Agents refused with signed agent tokens, by reason: malformed, signature, expired, audience, claims, claim_mismatch (declared model, reservation or country differs from the token), replica_mismatch (registered replica differs from the token), duplicate_replica (another connected agent has the replica), revoked (session ended by a removed public key).",
+		}, []string{"reason"}),
 		cacheSaltSecretMismatch: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "hivenet_cache_salt_secret_mismatch",
 			Help: "Live routers of the site whose cache-salt setting differs from this router's: another secret, or the salt off where this one has it on (and the reverse); compared through the shared store.",
@@ -1113,6 +1121,7 @@ func NewRouterMetrics() *RouterMetrics {
 		m.tenantRateLimited,
 		m.cacheIsolationEnabled,
 		m.cacheSaltSecretMismatch,
+		m.agentAuthRefused,
 		m.tenantQuotaRPMLimit,
 		m.tenantQuotaTPDLimit,
 		m.tenantPerModelQuotaRPMLimit,
@@ -2412,6 +2421,26 @@ func (m *RouterMetrics) RegisterTLSCertReloadFailures(listener string, failures 
 // SetHealthHandler makes the metrics server answer /health and /ready with h
 // (the HTTP API's own handlers).
 func (m *RouterMetrics) SetHealthHandler(h http.Handler) { m.health.Store(&h) }
+
+// RegisterGRPCTLSCertExpiry registers
+// hivenet_grpc_tls_cert_expiry_timestamp_seconds: the expiry of the
+// certificate the agents' gRPC endpoint serves from files, read at every
+// scrape. Call once, at startup, only with --grpc-tls-cert-file.
+func (m *RouterMetrics) RegisterGRPCTLSCertExpiry(notAfter func() time.Time) {
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "hivenet_grpc_tls_cert_expiry_timestamp_seconds",
+		Help: "Unix time at which the certificate the agents' gRPC endpoint serves expires.",
+	}, func() float64 { return float64(notAfter().Unix()) }))
+}
+
+// AgentAuthRefused counts an agent refused with a signed agent token
+// (hivenet_agent_auth_refused_total).
+func (m *RouterMetrics) AgentAuthRefused(reason string) {
+	if m == nil || reason == "" {
+		return
+	}
+	m.agentAuthRefused.WithLabelValues(reason).Inc()
+}
 
 // SetCacheSaltSecretMismatch sets hivenet_cache_salt_secret_mismatch.
 func (m *RouterMetrics) SetCacheSaltSecretMismatch(n int) {

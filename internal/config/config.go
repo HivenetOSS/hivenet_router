@@ -116,8 +116,44 @@ type Config struct {
 
 	// Security
 	// JWTSecret is the shared HMAC-SHA256 key used to sign and verify agent JWTs.
-	// Must match between router and all agents. Required — startup fails if empty.
+	// Must match between router and all agents. Required — startup fails if
+	// empty — unless agents authenticate with signed agent tokens
+	// (AgentTokenPublicKeysFile), which leave it unused.
 	JWTSecret string
+
+	// AgentTokenPublicKeysFile turns on signed agent tokens: agents present a
+	// token signed for them with an Ed25519 key they never hold, the router
+	// verifies it with the public keys of this file (one, or two during a
+	// rotation; re-read every minute and on SIGHUP), and the model,
+	// reservation and country an agent declares must be the token's. Tokens
+	// signed with the JWT secret are refused. Requires AgentTokenAudience,
+	// GRPCTLSCertFile and GRPCTLSKeyFile.
+	// Env: HIVENET_ROUTER_AGENT_TOKEN_PUBLIC_KEYS_FILE.
+	// Flag: --agent-token-public-keys-file.
+	AgentTokenPublicKeysFile string
+	// AgentTokenAudience is the name a signed agent token must be issued for
+	// (the router pool): a token for another pool is refused.
+	// Env: HIVENET_ROUTER_AGENT_TOKEN_AUDIENCE. Flag: --agent-token-audience.
+	AgentTokenAudience string
+	// AgentTokenReload is how often the public keys file is re-read.
+	// Default 1m; no flag (tests shorten it).
+	AgentTokenReload time.Duration
+
+	// GRPCTLSCertFile and GRPCTLSKeyFile are the certificate and key the
+	// agents' gRPC endpoint serves, re-read every minute so a renewed
+	// certificate is picked up. Empty: a certificate derived from the JWT
+	// secret, which agents pin. Required with signed agent tokens.
+	// Env: HIVENET_ROUTER_GRPC_TLS_CERT_FILE, HIVENET_ROUTER_GRPC_TLS_KEY_FILE.
+	// Flags: --grpc-tls-cert-file, --grpc-tls-key-file.
+	GRPCTLSCertFile string
+	GRPCTLSKeyFile  string
+
+	// PrefixHashKey keys the prefix block hashes agents report for
+	// prefix-aware routing; agents hold the same key. Not a credential.
+	// Empty: derived from the JWT secret, or, with signed agent tokens,
+	// prefix-aware routing is off. Env: HIVENET_ROUTER_PREFIX_HASH_KEY.
+	// Flag: --prefix-hash-key-file.
+	PrefixHashKey string
 
 	// Cross-site redirect (internal/redirect, contract 3 v3). SiteID is this
 	// router's site ID in the sibling map; empty (the default) disables
@@ -616,6 +652,7 @@ func DefaultConfig() *Config {
 		ClientWriteTimeout:           60 * time.Second,
 		AdminTokensReload:            time.Minute,
 		AdminStreamRecheck:           25 * time.Second,
+		AgentTokenReload:             time.Minute,
 
 		// Semantic decision log queue (the log itself is off unless a path is set).
 		SemanticDecisionLogBuffer: 4096,
@@ -847,6 +884,21 @@ func LoadFromEnv() *Config {
 	}
 	if v := os.Getenv("HIVENET_ROUTER_ADMIN_TOKENS_FILE"); v != "" {
 		cfg.AdminTokensFile = v
+	}
+	if v := os.Getenv("HIVENET_ROUTER_AGENT_TOKEN_PUBLIC_KEYS_FILE"); v != "" {
+		cfg.AgentTokenPublicKeysFile = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("HIVENET_ROUTER_AGENT_TOKEN_AUDIENCE"); v != "" {
+		cfg.AgentTokenAudience = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("HIVENET_ROUTER_GRPC_TLS_CERT_FILE"); v != "" {
+		cfg.GRPCTLSCertFile = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("HIVENET_ROUTER_GRPC_TLS_KEY_FILE"); v != "" {
+		cfg.GRPCTLSKeyFile = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("HIVENET_ROUTER_PREFIX_HASH_KEY"); v != "" {
+		cfg.PrefixHashKey = strings.TrimSpace(v)
 	}
 	if v := os.Getenv("HIVENET_ROUTER_TRUSTED_PROXIES"); v != "" {
 		if err := ValidateTrustedProxies(SplitList(v)); err != nil {
@@ -1090,7 +1142,36 @@ type AgentConfig struct {
 
 	// JWTSecret is the shared HMAC-SHA256 key used to sign agent JWTs presented
 	// to the router at authentication time. Must match the router's JWTSecret.
+	// Not used with a signed agent token (AgentToken).
 	JWTSecret string
+
+	// AgentToken is a signed agent token: issued for this replica, with its
+	// model, reservation and country, by whoever holds the signing key. It
+	// replaces JWTSecret, which must then be unset. Read from AgentTokenFile
+	// at every authentication when that is set, so a renewed token is used
+	// without a restart. Env: HIVENET_AGENT_TOKEN.
+	AgentToken string
+	// AgentTokenFile is the file AgentToken is read from.
+	// Env: HIVENET_AGENT_TOKEN_FILE. Flag: --agent-token-file.
+	AgentTokenFile string
+
+	// RouterCAFile holds the CA certificates (PEM) that the routers' gRPC
+	// certificates must chain to; only they are trusted, never the system's.
+	// Required with a signed agent token, whose routers serve a certificate
+	// from files. Re-read at every connection. Env: HIVENET_AGENT_ROUTER_CA_FILE.
+	// Flag: --router-ca-file.
+	RouterCAFile string
+	// RouterTLSServerName is the name the routers' certificates must carry,
+	// instead of the host of each router address (for addresses that are
+	// IPs). Env: HIVENET_AGENT_ROUTER_TLS_SERVER_NAME.
+	// Flag: --router-tls-server-name.
+	RouterTLSServerName string
+
+	// PrefixHashKey keys the prefix block hashes; it must be the router's.
+	// Empty: derived from JWTSecret, or, with a signed agent token, prefix
+	// reporting is off. Env: HIVENET_AGENT_PREFIX_HASH_KEY.
+	// Flag: --prefix-hash-key-file.
+	PrefixHashKey string
 
 	// RoutingSignalInterval controls how often the agent pushes fresh engine and
 	// hardware metrics to the router's /routing-signals endpoint, independently
@@ -1160,6 +1241,16 @@ type AgentConfig struct {
 	Capability string
 }
 
+// SignedAgentTokens reports whether the agent authenticates with a signed
+// agent token rather than the shared JWT secret.
+func (c *AgentConfig) SignedAgentTokens() bool {
+	return c.AgentToken != "" || c.AgentTokenFile != ""
+}
+
+// SignedAgentTokens reports whether agents authenticate with signed agent
+// tokens rather than the shared JWT secret.
+func (c *Config) SignedAgentTokens() bool { return c.AgentTokenPublicKeysFile != "" }
+
 // BuildVersion is the agent version, injected at build time via
 //
 //	-ldflags="-X hivenet_router/internal/config.BuildVersion=<sha>"
@@ -1171,6 +1262,11 @@ var BuildVersion = "dev"
 func DefaultAgentConfig() *AgentConfig {
 	return &AgentConfig{
 		JWTSecret:              os.Getenv("HIVENET_ROUTER_JWT_SECRET"),
+		AgentToken:             strings.TrimSpace(os.Getenv("HIVENET_AGENT_TOKEN")),
+		AgentTokenFile:         strings.TrimSpace(os.Getenv("HIVENET_AGENT_TOKEN_FILE")),
+		RouterCAFile:           strings.TrimSpace(os.Getenv("HIVENET_AGENT_ROUTER_CA_FILE")),
+		RouterTLSServerName:    strings.TrimSpace(os.Getenv("HIVENET_AGENT_ROUTER_TLS_SERVER_NAME")),
+		PrefixHashKey:          strings.TrimSpace(os.Getenv("HIVENET_AGENT_PREFIX_HASH_KEY")),
 		BackendAPIKey:          strings.TrimSpace(os.Getenv("HIVENET_ROUTER_BACKEND_API_KEY")),
 		Model:                  "", // Auto-detected from backend if empty
 		Capacity:               10,

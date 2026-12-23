@@ -83,6 +83,7 @@
         "icon": "lock",
         "pages": [
           "security/authentication-overview",
+          "security/agent-tokens",
           "security/api-keys",
           "security/auth-yaml-reference",
           "security/model-restrictions",

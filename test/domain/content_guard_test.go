@@ -32,7 +32,8 @@ var notContent = map[string]string{
 // notContentArgs lists log-call arguments that match a content name but
 // hold no customer content: "<package path>.<func>: <expr>": reason.
 var notContentArgs = map[string]string{
-	"internal/agent.Agent.authenticate: authResp.Message": "the router's reason for refusing the agent's registration",
+	"internal/agent.Agent.sendAuth: authResp.Message":     "the router's reason for refusing the agent's registration",
+	"internal/auth.refused: args":                         "the reason an agent token is refused: claim names and the token's own claims, no customer content",
 	"internal/agent.readVersionField: url":                "the engine's version endpoint, built from the operator's backend URL",
 	"internal/agent.forwardOpenAIChatCompletion: baseURL": "the operator's backend endpoint",
 	"internal/agent.forwardStreamingResponse: baseURL":    "the operator's backend endpoint",
