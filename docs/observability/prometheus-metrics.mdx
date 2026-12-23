@@ -1826,8 +1826,10 @@ These series exist only when [cross-site redirect](/routing/cross-site-redirect)
 | `hivenet_wake_holds_total` | Counter | `model`, `pool`, `outcome` | Holds that ended: `woken` (released), `expired` (budget ran out), `full` (a hold limit was reached), `gone` (the client left) |
 | `hivenet_wake_hold_seconds` | Histogram | `model`, `pool` | How long released requests were held; expired and abandoned holds are not observed |
 | `hivenet_forward_refused_total` | Counter | `reason` | Requests refused at the [forward slots](/reference/configuration-reference#concurrent-forwards): `ceiling` (`503 no_capacity`: the router was at its ceiling of forwards in flight, `--max-forwards`) or `no_slot` (`429 concurrency_limit_exceeded`: a request above its pool's share found no free slot within `HIVENET_ROUTER_FORWARD_SLOT_WAIT`). Alert when `ceiling` grows: the router needs more memory and a higher ceiling, or the site more routers |
+| `hivenet_wake_limit_refused_total` | Counter | `scope` | Requests for a model at zero refused with `429 wake_limit_exceeded`, by the [wake limit](/routing/hold-at-zero#wake-limits) that refused them: `owner` or `total`. No tenant label: the audit log records the tenant of each refused request |
+| `hivenet_wakes_started_total` | Counter | `model`, `pool` | Wakes from zero a request of this router started while a wake limit is set; requests that joined a wake in progress are not counted. `pool` is always `""` (the shared pool) |
 
-Sum `hivenet_pending_demand` across the routers of a site to get its demand for a model, keeping `pool` when an autoscaler wakes one reservation's replicas.
+Sum `hivenet_pending_demand` across the routers of a site to get its demand for a model, keeping `pool` when an autoscaler wakes one reservation's replicas. Sum the two wake-limit counters across the routers of a site too.
 
 ## Per-request duration by agent
 

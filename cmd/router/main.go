@@ -141,6 +141,8 @@ func main() {
 	wakeHoldMax := flag.Int("wake-hold-max", cfg.WakeHoldMax, "Most requests held per model and pool while it wakes, shared fairly among the key owners holding requests for it; more get 503 model_waking (env: HIVENET_ROUTER_WAKE_HOLD_MAX)")
 	wakeHoldMaxPerKey := flag.Int("wake-hold-max-per-key", cfg.WakeHoldMaxPerKey, "Most requests held per API key and model while it wakes (env: HIVENET_ROUTER_WAKE_HOLD_MAX_PER_KEY)")
 	wakeHoldMaxTotal := flag.Int("wake-hold-max-total", cfg.WakeHoldMaxTotal, "Most requests held across all models; bounds the memory held requests use (env: HIVENET_ROUTER_WAKE_HOLD_MAX_TOTAL)")
+	wakeLimitPerOwner := flag.Int("wake-limit-per-owner", cfg.WakeLimitPerOwner, "Most models one owner may wake from zero in the shared pool per sliding hour at this location; more get 429 wake_limit_exceeded; 0 = no limit (env: HIVENET_ROUTER_WAKE_LIMIT_PER_OWNER)")
+	wakeLimitTotal := flag.Int("wake-limit-total", cfg.WakeLimitTotal, "Most models all owners together may wake from zero in the shared pool per sliding hour at this location; 0 = no limit (env: HIVENET_ROUTER_WAKE_LIMIT_TOTAL)")
 	drainGrace := flag.Duration("drain-grace", cfg.DrainGrace, "On SIGTERM, how long to wait for inference requests in progress (streams, held requests) before closing them; the router exits as soon as they are done. Set it to the longest a request can live: the hold budget plus --request-timeout (env: HIVENET_ROUTER_DRAIN_GRACE)")
 	drainDelay := flag.Duration("drain-delay", cfg.DrainDelay, "On SIGTERM, how long the router goes on accepting and serving requests while it already reports not ready, so that a load balancer stops sending requests here before the listener closes; 0 closes it at once. Add it to the container's termination grace (env: HIVENET_ROUTER_DRAIN_DELAY)")
 	wakeKeepAlive := flag.Duration("wake-keepalive", cfg.WakeKeepAlive, "Delay before, and interval between, keepalive bytes sent to a held request; 0 disables them (env: HIVENET_ROUTER_WAKE_KEEPALIVE)")
@@ -351,6 +353,13 @@ func main() {
 	}
 	cfg.WakeHoldBudget, cfg.WakeKeepAlive = *wakeHoldBudget, *wakeKeepAlive
 	cfg.WakeHoldMax, cfg.WakeHoldMaxPerKey, cfg.WakeHoldMaxTotal = *wakeHoldMax, *wakeHoldMaxPerKey, *wakeHoldMaxTotal
+	if *wakeLimitPerOwner < 0 {
+		log.Fatalf("--wake-limit-per-owner must be >= 0, got %d", *wakeLimitPerOwner)
+	}
+	if *wakeLimitTotal < 0 {
+		log.Fatalf("--wake-limit-total must be >= 0, got %d", *wakeLimitTotal)
+	}
+	cfg.WakeLimitPerOwner, cfg.WakeLimitTotal = *wakeLimitPerOwner, *wakeLimitTotal
 	// Any invalid redirect setting stops startup rather than silently
 	// disabling or weakening cross-site redirect.
 	switch {
@@ -546,6 +555,8 @@ func main() {
 		log.Infof("  Overload spill:      %v", cfg.RedirectOverloadSpill)
 		log.Infof("  Hold at zero:        budget %v, at most %d per model / %d per key and model / %d in total, keepalive %v",
 			cfg.WakeHoldBudget, cfg.WakeHoldMax, cfg.WakeHoldMaxPerKey, cfg.WakeHoldMaxTotal, cfg.WakeKeepAlive)
+		log.Infof("  Wake limits:         %d per owner / %d in total, per sliding hour (0 = none)",
+			cfg.WakeLimitPerOwner, cfg.WakeLimitTotal)
 	} else {
 		log.Info("  Site ID:             (not configured — redirect disabled)")
 	}

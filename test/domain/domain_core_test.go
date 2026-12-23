@@ -200,3 +200,11 @@ func TestGetMessageTextContent(t *testing.T) {
 		t.Errorf("multimodal text = %q, want ab", got)
 	}
 }
+
+// wake_limit_exceeded is a 429: the client may retry later, after the
+// Retry-After the router sends.
+func TestHTTPStatusFor_WakeLimitExceeded(t *testing.T) {
+	if got := domain.HTTPStatusFor(domain.ErrCodeWakeLimitExceeded); got != http.StatusTooManyRequests {
+		t.Errorf("HTTPStatusFor(wake_limit_exceeded) = %d, want 429", got)
+	}
+}

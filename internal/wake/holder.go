@@ -234,6 +234,19 @@ func (h *Holder) Demand() map[string]int {
 	return out
 }
 
+// Pending reports whether this router holds requests for poolKey, or has
+// released ones still in its pending demand: a wake of the pool is under
+// way here.
+func (h *Holder) Pending(poolKey string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m, ok := h.models[poolKey]
+	return ok && (m.holds > 0 || len(m.demand) > 0)
+}
+
 // overShare reports whether owner already holds its fair share of m:
 // PerModel divided among the owners holding requests for it. An owner that
 // holds nothing is never over its share (each owner gets at least one slot

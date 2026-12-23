@@ -261,6 +261,18 @@ type RouterMetrics struct {
 	// Labels: model.
 	wakeHoldSeconds *prometheus.HistogramVec
 
+	// wakeLimitRefused counts requests refused with 429 wake_limit_exceeded,
+	// by the limit that refused them: owner (the key owner's own limit) or
+	// total (all owners at this location). No tenant label: the audit log
+	// records the tenant of each refused request.
+	// Labels: scope.
+	wakeLimitRefused *prometheus.CounterVec
+
+	// wakesStarted counts the wakes from zero a request of this router
+	// started while wake limits are on (requests joining a wake in progress
+	// are not counted). Labels: model, pool.
+	wakesStarted *prometheus.CounterVec
+
 	// admissionOccupancyTokens is the current weighted in-flight token sum (Σw)
 	// for a model — the numerator of the occupancy-vs-budget utilization.
 	admissionOccupancyTokens *prometheus.GaugeVec
@@ -660,6 +672,20 @@ func NewRouterMetrics() *RouterMetrics {
 				Name:    "hivenet_wake_hold_seconds",
 				Help:    "How long requests released by a model waking were held, in seconds, by pool.",
 				Buckets: []float64{1, 5, 10, 30, 60, 120, 180, 240, 300, 450, 600, 900},
+			},
+			[]string{"model", "pool"},
+		),
+		wakeLimitRefused: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "hivenet_wake_limit_refused_total",
+				Help: "Requests for a model at zero refused with 429 wake_limit_exceeded, by the limit that refused them (owner, total).",
+			},
+			[]string{"scope"},
+		),
+		wakesStarted: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "hivenet_wakes_started_total",
+				Help: "Wakes from zero started by a request of this router while wake limits are on, by model and pool (\"\" for the shared one).",
 			},
 			[]string{"model", "pool"},
 		),
@@ -1141,6 +1167,8 @@ func NewRouterMetrics() *RouterMetrics {
 		m.wakeHolds,
 		m.forwardRefused,
 		m.wakeHoldSeconds,
+		m.wakeLimitRefused,
+		m.wakesStarted,
 		m.admissionOccupancyTokens,
 		m.admissionBudgetTokens,
 		m.admissionInflightRequests,
@@ -1529,6 +1557,18 @@ func (m *RouterMetrics) ForwardRefused(reason string) {
 		return
 	}
 	m.forwardRefused.WithLabelValues(reason).Inc()
+}
+
+// WakeLimitRefused counts a request refused by a wake limit of the given
+// scope ("owner" or "total").
+func (m *RouterMetrics) WakeLimitRefused(scope string) {
+	m.wakeLimitRefused.WithLabelValues(scope).Inc()
+}
+
+// WakeStarted counts a wake from zero a request of this router started in
+// the model's pool ("" for the shared one).
+func (m *RouterMetrics) WakeStarted(model, pool string) {
+	m.wakesStarted.WithLabelValues(model, pool).Inc()
 }
 
 // RegisterPendingDemand publishes hivenet_pending_demand{model, pool}:

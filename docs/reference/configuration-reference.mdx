@@ -697,6 +697,8 @@ These settings apply when `--site-id` is set, to models that the sibling map pla
 | `--wake-hold-max-per-key` | `HIVENET_ROUTER_WAKE_HOLD_MAX_PER_KEY` | `20` | Most requests held per API key and model |
 | `--wake-hold-max-total` | `HIVENET_ROUTER_WAKE_HOLD_MAX_TOTAL` | `1000` | Most requests held across all models; bounds the memory held request bodies use |
 | `--wake-keepalive` | `HIVENET_ROUTER_WAKE_KEEPALIVE` | `15s` | Delay before, and interval between, the keepalive bytes a held request receives; `0` disables them |
+| `--wake-limit-per-owner` | `HIVENET_ROUTER_WAKE_LIMIT_PER_OWNER` | `0` | Most models one key owner may wake from zero in the shared pool per sliding hour at this location; more get `429 wake_limit_exceeded`; `0` disables it ([Wake limits](/routing/hold-at-zero#wake-limits)) |
+| `--wake-limit-total` | `HIVENET_ROUTER_WAKE_LIMIT_TOTAL` | `0` | Most models all owners together may wake from zero in the shared pool per sliding hour at this location; `0` disables it |
 
 An invalid value stops startup.
 

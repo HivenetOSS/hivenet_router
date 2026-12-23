@@ -139,6 +139,7 @@ Clients should therefore handle:
 | `billing_unavailable` | `503` | `router` | The [billing service](/security/billing) cannot be reached and the router has no recent answer for this account (fail closed); retry after `Retry-After` |
 | None (`error.type` is `service_unavailable`) | `503` | `router` | The audit log cannot keep up, so the router rejects requests it cannot record ([Audit log unavailable](#audit-log-unavailable)) |
 | `model_waking` | `503` | `router` | A model scaled to zero on this site did not wake within the hold budget, too many requests already wait for it, or it woke but the admission gate had no room for a released request before its hold budget ended ([Hold at zero](/routing/hold-at-zero)) |
+| `wake_limit_exceeded` | `429` | `router` | A model scaled to zero on this site would need a wake, and the key owner's wake limit, or the limit for all owners at this location, is reached ([Wake limits](/routing/hold-at-zero#wake-limits)) |
 | `backend_error` | `500` or `502` | `router` or `backend` | Unexpected internal, backend, provider, or response-format failure |
 | `request_timeout` | `504` | `router` | The router-side request deadline expired |
 | `stream_truncated` | `200` (in-stream frame) | `router` | An upstream stream was cut short mid-generation after the response started |
@@ -465,6 +466,28 @@ The message differs in each case; see [`model_waking`](/routing/hold-at-zero#mod
 ```
 
 `retry_after` repeats the `Retry-After` header, in seconds. Retry after that delay. To have the retry recognized as the same request, send a UUID of your own in `X-Client-Request-ID` (or `X-Request-ID`) and resend the same one; the router ignores an ID that is not a UUID. If the router already sent keepalive bytes to the held request, the status on the wire is `200` and this error is written in the body instead: as a final SSE event for a streaming request, as the JSON envelope after leading spaces otherwise.
+
+### `wake_limit_exceeded`
+
+```text
+HTTP 429
+Retry-After: 1800
+```
+
+Returned only for a request for a model that [hold at zero](/routing/hold-at-zero) would wake from zero in the shared pool, when starting that wake would go over a [wake limit](/routing/hold-at-zero#wake-limits): the models the key's owner may wake per sliding hour at this location (`--wake-limit-per-owner`), or the models all owners together may wake (`--wake-limit-total`). Requests for a model that is already up, or already waking, are not affected.
+
+```json
+{
+  "error": {
+    "code": "wake_limit_exceeded",
+    "message": "model llama-3-70b is scaled to zero and this key's owner has woken too many models in the last hour; retry in 1800 seconds",
+    "source": "router",
+    "retry_after": 1800
+  }
+}
+```
+
+`retry_after` repeats the `Retry-After` header: the seconds until a wake is expected to free up, between `30` and `3600`. The request was not held and woke nothing. Retry after that delay, or use a model that is already up.
 
 ## Billing errors
 

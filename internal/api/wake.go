@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/domain"
 	"hivenet_router/internal/policy"
+	"hivenet_router/internal/shared"
 	"hivenet_router/internal/wake"
 
 	"github.com/gin-gonic/gin"
@@ -30,6 +32,16 @@ type WakeConfig struct {
 	// sending keepalive bytes, and the interval between them. 0 disables
 	// keepalives.
 	KeepAlive time.Duration
+
+	// Gate holds the wake limits (models woken from zero per owner and in
+	// all, per sliding hour), applied to the shared pool only; nil or a
+	// Gate with no limit applies none. OnWakeLimitRefused is told the
+	// scope (wake.ScopeOwner or wake.ScopeTotal) of each refusal, and
+	// OnWakeStarted the model of each wake a request of this router
+	// started; both may be nil.
+	Gate               *wake.Gate
+	OnWakeLimitRefused func(scope string)
+	OnWakeStarted      func(model string)
 }
 
 // statusClientClosedRequest is the status logged for a request whose client
@@ -39,6 +51,14 @@ const statusClientClosedRequest = 499
 // wakeRetryAfter is the Retry-After of a model_waking answer: the model is
 // still waking, so a retry soon is likely to find it ready.
 const wakeRetryAfter = 30 * time.Second
+
+// wakeMarkMargin is added to the hold budget for how long a started wake
+// counts as in progress, across routers, without news of it: a request held
+// for the whole budget still finds it, and so does its client's retry after
+// the 503 model_waking that ends the hold (Retry-After wakeRetryAfter, well
+// within the margin); a wake that failed is joined for free only that long
+// after the last request that joined it.
+const wakeMarkMargin = 2 * time.Minute
 
 // SetWake enables holding requests for models that are scaled to zero here.
 // Call once during wiring, before the server starts. A nil holder leaves it
@@ -138,6 +158,13 @@ func (h *Handlers) WakeHold() gin.HandlerFunc {
 		if budget == 0 {
 			budget = h.wakeCfg.Budget
 		}
+		// The wake limits, before the request enters the pending demand:
+		// a refused request wakes nothing. Reserved pools are never
+		// limited: their owner pays for the replicas.
+		limited := requestPool(c) == domain.SharedPool && h.wakeCfg.Gate.Enabled()
+		if limited && !h.admitWake(c, model, budget) {
+			return
+		}
 
 		resp := newHeldResponse(c)
 		deadline := time.Now().Add(budget)
@@ -156,6 +183,11 @@ func (h *Handlers) WakeHold() gin.HandlerFunc {
 			// The request leaves the pending demand when it gets an agent
 			// slot, or else when its response starts or it ends.
 			c.Set(ctxKeyHoldDeadline, deadline)
+			if limited {
+				// The wake is over: the next time the model is at zero,
+				// its wake counts again.
+				go h.wakeCfg.Gate.Woken(context.WithoutCancel(c.Request.Context()), model)
+			}
 			c.Request = c.Request.WithContext(policy.WithReleasedFromHold(c.Request.Context(), release))
 			w := newReleasedWriter(c, resp, release)
 			w.keepAliveUntilStart(c.Request.Context(), h.wakeCfg.KeepAlive)
@@ -173,6 +205,43 @@ func (h *Handlers) WakeHold() gin.HandlerFunc {
 			resp.fail(msg)
 		}
 	}
+}
+
+// admitWake applies the wake limits to a request that finds model at zero in
+// the shared pool: it starts a wake (counted to its owner and to all
+// owners), joins one in progress (free), or is refused with 429
+// wake_limit_exceeded and a Retry-After for when a wake frees up. It
+// reports false after writing the refusal. The owner is the key's tenant:
+// without authentication every request has the same one, so the per-owner
+// limit then bounds the whole location. A request refused by a later gate
+// (a 429 from a key limit, a 400) has already started its wake and stays
+// counted: the model wakes for it.
+func (h *Handlers) admitWake(c *gin.Context, model string, budget time.Duration) bool {
+	d := h.wakeCfg.Gate.Start(c.Request.Context(), model, c.GetString("tenant_id"), budget+wakeMarkMargin)
+	switch d.Verdict {
+	case shared.WakeStarted:
+		if h.wakeCfg.OnWakeStarted != nil {
+			h.wakeCfg.OnWakeStarted(model)
+		}
+		return true
+	case shared.WakeJoined:
+		return true
+	}
+	if h.wakeCfg.OnWakeLimitRefused != nil {
+		h.wakeCfg.OnWakeLimitRefused(d.Scope)
+	}
+	secs := int(math.Ceil(d.RetryAfter.Seconds()))
+	msg := fmt.Sprintf("model %s is scaled to zero and this key's owner has woken too many models in the last hour; retry in %d seconds", model, secs)
+	if d.Scope == wake.ScopeTotal {
+		msg = fmt.Sprintf("model %s is scaled to zero and too many models were woken here in the last hour; retry in %d seconds", model, secs)
+	}
+	rerr := domain.NewRouterError(domain.ErrCodeWakeLimitExceeded, msg, domain.SourceRouter)
+	rerr.RetryAfter = secs
+	c.Header("Retry-After", strconv.Itoa(secs))
+	c.Set(auditKeyErrorCode, string(rerr.Code))
+	setRootSpanError(c, rerr)
+	c.AbortWithStatusJSON(http.StatusTooManyRequests, domain.RouterErrorResponse{Error: rerr})
+	return false
 }
 
 // ctxKeyHoldDeadline holds, for a request released by a wake, the time its

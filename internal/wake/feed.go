@@ -79,6 +79,10 @@ type Feed struct {
 
 	routedMu sync.Mutex
 	routed   map[string]time.Time
+
+	// onWoken, when set, is told each pool this router sees go from no
+	// healthy agent to at least one (SetOnWoken); guarded by mu.
+	onWoken func(poolKey string)
 }
 
 // NewFeed returns a Feed that reads the current demand from source: every
@@ -94,6 +98,16 @@ func NewFeed(source func() map[string]DemandEntry, interval time.Duration) *Feed
 		subs:     make(map[chan DemandEntry]bool),
 		routed:   make(map[string]time.Time),
 	}
+}
+
+// SetOnWoken sets fn to be told, from the feed's goroutine, each pool key it
+// sees go from no healthy agent to at least one: the pool woke here. The
+// feed rechecks every interval, so fn hears of it within one. fn must not
+// block. Safe to call while the feed runs.
+func (f *Feed) SetOnWoken(fn func(poolKey string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onWoken = fn
 }
 
 // SetClock replaces the feed's clock. Call it before Run. For tests.
@@ -214,7 +228,11 @@ func (f *Feed) publish() {
 		e.Model, e.Pool = domain.SplitPoolKey(key)
 		e.TS = now
 		e.LastRouted = f.lastRouted(key)
-		if old, ok := f.last[key]; ok && old.same(e) {
+		old, seen := f.last[key]
+		if seen && old.Active == 0 && e.Active > 0 && f.onWoken != nil {
+			f.onWoken(key)
+		}
+		if seen && old.same(e) {
 			continue
 		}
 		f.last[key] = e

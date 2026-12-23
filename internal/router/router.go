@@ -1435,7 +1435,24 @@ func (r *Router) newHTTPServer() *api.Server {
 	}
 	handlers.SetDefaultMaxInflight(r.cfg.DefaultMaxInflightPerReplica)
 	if r.wake != nil { // nil = hold at zero disabled
-		handlers.SetWake(r.wake, api.WakeConfig{Budget: r.cfg.WakeHoldBudget, KeepAlive: r.cfg.WakeKeepAlive})
+		gate := r.wakeGate()
+		if gate != nil && r.demandFeed != nil {
+			// A shared pool that comes up here ends its wake, even when no
+			// request held here is released (the one that started it left,
+			// or every hold expired): its next wake from zero counts again.
+			r.demandFeed.SetOnWoken(func(poolKey string) {
+				if _, pool := domain.SplitPoolKey(poolKey); pool == domain.SharedPool {
+					go gate.Woken(context.Background(), poolKey)
+				}
+			})
+		}
+		handlers.SetWake(r.wake, api.WakeConfig{
+			Budget:             r.cfg.WakeHoldBudget,
+			KeepAlive:          r.cfg.WakeKeepAlive,
+			Gate:               gate,
+			OnWakeLimitRefused: r.metrics.WakeLimitRefused,
+			OnWakeStarted:      func(model string) { r.metrics.WakeStarted(model, domain.SharedPool) },
+		})
 		handlers.SetDemandFeed(r)
 	}
 	handlers.SetIsolation(api.Isolation{
@@ -1470,6 +1487,20 @@ func (r *Router) newHTTPServer() *api.Server {
 	// HTTP, so the HTTP API port need not be open to them.
 	r.metrics.SetHealthHandler(server.HealthHandler())
 	return server
+}
+
+// wakeGate returns the wake limits (--wake-limit-per-owner,
+// --wake-limit-total), counted site-wide through the shared store when one
+// is configured; nil when neither limit is set.
+func (r *Router) wakeGate() *wake.Gate {
+	if r.cfg.WakeLimitPerOwner <= 0 && r.cfg.WakeLimitTotal <= 0 {
+		return nil
+	}
+	var site wake.SiteWakes // a nil *shared.Store must stay a nil interface
+	if r.shared != nil {
+		site = r.shared
+	}
+	return wake.NewGate(r.cfg.WakeLimitPerOwner, r.cfg.WakeLimitTotal, site, r.wake.Pending)
 }
 
 // limiterIdleTTL is how long an occupancy state must sit empty before the GC
