@@ -13,6 +13,8 @@ GET /v1/models/{model}
 
 The list endpoint returns an aggregated catalog. The detail endpoint adds information about each agent serving one model.
 
+Both endpoints show only the agents the calling key can be routed to: the agents [reserved](/routing/dedicated-replicas) for the key's reservation, or the shared agents for a key without one. A model's counts, health, regions, display name, description and `hide_llm` therefore come from those agents only: a key never sees another tenant's replicas, and another tenant's agent cannot change what it reads. The admin view (`GET /admin/models`) shows every agent.
+
 <Note>
   Model discovery is authenticated when API authentication is enabled, but these read-only endpoints do not consume inference request or token quotas.
 </Note>
