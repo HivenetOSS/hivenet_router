@@ -145,9 +145,9 @@ type KeyStoreLoadOptions struct {
 	// keys of an owner whose own last replace is older than MaxAge, or that
 	// was never replaced, are dropped (KeyStoreLoadReport.StaleOwners), so an
 	// owner key-sync stopped replacing does not stay young because other
-	// owners are. A snapshot written without per-owner confirmation times
-	// (single-tenant, or an older router) applies the snapshot's to every
-	// owner.
+	// owners are. A snapshot written without per-owner versions (by a
+	// single-tenant router) is not restored by a multi-tenant one, and the
+	// other way round: it is discarded (see modeMismatch).
 	MaxAge time.Duration
 	// Admit runs the same cross-config admission check the admin handlers run
 	// on writes (validateKeyAdmission), against the policies in force now. A
@@ -422,11 +422,16 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	if len(skipIDs) > 0 {
 		r.ks.skipped.Add(uint64(len(skipIDs)))
 	}
+	var cleanupErr error
 	if drop := append(append([]string(nil), skipIDs...), staleIDs...); len(drop) > 0 {
-		// Best-effort cleanup: a record left behind is skipped again next
-		// time, so a failure here is logged by the caller, not fatal.
-		if err := r.store.DeleteRecords(drop); err != nil && r.onPersistError != nil {
-			r.onPersistError(fmt.Errorf("key store: removing %d skipped or stale record(s): %w", len(drop), err))
+		// A record left behind is not always skipped again: a stale owner's
+		// keys, or an owner whose record was lost, depend on the owner's
+		// state, which the next replace of that owner changes, and the
+		// replace diffs against memory, where those keys no longer are. So a
+		// failed cleanup marks the store dirty (below, once the registry is
+		// installed): the next write rewrites it from memory.
+		if err := r.store.DeleteRecords(drop); err != nil {
+			cleanupErr = fmt.Errorf("key store: removing %d skipped or stale record(s): %w", len(drop), err)
 		}
 	}
 
@@ -448,6 +453,9 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	r.ks.restoredAgeNs.Store(int64(age))
 	r.ks.confirmed.Store(false)
 	r.ks.lastPersistOK.Store(snap.SavedAt.UnixNano())
+	if cleanupErr != nil {
+		r.markDirtyLocked(cleanupErr)
+	}
 	return rep, nil
 }
 
@@ -535,9 +543,6 @@ func (r *DynamicKeyProvider) restoreOwnersLocked(snap *PersistedRegistry, rep *K
 // later Delete) from resurrecting a revoked key on disk. Authenticate never
 // takes persistMu, so a slow disk only delays other admin mutations.
 func (r *DynamicKeyProvider) lockPersist() func() {
-	if r.store == nil {
-		return func() {}
-	}
 	r.persistMu.Lock()
 	return r.persistMu.Unlock
 }

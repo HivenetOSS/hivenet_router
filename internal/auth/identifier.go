@@ -113,8 +113,16 @@ func hasFoldPrefix(s, prefix string) bool {
 //     ideographic space reads as a space), and whitespace at either end
 //     ("admin " reads as "admin").
 //
-// Plain spaces inside and every other printable character are allowed.
+// Plain spaces inside and every other printable character are allowed, up to
+// maxIdentifierBytes: an owner or key ID is part of a store record key, which
+// the store bounds, and labels metrics and logs.
+// maxIdentifierBytes bounds an owner or a key ID.
+const maxIdentifierBytes = 256
+
 func validateIdentifier(label, field, s string) error {
+	if len(s) > maxIdentifierBytes {
+		return fmt.Errorf("auth: %s: %s is %d bytes, more than %d", label, field, len(s), maxIdentifierBytes)
+	}
 	if !utf8.ValidString(s) {
 		return fmt.Errorf("auth: %s: %s must be valid UTF-8", label, field)
 	}

@@ -71,7 +71,11 @@ type DynamicKeyProvider struct {
 	byHash   map[string]*DynamicKeyEntry // SHA-256 hex → entry (for Authenticate)
 	byID     map[string]*DynamicKeyEntry // key ID → entry (for Upsert/Delete)
 	version  string                      // opaque version string, from the upstream key-sync service
-	onChange func()                      // optional, fires after a successful registry mutation
+	onChange func(owners []string)       // optional, fires after a successful registry mutation (nil: every owner)
+
+	// noAllowlist counts the keys with neither allowed_models nor per-model
+	// quotas, kept with the indexes so reading it costs nothing.
+	noAllowlist int
 
 	// perOwner switches versioning from one registry-wide version to one
 	// version per owner (ownerVersions): a multi-tenant router receives each
@@ -246,6 +250,9 @@ func (r *DynamicKeyProvider) putEntryLocked(entry *DynamicKeyEntry) {
 	}
 	r.byID[entry.ID] = entry
 	r.byHash[entry.KeyHash] = entry
+	if noAllowlist(entry) {
+		r.noAllowlist++
+	}
 	ids := r.byOwner[entry.Owner]
 	if ids == nil {
 		ids = make(map[string]*DynamicKeyEntry)
@@ -264,6 +271,9 @@ func (r *DynamicKeyProvider) removeEntryLocked(entry *DynamicKeyEntry) {
 	}
 	if cur, ok := r.byID[entry.ID]; ok && cur == entry {
 		delete(r.byID, entry.ID)
+		if noAllowlist(entry) {
+			r.noAllowlist--
+		}
 	}
 	if ids := r.byOwner[entry.Owner]; ids != nil {
 		if cur, ok := ids[entry.ID]; ok && cur == entry {
@@ -301,12 +311,26 @@ func (r *DynamicKeyProvider) Snapshot() (string, []DynamicKeyEntry) {
 }
 
 // SetOnChange registers a callback fired after every successful registry
-// mutation (Upsert, Delete, ReplaceAll). Used by the router to refresh
-// per-tenant Prometheus quota gauges. Safe to call once during wiring before
-// the provider is exposed; not safe to swap concurrently with mutations.
-// Callback runs synchronously after the lock is released.
-func (r *DynamicKeyProvider) SetOnChange(fn func()) {
+// mutation, with the owners whose keys it may have changed; nil means any
+// owner (the whole registry was replaced or restored). Used by the router to
+// refresh per-tenant Prometheus quota gauges for those owners only, so a
+// write costs the size of the owners it touched, not of the registry. Safe
+// to call once during wiring before the provider is exposed; not safe to
+// swap concurrently with mutations. Callback runs synchronously after the
+// lock is released.
+func (r *DynamicKeyProvider) SetOnChange(fn func(owners []string)) {
 	r.onChange = fn
+}
+
+// changed fires the change callback, if any, for owners (nil: every owner).
+func (r *DynamicKeyProvider) changed(owners []string) {
+	if r.onChange != nil {
+		r.onChange(owners)
+	}
+}
+
+func noAllowlist(e *DynamicKeyEntry) bool {
+	return len(e.AllowedModels) == 0 && e.Quota.PerModel == nil
 }
 
 // Authenticate extracts the bearer token, SHA-256-hashes it, and looks it up
@@ -357,7 +381,11 @@ func (r *DynamicKeyProvider) tenantBudgetLocked(entry *DynamicKeyEntry) int {
 func (r *DynamicKeyProvider) rebuildTenantsLocked() {
 	r.byOwner = make(map[string]map[string]*DynamicKeyEntry, len(r.tenants))
 	byTenant := make(map[string][]QuotaLimits, len(r.tenants))
+	r.noAllowlist = 0
 	for id, e := range r.byID {
+		if noAllowlist(e) {
+			r.noAllowlist++
+		}
 		ids := r.byOwner[e.Owner]
 		if ids == nil {
 			ids = make(map[string]*DynamicKeyEntry)
@@ -391,13 +419,7 @@ func (r *DynamicKeyProvider) refreshTenantLocked(owner string) {
 func (r *DynamicKeyProvider) KeysWithoutModelAllowlist() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	n := 0
-	for _, e := range r.byID {
-		if len(e.AllowedModels) == 0 && e.Quota.PerModel == nil {
-			n++
-		}
-	}
-	return n
+	return r.noAllowlist
 }
 
 // TenantIDs returns every tenant with a key in the registry, in no
@@ -465,6 +487,11 @@ func normalizeAndValidateKeyEntry(e *DynamicKeyEntry) error {
 		return err
 	}
 	e.KeyHash = hash
+	if len(e.RoutingStrategies) == 0 {
+		// The store omits an empty list and restores nil: keep nil in
+		// memory too, so a restored key compares equal to its next push.
+		e.RoutingStrategies = nil
+	}
 	if e.Owner == "" {
 		return fmt.Errorf("auth: key entry %q: owner must not be empty", e.ID)
 	}
@@ -540,11 +567,12 @@ func (r *DynamicKeyProvider) Upsert(version string, e DynamicKeyEntry) error {
 	// first. With per-owner versions a hash registered to another owner's key
 	// is that owner's key: a conflict (ErrOwnerMismatch), like its ID.
 	if existing, ok := r.byHash[e.KeyHash]; ok && existing.ID != e.ID {
+		otherOwner, existingID := r.perOwner && existing.Owner != e.Owner, existing.ID
 		r.mu.Unlock()
-		if r.perOwner && existing.Owner != e.Owner {
+		if otherOwner {
 			return fmt.Errorf("%w: key_hash of key %q is registered to another owner's key", ErrOwnerMismatch, e.ID)
 		}
-		return fmt.Errorf("auth: key_hash already registered to id %q — delete that key before assigning the same hash to id %q", existing.ID, e.ID)
+		return fmt.Errorf("auth: key_hash already registered to id %q — delete that key before assigning the same hash to id %q", existingID, e.ID)
 	}
 
 	entry := &DynamicKeyEntry{
@@ -570,16 +598,16 @@ func (r *DynamicKeyProvider) Upsert(version string, e DynamicKeyEntry) error {
 	// updates both owners' indexes.
 	r.putEntryLocked(entry)
 	r.refreshTenantLocked(e.Owner)
+	touched := []string{e.Owner}
 	if existed && old.Owner != e.Owner {
 		r.refreshTenantLocked(old.Owner)
+		touched = append(touched, old.Owner)
 	}
 	r.setVersionLocked(e.Owner, version)
 	storeVersion := r.version // the registry-wide version; per-owner ones are written per owner, see persistLocked
 	r.mu.Unlock()
 
-	if r.onChange != nil {
-		r.onChange()
-	}
+	r.changed(touched)
 	persisted := *entry // entries are replaced, never mutated in place
 	return r.persistLocked(false, []string{persisted.Owner}, func(s KeyStore, now time.Time) error {
 		return s.Upsert(storeVersion, persisted, now)
@@ -633,6 +661,7 @@ func (r *DynamicKeyProvider) deleteKey(version, owner, keyID string) error {
 		return ErrStaleVersion
 	}
 
+	var touched []string
 	if entry, ok := r.byID[keyID]; ok {
 		if owner != "" && entry.Owner != owner {
 			r.mu.Unlock()
@@ -640,6 +669,7 @@ func (r *DynamicKeyProvider) deleteKey(version, owner, keyID string) error {
 		}
 		r.removeEntryLocked(entry)
 		r.refreshTenantLocked(entry.Owner)
+		touched = append(touched, entry.Owner)
 	}
 
 	r.setVersionLocked(owner, version)
@@ -649,8 +679,8 @@ func (r *DynamicKeyProvider) deleteKey(version, owner, keyID string) error {
 	storeVersion := r.version
 	r.mu.Unlock()
 
-	if r.onChange != nil {
-		r.onChange()
+	if len(touched) > 0 {
+		r.changed(touched)
 	}
 	return r.persistLocked(false, []string{owner}, func(s KeyStore, now time.Time) error {
 		return s.Delete(storeVersion, keyID, now)
@@ -741,9 +771,7 @@ func (r *DynamicKeyProvider) ReplaceAll(version string, entries []DynamicKeyEntr
 	r.mu.Unlock()
 	r.ks.confirmed.Store(true)
 
-	if r.onChange != nil {
-		r.onChange()
-	}
+	r.changed(nil)
 	return r.persistLocked(true, nil, func(s KeyStore, now time.Time) error {
 		if unchanged {
 			// The periodic full re-push from key-sync usually carries the set
@@ -798,56 +826,69 @@ func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []Dynam
 		return err
 	}
 
+	// Every registry writer holds persistMu (lockPersist), so the owner's
+	// keys cannot change between the read below and the swap: the checks and
+	// the diff run under the read lock, and the write lock is held only for
+	// the keys that changed, so a large owner's replace does not stall every
+	// tenant's lookups.
 	unlock := r.lockPersist()
 	defer unlock()
-	r.mu.Lock()
+	r.mu.RLock()
 	if version < r.versionForLocked(owner) {
-		r.mu.Unlock()
+		r.mu.RUnlock()
 		return ErrStaleVersion
 	}
 	for i := range entries {
 		e := &entries[i]
 		if cur, ok := r.byID[e.ID]; ok && cur.Owner != owner {
-			r.mu.Unlock()
+			r.mu.RUnlock()
 			return fmt.Errorf("auth: key[%d]: %w: id %q is registered to another owner", i, ErrOwnerMismatch, e.ID)
 		}
 		if cur, ok := r.byHash[e.KeyHash]; ok && cur.Owner != owner {
-			r.mu.Unlock()
+			r.mu.RUnlock()
 			return fmt.Errorf("auth: key[%d]: %w: key_hash of id %q is registered to another owner's key", i, ErrOwnerMismatch, e.ID)
 		}
 	}
-
-	old := r.byOwner[owner] // replaced below, never mutated while iterated
-	next := make(map[string]*DynamicKeyEntry, len(entries))
-	for i := range entries {
-		entry := entries[i] // copy: the registry is independent of the caller's slice
-		next[entry.ID] = &entry
+	old := make(map[string]*DynamicKeyEntry, len(r.byOwner[owner]))
+	for id, cur := range r.byOwner[owner] {
+		old[id] = cur
 	}
-	// The store change: records to delete and records to (re)write.
+	r.mu.RUnlock()
+
+	// The store change: records to delete and records to (re)write. An
+	// unchanged key keeps its entry and is not touched in memory either.
 	var del []string
 	var put []DynamicKeyEntry
-	for id := range old {
-		if _, ok := next[id]; !ok {
-			del = append(del, id)
+	ids := make(map[string]struct{}, len(entries))
+	for i := range entries {
+		ids[entries[i].ID] = struct{}{}
+		if cur, ok := old[entries[i].ID]; !ok || !reflect.DeepEqual(*cur, entries[i]) {
+			put = append(put, entries[i]) // copy: the registry is independent of the caller's slice
 		}
 	}
-	for id, entry := range next {
-		if cur, ok := old[id]; !ok || !reflect.DeepEqual(*cur, *entry) {
-			put = append(put, *entry)
+	for id := range old {
+		if _, ok := ids[id]; !ok {
+			del = append(del, id)
 		}
 	}
 	sort.Strings(del)
 	sort.Slice(put, func(i, j int) bool { return put[i].ID < put[j].ID })
 
-	oldEntries := make([]*DynamicKeyEntry, 0, len(old))
-	for _, cur := range old {
-		oldEntries = append(oldEntries, cur)
+	r.mu.Lock()
+	// Remove every entry that goes or changes before installing the new
+	// ones, so a hash that moves between two of the owner's keys is mapped
+	// to its new key.
+	for _, id := range del {
+		r.removeEntryLocked(old[id])
 	}
-	for _, cur := range oldEntries {
-		r.removeEntryLocked(cur)
+	for i := range put {
+		if cur, ok := old[put[i].ID]; ok {
+			r.removeEntryLocked(cur)
+		}
 	}
-	for _, entry := range next {
-		r.putEntryLocked(entry)
+	for i := range put {
+		entry := put[i]
+		r.putEntryLocked(&entry)
 	}
 	r.refreshTenantLocked(owner)
 	r.ownerVersions[owner] = version
@@ -859,9 +900,7 @@ func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []Dynam
 	storeVersion := r.version
 	r.mu.Unlock()
 
-	if r.onChange != nil {
-		r.onChange()
-	}
+	r.changed([]string{owner})
 	return r.persistLocked(true, []string{owner}, func(s KeyStore, now time.Time) error {
 		return r.applyLocked(s, storeVersion, put, del, now, now)
 	})
@@ -887,23 +926,64 @@ func (r *DynamicKeyProvider) applyLocked(s KeyStore, version string, put []Dynam
 
 // ErrEmptyOwnerList is returned by ReconcileOwners for an empty owner list
 // without allowEmpty: a push that lost its list must not remove every tenant.
-var ErrEmptyOwnerList = errors.New("auth: the owner list is empty: it would remove every owner's keys (set allow_empty to do that on purpose)")
+var ErrEmptyOwnerList = errors.New("auth: the owner list is empty: it would remove every owner's keys (set force to do that on purpose)")
+
+// ErrOwnerListTooShort is returned (wrapped in an *OwnerListRefusedError) by
+// ReconcileOwners for a list that would remove every owner with keys, or
+// more than ownerRemovalFloor owners with keys and more than
+// ownerRemovalShare of them: most likely a truncated or wrong list from a
+// key-sync bug, which would cut those tenants off in every router at once.
+var ErrOwnerListTooShort = errors.New("auth: the owner list would remove too many owners")
+
+// The removals a reconcile makes without force: any number up to
+// ownerRemovalFloor owners with keys, or up to ownerRemovalShare of them,
+// never all of them.
+const (
+	ownerRemovalFloor = 5
+	ownerRemovalShare = 0.20
+)
+
+// OwnerListRefusedError says how many owners with keys a refused reconcile
+// would have removed, of how many.
+type OwnerListRefusedError struct {
+	Removing, OwnersWithKeys int
+}
+
+func (e *OwnerListRefusedError) Error() string {
+	return fmt.Sprintf("%v: it would remove %d of %d owners with keys (set force to do that on purpose)", ErrOwnerListTooShort, e.Removing, e.OwnersWithKeys)
+}
+
+func (e *OwnerListRefusedError) Unwrap() error { return ErrOwnerListTooShort }
+
+// ownerRemovalRefused reports whether removing `removing` of `withKeys`
+// owners with keys needs force.
+func ownerRemovalRefused(removing, withKeys int) bool {
+	if removing == 0 {
+		return false
+	}
+	if removing == withKeys {
+		return true
+	}
+	return removing > ownerRemovalFloor && float64(removing) > ownerRemovalShare*float64(withKeys)
+}
 
 // ReconcileOwners removes the keys, the version and the confirmation state
 // of every owner not in owners, the complete list of live owners upstream:
 // an owner the upstream key-sync service no longer replaces (deleted
 // upstream, a lost delete) would otherwise keep its keys forever. It needs
-// per-owner versions. An empty list is refused with ErrEmptyOwnerList unless
-// allowEmpty is set. Returns the removed owners with the number of keys each
+// per-owner versions. Without force, an empty list is refused with
+// ErrEmptyOwnerList, and a list that would remove every owner with keys, or
+// more than 5 of them and more than 20%, with an *OwnerListRefusedError
+// (ErrOwnerListTooShort); nothing is removed then. Returns the removed owners with the number of keys each
 // had (an owner with a version but no key counts 0). With a key store wired
 // the removal is persisted like any write (ErrNotDurable on failure).
 //
 // An owner removed here that is pushed again starts from version "".
-func (r *DynamicKeyProvider) ReconcileOwners(owners []string, allowEmpty bool) (map[string]int, error) {
+func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[string]int, error) {
 	if !r.PerOwnerVersions() {
 		return nil, fmt.Errorf("auth: reconciling owners needs per-owner versions (multi-tenant mode)")
 	}
-	if len(owners) == 0 && !allowEmpty {
+	if len(owners) == 0 && !force {
 		return nil, ErrEmptyOwnerList
 	}
 	live := make(map[string]struct{}, len(owners))
@@ -945,6 +1025,18 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, allowEmpty bool) (
 		r.mu.Unlock()
 		return removed, nil
 	}
+	if !force {
+		removing := 0
+		for _, n := range removed {
+			if n > 0 {
+				removing++
+			}
+		}
+		if withKeys := len(r.byOwner); ownerRemovalRefused(removing, withKeys) {
+			r.mu.Unlock()
+			return nil, &OwnerListRefusedError{Removing: removing, OwnersWithKeys: withKeys}
+		}
+	}
 	var del []string
 	for o := range removed {
 		for id, entry := range r.byOwner[o] {
@@ -962,8 +1054,8 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, allowEmpty bool) (
 	storeVersion := r.version
 	r.mu.Unlock()
 
-	if r.onChange != nil {
-		r.onChange()
+	if len(del) > 0 {
+		r.changed(del)
 	}
 	gone := make([]string, 0, len(removed))
 	for o := range removed {
@@ -1056,6 +1148,27 @@ func (r *DynamicKeyProvider) Tenants() map[string]QuotaLimits {
 		out[tenant] = tenantCeilings(keys)
 	}
 	return out
+}
+
+// TenantLimits returns one tenant's total ceiling (see Tenants), from its
+// keys only; ok is false when the tenant has no key.
+func (r *DynamicKeyProvider) TenantLimits(owner string) (QuotaLimits, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ids := r.byOwner[owner]
+	if len(ids) == 0 {
+		return QuotaLimits{}, false
+	}
+	keys := make([]string, 0, len(ids))
+	for id := range ids {
+		keys = append(keys, id)
+	}
+	sort.Strings(keys)
+	quotas := make([]QuotaLimits, 0, len(keys))
+	for _, id := range keys {
+		quotas = append(quotas, ids[id].Quota)
+	}
+	return tenantCeilings(quotas), true
 }
 
 // KeepStoredCredential gives e the provider credential stored for its key ID

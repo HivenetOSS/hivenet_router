@@ -670,7 +670,7 @@ func New(cfg *config.Config) (*Router, error) {
 		// Seed the gauges once for keys restored from the key store: wireKeyStore
 		// ran before this wiring existed, so the restore's onChange fired nil.
 		if _, entries := r.keyRegistry.Snapshot(); len(entries) > 0 {
-			r.keysChanged()
+			r.keysChanged(nil)
 		}
 	}
 	// Open the semantic decision log here, before Start launches any goroutine,
@@ -867,7 +867,7 @@ func (r *Router) Start() error {
 	// forever, with or without a shared store.
 	go r.reapLeakedReservations(processorCtx)
 	r.metrics.ServeMetrics(r.cfg.MetricsPort, r.cfg.MetricsBearerToken)
-	r.keysChanged()
+	r.keysChanged(nil)
 	go r.startGRPCServer()
 	go r.healthMonitor(processorCtx)
 	go r.processor.Start(processorCtx)
@@ -1321,9 +1321,35 @@ func (r *Router) publishTenantUsageOnce(tenants []string, usageOf func(string) (
 // keysChanged runs whenever the API keys may have changed: at startup, after
 // SIGHUP and after every key push. It republishes the tenant quota gauges and
 // warns about keys a required model allowlist refuses on every model.
-func (r *Router) keysChanged() {
-	r.publishTenantQuotas()
+// keysChanged refreshes what depends on the keys after a registry write:
+// the quota gauges of the owners it touched (owners), or of every tenant when
+// owners is nil (the registry was replaced as a whole). A write then costs
+// the size of the owners it touched, not of the registry.
+func (r *Router) keysChanged(owners []string) {
+	if owners == nil {
+		r.metrics.TenantResetQuotaLimits()
+		r.publishTenantQuotas()
+	} else {
+		r.publishOwnerQuotas(owners)
+	}
 	r.warnKeysWithoutAllowlist()
+}
+
+// publishOwnerQuotas rewrites the quota gauges of owners from their keys,
+// and removes those of an owner left with no key.
+func (r *Router) publishOwnerQuotas(owners []string) {
+	lister, ok := r.apiAuth.Load().(interface {
+		TenantLimits(owner string) (auth.QuotaLimits, bool)
+	})
+	if !ok {
+		return
+	}
+	for _, owner := range owners {
+		r.metrics.TenantForgetQuotaLimits(owner)
+		if limits, ok := lister.TenantLimits(owner); ok {
+			r.setTenantQuotaGauges(owner, limits)
+		}
+	}
 }
 
 // warnKeysWithoutAllowlist logs how many API keys have no model allowlist
@@ -1356,25 +1382,30 @@ func (r *Router) publishTenantQuotas() {
 		return
 	}
 	for tenantID, limits := range lister.Tenants() {
-		// Always emit the flat-shape gauges. For per-model keys both values
-		// are 0 (the QuotaConfig loader leaves RequestsPerMinute and
-		// TokensPerDay at zero when per_model is set), so the gauge correctly
-		// reads as "this tenant has no flat ceiling — look at the per-model
-		// series instead."
-		r.metrics.TenantSetQuotaLimit(tenantID, limits.RequestsPerMinute)
-		// Capped by the tenant's own daily budget, when it has one.
-		r.metrics.TenantSetTPDLimit(tenantID, limits.DailyTokenCeiling())
-		// Seed per-model gauges so the Grafana (tenant_id, model) variable
-		// populates within the first scrape. The RPM seed is per_replica
-		// directly — at startup the live replica count is unknown — and the
-		// QuotaMiddleware overwrites it with per_replica × live_replicas on
-		// the first admission. The TPD seed is the configured absolute value.
-		for model, entry := range limits.PerModel {
-			r.metrics.TenantSetPerModelQuotaLimit(tenantID, model, entry.RequestsPerMinutePerReplica)
-			r.metrics.TenantSetPerModelTPDLimit(tenantID, model, entry.TokensPerDay)
-		}
-		r.metrics.TenantInitCounters(tenantID)
+		r.setTenantQuotaGauges(tenantID, limits)
 	}
+}
+
+// setTenantQuotaGauges sets one tenant's quota gauges from its limits.
+func (r *Router) setTenantQuotaGauges(tenantID string, limits auth.QuotaLimits) {
+	// Always emit the flat-shape gauges. For per-model keys both values
+	// are 0 (the QuotaConfig loader leaves RequestsPerMinute and
+	// TokensPerDay at zero when per_model is set), so the gauge correctly
+	// reads as "this tenant has no flat ceiling — look at the per-model
+	// series instead."
+	r.metrics.TenantSetQuotaLimit(tenantID, limits.RequestsPerMinute)
+	// Capped by the tenant's own daily budget, when it has one.
+	r.metrics.TenantSetTPDLimit(tenantID, limits.DailyTokenCeiling())
+	// Seed per-model gauges so the Grafana (tenant_id, model) variable
+	// populates within the first scrape. The RPM seed is per_replica
+	// directly — at startup the live replica count is unknown — and the
+	// QuotaMiddleware overwrites it with per_replica × live_replicas on
+	// the first admission. The TPD seed is the configured absolute value.
+	for model, entry := range limits.PerModel {
+		r.metrics.TenantSetPerModelQuotaLimit(tenantID, model, entry.RequestsPerMinutePerReplica)
+		r.metrics.TenantSetPerModelTPDLimit(tenantID, model, entry.TokensPerDay)
+	}
+	r.metrics.TenantInitCounters(tenantID)
 }
 
 // reloadAuthProviders reloads auth providers from the configured auth config file.
@@ -1430,7 +1461,7 @@ func (r *Router) reloadAuthProviders() {
 	r.adminAuth.Swap(adminProv)
 	r.rateLimiter.Reset()
 	r.minuteLimiter.Reset()
-	r.keysChanged()
+	r.keysChanged(nil)
 	if r.cfg.AuthConfigFile != "" {
 		log.Infof("SIGHUP: auth providers reloaded from %s", r.cfg.AuthConfigFile)
 	} else {

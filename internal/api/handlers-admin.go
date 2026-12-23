@@ -268,8 +268,11 @@ func (f *apiKeyFallback) toAuth() *auth.ExternalFallback {
 
 // replaceAPIKeysRequest is the JSON body for POST /admin/api-keys/replace.
 type replaceAPIKeysRequest struct {
-	Version string               `json:"version"`
-	Keys    []apiKeyEntryRequest `json:"keys"`
+	Version string `json:"version"`
+	// Keys is required: absent or null is refused, so a client that lost
+	// its key list does not remove every key; "keys": [] removes them on
+	// purpose.
+	Keys *[]apiKeyEntryRequest `json:"keys"`
 }
 
 // toEntry converts the wire DTO into the domain struct, parsing expires_at and
@@ -561,6 +564,10 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "version is required"})
 		return
 	}
+	if req.Keys == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": `keys is required: send "keys": [] to remove every key on purpose`})
+		return
+	}
 	// The owner rule is checked before the entries: a request refused for
 	// its owner is not a push with an invalid entry (no rejection warning,
 	// no hivenet_api_key_push_rejected_total).
@@ -576,8 +583,8 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "owner query parameter: a replace for one owner needs a multi-tenant router (per-owner versions); without it the replace covers the whole registry"})
 		return
 	}
-	entries := make([]auth.DynamicKeyEntry, 0, len(req.Keys))
-	for i, k := range req.Keys {
+	entries := make([]auth.DynamicKeyEntry, 0, len(*req.Keys))
+	for i, k := range *req.Keys {
 		entry, err := k.toEntry()
 		if err == nil {
 			h.keyRegistry.KeepStoredCredential(&entry)
@@ -697,7 +704,10 @@ func (h *Handlers) GetAPIKeyVersion(c *gin.Context) {
 type reconcileOwnersRequest struct {
 	// Owners is the complete list of live owners upstream.
 	Owners []string `json:"owners"`
-	// AllowEmpty lets an empty list through (it removes every owner's keys).
+	// Force applies a list the router would refuse as likely wrong: an empty
+	// one, one that removes every owner with keys, or more than 5 of them and
+	// more than 20%. AllowEmpty is its older name, kept for compatibility.
+	Force      bool `json:"force"`
 	AllowEmpty bool `json:"allow_empty"`
 }
 
@@ -713,7 +723,9 @@ type removedOwner struct {
 // service calls it after each full sync cycle, so an owner it no longer
 // replaces (deleted upstream, a lost delete) does not keep its keys forever.
 // 400 on a single-tenant router, for an invalid owner, and for an empty list
-// without "allow_empty": true; 503 when applied but not persisted.
+// without "force": true; 409, removing nothing, for a list that would remove
+// every owner with keys or more than 5 and more than 20% of them, without
+// "force": true; 503 when applied but not persisted.
 func (h *Handlers) ReconcileAPIKeyOwners(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
@@ -729,7 +741,13 @@ func (h *Handlers) ReconcileAPIKeyOwners(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body: " + err.Error()})
 		return
 	}
-	removed, err := h.keyRegistry.ReconcileOwners(req.Owners, req.AllowEmpty)
+	removed, err := h.keyRegistry.ReconcileOwners(req.Owners, req.Force || req.AllowEmpty)
+	var refused *auth.OwnerListRefusedError
+	if errors.As(err, &refused) {
+		log.Warnf("POST /admin/api-keys/owners refused: the list would remove %d of %d owners with keys (likely a truncated or wrong list; send \"force\": true to apply it)", refused.Removing, refused.OwnersWithKeys)
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "would_remove_owners": refused.Removing, "owners_with_keys": refused.OwnersWithKeys})
+		return
+	}
 	if err != nil && !errors.Is(err, auth.ErrNotDurable) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

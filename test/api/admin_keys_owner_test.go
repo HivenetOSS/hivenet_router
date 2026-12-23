@@ -53,6 +53,9 @@ func TestAdminKeys_PerOwner(t *testing.T) {
 		if owner != "" {
 			target += "?owner=" + owner
 		}
+		if keys == nil {
+			keys = []any{} // "keys" is required; [] removes every key
+		}
 		return call((*api.Handlers).ReplaceAPIKeys, http.MethodPost, target, "", map[string]any{"version": version, "keys": keys})
 	}
 	version := func(owner string) map[string]any {

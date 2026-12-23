@@ -1097,7 +1097,8 @@ The operation:
 - validates every entry before applying changes
 - rejects duplicate IDs
 - rejects duplicate key hashes
-- rejects an `id` or `owner` that breaks the [identifier rules](/security/api-keys) (invalid UTF-8, a space at either end, control, invisible or line-separator characters, whitespace other than a plain space, or a reserved name), logging a warning that names the entry and counting the push in `hivenet_api_key_push_rejected_total`
+- rejects a body without `keys`, or with `"keys": null`, with `400`: send `"keys": []` to remove every key on purpose, so a client that lost its key list does not empty the registry
+- rejects an `id` or `owner` that breaks the [identifier rules](/security/api-keys) (invalid UTF-8, more than 256 bytes, a space at either end, control, invisible or line-separator characters, whitespace other than a plain space, or a reserved name), logging a warning that names the entry and counting the push in `hivenet_api_key_push_rejected_total`
 - replaces the registry atomically
 - accepts request bodies up to 16 MiB (`16777216` bytes)
 
@@ -1136,11 +1137,11 @@ Response:
 | Field | Meaning |
 | --- | --- |
 | `owners` (request) | The complete list of live owners. Each must pass the owner [identifier rules](/security/api-keys) |
-| `allow_empty` (request) | Must be `true` for an empty `owners` list, which removes every owner's keys. Guards against a push that lost its list |
+| `force` (request) | Applies a list the router would refuse as likely wrong: an empty one, one that removes every owner with keys, or more than 5 owners with keys and more than 20% of them. `allow_empty` is accepted as its older name |
 | `removed_owners` | Each removed owner and how many keys it had (`0` for an owner that only had a version left) |
 | `removed_keys` | Total keys removed |
 
-The endpoint answers `400` on a single-tenant router, for an invalid owner, and for an empty list without `"allow_empty": true`. Each removed owner is logged as a warning. With the persistent key store the removal is saved like any other write, and a failed save answers `503` with `"applied": true`. An owner removed here and later pushed again starts with no version, like a new owner: any version is accepted.
+The endpoint answers `400` on a single-tenant router, for an invalid owner, and for an empty list without `"force": true`. It answers `409` and removes nothing for a list that would remove every owner with keys, or more than 5 of them and more than 20%, without `"force": true`; the body gives `would_remove_owners` and `owners_with_keys`. Removing a few owners at a time is never refused: with 3 owners, 1 can go; with 2,000, up to 400. Each removed owner is logged as a warning. With the persistent key store the removal is saved like any other write, and a failed save answers `503` with `"applied": true`. An owner removed here and later pushed again starts with no version, like a new owner: any version is accepted.
 
 Build the list from the same source as the replaces, after the cycle. An owner created after the list was taken and pushed before this call loses its keys until its next replace.
 

@@ -178,7 +178,7 @@ A static `key_hash` must be 64 hexadecimal characters, like a dynamic one. Upper
 
 Use the exact SHA-256 output produced by `hivenet-router keygen` or `sha256sum`. Do not edit a hash manually.
 
-`metadata.name` and `metadata.owner` must not be empty. The owner must be valid UTF-8 and must not start or end with a space. It must not contain control characters (such as NUL, tab, newline, DEL or NEL), characters that render as nothing (format characters such as a right-to-left override, a zero-width space or a byte-order mark, variation selectors, tag characters, the Hangul fillers and the combining grapheme joiner), line and paragraph separators, or whitespace other than a plain space (such as a no-break or ideographic space). Plain spaces inside it and other text are allowed. The owners `admin`, `default` and `anonymous` are reserved, in any letter case: the router uses them for admin keys, auth mode `none` and unidentified callers.
+`metadata.name` and `metadata.owner` must not be empty. The owner must be valid UTF-8, at most 256 bytes, and must not start or end with a space. It must not contain control characters (such as NUL, tab, newline, DEL or NEL), characters that render as nothing (format characters such as a right-to-left override, a zero-width space or a byte-order mark, variation selectors, tag characters, the Hangul fillers and the combining grapheme joiner), line and paragraph separators, or whitespace other than a plain space (such as a no-break or ideographic space). Plain spaces inside it and other text are allowed. The owners `admin`, `default` and `anonymous` are reserved, in any letter case: the router uses them for admin keys, auth mode `none` and unidentified callers.
 
 ## Static key expiration
 
@@ -680,7 +680,7 @@ See [Admin endpoints](/use-the-api/admin-endpoints) for individual add, update, 
 | `reservation` | No | The [dedicated replicas](/routing/dedicated-replicas) the key uses |
 | `external_fallback` | No | The client's own provider account for the [external fallback](/routing/provider-fallback#bring-your-own-key) |
 
-`id` and `owner` follow the same character rules as a static owner: valid UTF-8, no space at either end, and no control, invisible or line-separator characters or whitespace other than a plain space. The owners `admin`, `default` and `anonymous`, the ID `anonymous`, and IDs starting with `static-` or `admin-` are reserved, in any letter case (compared as Unicode case folding does, so a long `ſ` counts as `s`): the router uses them for its own callers and for the IDs it derives.
+`id` and `owner` follow the same rules as a static owner: valid UTF-8, at most 256 bytes, no space at either end, and no control, invisible or line-separator characters or whitespace other than a plain space. The owners `admin`, `default` and `anonymous`, the ID `anonymous`, and IDs starting with `static-` or `admin-` are reserved, in any letter case (compared as Unicode case folding does, so a long `ſ` counts as `s`): the router uses them for its own callers and for the IDs it derives.
 
 A push with one invalid entry is refused as a whole with `400`, so the registry keeps its previous keys (`ReplaceAll` is all-or-nothing). The router logs a warning naming the entry and counts the push in `hivenet_api_key_push_rejected_total`. A key restored from the key store that no longer passes these checks is skipped at startup, logged, counted, and deleted from the store; key-sync must push it again in a valid form.
 
@@ -791,13 +791,13 @@ curl -X POST \
   -d '{"owners": ["acme-corp", "globex"]}'
 ```
 
-The router removes every key of every owner not in the list, with that owner's version and confirmation state, logs each removed owner, and returns them with their key counts. An empty list is refused with `400` unless the body has `"allow_empty": true`, so a push that lost its list cannot remove every tenant. The endpoint answers `400` on a single-tenant router, where a full replace already removes the keys it does not send. See [Remove owners that no longer exist](/use-the-api/admin-endpoints#remove-owners-that-no-longer-exist).
+The router removes every key of every owner not in the list, with that owner's version and confirmation state, logs each removed owner, and returns them with their key counts. A list that looks wrong is refused unless the body has `"force": true`, so a key-sync bug cannot cut tenants off in every router at once: an empty list (`400`), and a list that would remove every owner with keys, or more than 5 of them and more than 20% (`409`, nothing removed). Removing a few owners at a time, the normal case, is never refused. The endpoint answers `400` on a single-tenant router, where a full replace already removes the keys it does not send. See [Remove owners that no longer exist](/use-the-api/admin-endpoints#remove-owners-that-no-longer-exist).
 
 Build the list from the same source as the replaces, after the cycle: an owner created after the list was taken, and pushed before the call, loses its keys until its next replace.
 
 #### Persistence and confirmation per owner
 
-With the persistent key store, each owner's version and the time of its last replace are saved and restored with the keys. `--key-store-max-age` then applies to each owner as well as to the whole snapshot: the keys of an owner whose own last replace is older than the max age, or that was never replaced (its keys only ever came from upserts), are not restored. Other owners' keys are. The dropped owner keeps its version, so a stale push cannot bring its keys back.
+With the persistent key store, each owner's version and the time of its last replace are saved and restored with the keys. `--key-store-max-age` then applies to each owner as well as to the whole snapshot: the keys of an owner whose own last replace is older than the max age, or that was never replaced (its keys only ever came from upserts), are not restored. Other owners' keys are. The dropped owner keeps its version, so a stale push cannot bring its keys back. On a `--multi-tenant` router the max age must therefore be comfortably larger than the time key-sync takes to replace **each** owner once (its full cycle over every owner), not only its full-replace interval: otherwise a restart restores almost no owner. An owner whose owner record is lost or damaged loses its keys and its version: until key-sync replaces it, any version is accepted for it, as for a new owner.
 
 A restored registry is confirmed when a replace has been applied since startup and every owner restored with keys has been replaced since, or has no keys left (deleted, or removed by `POST /admin/api-keys/owners`).
 
@@ -923,7 +923,7 @@ On startup the router:
 
 The max age bounds how long a key revoked upstream while the router was down can keep working: at most `--key-store-max-age` after key-sync last confirmed the full set, and in practice until key-sync's next full push. Single-key pushes do not extend it.
 
-A full replace whose key set equals the stored one rewrites only the meta record, so key-sync's periodic full re-push stays cheap. On a `--multi-tenant` router a write for one owner writes only that owner's changed keys and its owner record, with the meta record, in one transaction, so its cost does not depend on how many owners the router serves. A change too large for one transaction falls back to a full rewrite.
+A full replace whose key set equals the stored one rewrites only the meta record, so key-sync's periodic full re-push stays cheap. On a `--multi-tenant` router a write for one owner writes only that owner's changed keys and its owner record, with the meta record, in one transaction, so its cost does not depend on how many owners the router serves. The router then refreshes the quota gauges of that owner only, and holds the registry's write lock only for the keys that changed, so a large owner's replace does not stall other tenants' requests. A change too large for one transaction falls back to a full rewrite.
 
 Because the max age is measured from the last full replace, `--key-store-max-age` must be comfortably larger than the upstream key-sync service's full-replace interval (at least twice as large). If key-sync sends a full replace less often than that, or stops sending one when versions already match, every restart discards the snapshot and the warm start never takes effect.
 
