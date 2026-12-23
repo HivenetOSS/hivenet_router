@@ -33,12 +33,29 @@ type DemandEntry struct {
 	// timeout built on it must be well above RoutedGranularity. Zero when no
 	// request was routed since the router started.
 	LastRouted time.Time `json:"last_routed,omitzero"`
-	TS         time.Time `json:"ts"`
+	// RoutedSinceWake is how many requests this router sent to an agent of
+	// the pool since the pool was last seen at zero here, up to
+	// RoutedSinceWakeCap: the signal of a lone wake (a model woken by one
+	// or two requests that nothing else uses). Summed over the routers of a
+	// site in the first minutes after a wake, few requests mean an
+	// autoscaler may put the model back to zero sooner than its usual idle
+	// window. Requests only, not tokens. A pool this router has not seen at
+	// zero since it started reports the cap (its history is unknown, so it
+	// never reads as a lone wake). 0 while the pool is at zero. Always
+	// sent, 0 included: an entry without it comes from a router older than
+	// the field.
+	RoutedSinceWake int       `json:"routed_since_wake"`
+	TS              time.Time `json:"ts"`
 }
 
 func (e DemandEntry) same(o DemandEntry) bool {
-	return e.Pending == o.Pending && e.Active == o.Active && e.LastRouted.Equal(o.LastRouted)
+	return e.Pending == o.Pending && e.Active == o.Active && e.LastRouted.Equal(o.LastRouted) &&
+		e.RoutedSinceWake == o.RoutedSinceWake
 }
+
+// RoutedSinceWakeCap is the most DemandEntry.RoutedSinceWake counts: past
+// it a wake is not lone, and the feed sends no more events for it.
+const RoutedSinceWakeCap = 10
 
 // RoutedGranularity is how often LastRouted may move: an autoscaler that
 // keeps a model up while it serves traffic needs to know it is used, not
@@ -79,6 +96,13 @@ type Feed struct {
 
 	routedMu sync.Mutex
 	routed   map[string]time.Time
+	// sinceWake counts, per pool seen at zero since the router started,
+	// the requests routed since (capped); guarded by routedMu.
+	sinceWake map[string]int
+	// routedN counts every routed request per pool, so publish can tell
+	// which ones came after it read the pool at zero (routedSinceWake);
+	// guarded by routedMu.
+	routedN map[string]uint64
 
 	// onWoken, when set, is told each pool this router sees go from no
 	// healthy agent to at least one (SetOnWoken); guarded by mu.
@@ -97,6 +121,9 @@ func NewFeed(source func() map[string]DemandEntry, interval time.Duration) *Feed
 		last:     make(map[string]DemandEntry),
 		subs:     make(map[chan DemandEntry]bool),
 		routed:   make(map[string]time.Time),
+
+		sinceWake: make(map[string]int),
+		routedN:   make(map[string]uint64),
 	}
 }
 
@@ -129,10 +156,48 @@ func (f *Feed) MarkRouted(poolKey string) {
 	if moved {
 		f.routed[poolKey] = now
 	}
+	f.routedN[poolKey]++
+	// Counted only for a pool seen at zero, and only up to the cap: each
+	// count under it is an event, none after.
+	if n, known := f.sinceWake[poolKey]; known && n < RoutedSinceWakeCap {
+		f.sinceWake[poolKey] = n + 1
+		moved = true
+	}
 	f.routedMu.Unlock()
 	if moved {
 		f.Notify()
 	}
+}
+
+// routedSinceWake returns the pool's DemandEntry.RoutedSinceWake, after
+// restarting its count when the pool is at zero (active is 0): no agent
+// serves it, so the next request routed to it comes after a wake. Holding a
+// request notifies the feed, so the pool is seen at zero before the wake
+// that request causes. before is the pool's routedN when publish read
+// active: requests routed since then, after a wake that publish did not
+// see yet, still count.
+func (f *Feed) routedSinceWake(poolKey string, active int, before uint64) int {
+	f.routedMu.Lock()
+	defer f.routedMu.Unlock()
+	if active == 0 {
+		f.sinceWake[poolKey] = int(min(f.routedN[poolKey]-before, RoutedSinceWakeCap))
+	}
+	n, known := f.sinceWake[poolKey]
+	if !known {
+		return RoutedSinceWakeCap
+	}
+	return n
+}
+
+// routedCounts returns a copy of routedN.
+func (f *Feed) routedCounts() map[string]uint64 {
+	f.routedMu.Lock()
+	defer f.routedMu.Unlock()
+	out := make(map[string]uint64, len(f.routedN))
+	for k, v := range f.routedN {
+		out[k] = v
+	}
+	return out
 }
 
 func (f *Feed) lastRouted(poolKey string) time.Time {
@@ -219,6 +284,7 @@ func (f *Feed) subscribe(pools bool) ([]DemandEntry, <-chan DemandEntry, func())
 
 // publish reads the demand and sends every change to every subscriber.
 func (f *Feed) publish() {
+	before := f.routedCounts() // read before the demand, see routedSinceWake
 	cur := f.source()
 	now := f.now().UTC()
 	f.mu.Lock()
@@ -228,6 +294,7 @@ func (f *Feed) publish() {
 		e.Model, e.Pool = domain.SplitPoolKey(key)
 		e.TS = now
 		e.LastRouted = f.lastRouted(key)
+		e.RoutedSinceWake = f.routedSinceWake(key, e.Active, before[key])
 		old, seen := f.last[key]
 		if seen && old.Active == 0 && e.Active > 0 && f.onWoken != nil {
 			f.onWoken(key)
@@ -291,13 +358,29 @@ func sortEntries(es []DemandEntry) {
 }
 
 // forgetRouted drops the last routed time of every pool cur does not report
-// that has routed nothing for routedForget.
+// that has routed nothing for routedForget, and the count since its wake
+// with it (or at once for a pool that routed nothing since it left cur).
 func (f *Feed) forgetRouted(cur map[string]DemandEntry, now time.Time) {
 	f.routedMu.Lock()
 	defer f.routedMu.Unlock()
 	for key, t := range f.routed {
 		if _, ok := cur[key]; !ok && now.Sub(t) > routedForget {
 			delete(f.routed, key)
+		}
+	}
+	gone := func(key string) bool {
+		_, reported := cur[key]
+		_, routed := f.routed[key]
+		return !reported && !routed
+	}
+	for key := range f.sinceWake {
+		if gone(key) {
+			delete(f.sinceWake, key)
+		}
+	}
+	for key := range f.routedN {
+		if gone(key) {
+			delete(f.routedN, key)
 		}
 	}
 }
