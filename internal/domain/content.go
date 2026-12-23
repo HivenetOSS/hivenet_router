@@ -5,6 +5,7 @@ package domain
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -67,8 +68,15 @@ func (c Content) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(redacted(c.
 // LogValue is the redacted form for slog.
 func (c Content) LogValue() slog.Value { return slog.StringValue(redacted(c.Len())) }
 
-// MarshalJSON is the redacted form, as a JSON string.
-func (c Content) MarshalJSON() ([]byte, error) { return json.Marshal(redacted(c.Len())) }
+// MarshalJSON fails: a Content is never encoded. A struct that is sent
+// (to an engine, a provider, a client) keeps its Content out of the
+// encoding (json:"-") and writes Bytes() itself. Encoding the redacted form
+// instead would put "[redacted N bytes]" where the content should be, with
+// no error: the engine would answer the placeholder and the client be
+// billed for it. The error text holds no content.
+func (c Content) MarshalJSON() ([]byte, error) {
+	return nil, errors.New("domain: a Content is not encoded as JSON: write its Bytes")
+}
 
 // UnmarshalJSON keeps a copy of the raw JSON value; null is empty.
 func (c *Content) UnmarshalJSON(data []byte) error {

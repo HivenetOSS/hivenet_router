@@ -45,10 +45,13 @@ func (e *NameError) Error() string {
 	if e.Path != "" {
 		where = " in " + e.Path
 	}
+	// The name is the client's own text, of any length: the message is
+	// shown in logs and span status, so it says where, never what. Field is
+	// one of the router's own field names.
 	if e.Field == "" {
-		return fmt.Sprintf("the field %q appears more than once%s", e.Name, where)
+		return fmt.Sprintf("a field appears more than once%s", where)
 	}
-	return fmt.Sprintf("the field %q%s is a differently cased spelling of %q", e.Name, where, e.Field)
+	return fmt.Sprintf("a field%s is a differently cased spelling of %q", where, e.Field)
 }
 
 // Shape describes what a reader decodes of a JSON value: for an object, the

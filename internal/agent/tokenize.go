@@ -88,9 +88,7 @@ func postTokens(ctx context.Context, httpClient *http.Client, url string, body a
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("tokenize: HTTP %d", resp.StatusCode)
 	}
-	var out struct {
-		Tokens []int `json:"tokens"`
-	}
+	var out tokenIDsReply
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&out); err != nil {
 		return nil, errors.New(domain.DescribeDecodeError(err)) // a decode error quotes the input
 	}

@@ -371,7 +371,7 @@ A model outside this list:
 {
   "error": {
     "code": "model_forbidden",
-    "message": "your API key does not have access to model: restricted-model",
+    "message": "your API key does not have access to this model",
     "source": "router"
   }
 }
@@ -579,7 +579,7 @@ A request for an unlisted model is rejected with HTTP `403`, before any quota is
 {
   "error": {
     "code": "model_forbidden",
-    "message": "your API key does not have access to model: unlisted-model",
+    "message": "your API key does not have access to this model",
     "source": "router"
   }
 }

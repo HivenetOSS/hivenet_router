@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"sync"
@@ -70,6 +71,25 @@ type servedOpening struct {
 	tokens []int32
 	at     time.Time
 }
+
+// Format prints nothing of the opening: its tokens are prompt text in
+// another encoding.
+func (servedOpening) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "servedOpening[redacted]") }
+
+// Format prints nothing of the event: TokenIDs are prompt text in another
+// encoding.
+func (kvEvent) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "kvEvent[redacted]") }
+
+// tokenIDsReply is an engine's answer holding prompt token IDs, under
+// either field name. It prints nothing of itself.
+type tokenIDsReply struct {
+	PromptTokenIDs []int `json:"prompt_token_ids"`
+	Tokens         []int `json:"tokens"`
+}
+
+// Format prints nothing of the reply: token IDs are prompt text in another
+// encoding.
+func (tokenIDsReply) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "tokenIDsReply[redacted]") }
 
 type mirrorEntry struct {
 	chain prefixhash.Chain

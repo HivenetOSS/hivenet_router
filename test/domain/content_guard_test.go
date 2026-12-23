@@ -37,6 +37,10 @@ var notContentArgs = map[string]string{
 	"internal/agent.forwardOpenAIChatCompletion: baseURL": "the operator's backend endpoint",
 	"internal/agent.forwardStreamingResponse: baseURL":    "the operator's backend endpoint",
 	"internal/billing.ValidateURLs: raw":                  "the operator's billing service URL",
+	"cmd/router.runKeygen: key":                           "the API key the keygen command creates and prints once to its operator's terminal",
+	"cmd/router.runKeygen: keyHash":                       "the hash of that key, for the operator's auth config",
+	"cmd/router.runKeygen: preview":                       "the masked preview of that key",
+	"internal/logger.boundedGoLog: paths":                 "the log output paths from the operator's configuration",
 }
 
 func loadModuleT(t *testing.T) {

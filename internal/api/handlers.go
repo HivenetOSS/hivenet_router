@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/auth"
@@ -617,8 +618,8 @@ func (h *Handlers) parsePassthroughRequest(c *gin.Context, req *domain.ChatReque
 		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, "model field is required", domain.SourceRouter)
 		return false
 	}
-	if len(req.Model) > 256 {
-		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, "model name exceeds maximum length of 256 characters", domain.SourceRouter)
+	if why := modelNameProblem(req.Model); why != "" {
+		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, why, domain.SourceRouter)
 		return false
 	}
 	// Set now so all later early returns carry the model in the audit log.
@@ -653,12 +654,35 @@ func (h *Handlers) SetIsolation(iso Isolation) { h.isolation = iso }
 // still refused.
 func (h *Handlers) ModelACL() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if model := peekModel(c); model != "" && !h.authorizeModel(c, model) {
+		model := peekModel(c)
+		if why := modelNameProblem(model); why != "" {
+			writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, why, domain.SourceRouter)
+			c.Abort()
+			return
+		}
+		if model != "" && !h.authorizeModel(c, model) {
 			c.Abort()
 			return
 		}
 		c.Next()
 	}
+}
+
+// maxModelNameBytes bounds a model name: it labels metrics and audit lines.
+const maxModelNameBytes = 256
+
+// modelNameProblem says why a model name is refused, "" when it is fine: it
+// is at most maxModelNameBytes and has no control character. The name is
+// written in metrics, the audit log and log lines, where a newline would
+// start a line of the client's making.
+func modelNameProblem(model string) string {
+	if len(model) > maxModelNameBytes {
+		return "model name exceeds maximum length of 256 characters"
+	}
+	if strings.ContainsFunc(model, unicode.IsControl) {
+		return "model name contains a control character"
+	}
+	return ""
 }
 
 // authorizeModel enforces the per-key model allowlist (allowedModels).
@@ -667,7 +691,9 @@ func (h *Handlers) authorizeModel(c *gin.Context, model string) bool {
 	if h.modelAllowed(c, model) {
 		return true
 	}
-	writeRouterError(c, http.StatusForbidden, domain.ErrCodeModelForbidden, "your API key does not have access to model: "+model, domain.SourceRouter)
+	// The model name is the client's text and may be megabytes long: the
+	// message is shown in logs and span status, so it does not repeat it.
+	writeRouterError(c, http.StatusForbidden, domain.ErrCodeModelForbidden, "your API key does not have access to this model", domain.SourceRouter)
 	return false
 }
 
@@ -1820,8 +1846,8 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, "model field is required", domain.SourceRouter)
 		return
 	}
-	if len(req.Model) > 256 {
-		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, "model name exceeds maximum length of 256 characters", domain.SourceRouter)
+	if why := modelNameProblem(req.Model); why != "" {
+		writeRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid, why, domain.SourceRouter)
 		return
 	}
 

@@ -476,3 +476,59 @@ func TestIsolation_HeldErrorFramesContentFree(t *testing.T) {
 		}
 	}
 }
+
+// TestIsolation_RouterMessagesEchoNothing: the router's own refusals say
+// where and why, never repeat text the client chose (a field name, a model
+// name of any length, a header value): the message is shown in logs and
+// span status. Nothing of that text reaches the answer or the logs.
+func TestIsolation_RouterMessagesEchoNothing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	const text = "zzechoedzzclientzztext"
+	auth := writeAuthYAML(testKey{Token: isoKeyA, Owner: "tenant-a", Name: "a", Models: []string{"allowed-model"}})
+	base, _ := startRouterWith(t, routerOpts{AuthYAML: auth, AdminKey: isoAdminKey})
+	chat := func(model string) string {
+		return `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`
+	}
+	cases := []struct {
+		name, body string
+		headers    map[string]string
+		status     int
+		want       string
+	}{
+		{"duplicate field", `{"model":"allowed-model","` + text + `":1,"` + text + `":2,"messages":[]}`, nil, 400, "a field appears more than once"},
+		{"refused model", chat(text), nil, 403, "does not have access to this model"},
+		{"model of 300 kB", chat(strings.Repeat("m", 300<<10) + text), nil, 400, "model name exceeds maximum length"},
+		{"model with a newline", chat(`allowed-model\nINFO forged line ` + text), nil, 400, "model name contains a control character"},
+		{"scope header", chat("allowed-model"), map[string]string{"X-Hivenet-Scope": text}, 400, "invalid X-Hivenet-Scope header"},
+		{"routing strategy header", chat("allowed-model"), map[string]string{"X-Hivenet-Routing-Strategy": text}, 403, "the requested routing strategy is not allowed"},
+	}
+	for _, tc := range cases {
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/chat/completions", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+isoKeyA)
+		for k, v := range tc.headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.status || !strings.Contains(string(got), tc.want) {
+			t.Errorf("%s: HTTP %d %.200s, want %d with %q", tc.name, resp.StatusCode, got, tc.status, tc.want)
+		}
+		if strings.Contains(string(got), text) || len(got) > 2048 {
+			t.Errorf("%s: the answer repeats the client's text (%d bytes): %.200s", tc.name, len(got), got)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	flushLogQueues()
+	for _, path := range []string{appLogPath(), accessLogPath()} {
+		if b, _ := os.ReadFile(path); strings.Contains(string(b), text) {
+			t.Errorf("%s contains the client's text", filepath.Base(path))
+		}
+	}
+}

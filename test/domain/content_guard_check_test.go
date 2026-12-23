@@ -24,6 +24,7 @@ import (
 const (
 	modulePath    = "hivenet_router"
 	domainPkgPath = modulePath + "/internal/domain"
+	apiPkgPath    = modulePath + "/internal/api"
 	zapPkgPath    = "go.uber.org/zap"
 	goLogPkgPath  = "github.com/ipfs/go-log/v2"
 )
@@ -100,6 +101,37 @@ func contentName(name string) bool {
 	}
 	for _, w := range words {
 		if contentWords[w] {
+			return true
+		}
+	}
+	return false
+}
+
+// tokenIDs reports whether a name and a type mark prompt token IDs: a slice
+// or array of integers whose name has the word "token" (tokens, TokenIDs,
+// promptTokens). Token IDs are the prompt in another encoding: the model's
+// public tokenizer turns them back into text.
+func tokenIDs(name string, t types.Type) bool {
+	var elem types.Type
+	switch u := types.Unalias(t).Underlying().(type) {
+	case *types.Slice:
+		elem = u.Elem()
+	case *types.Array:
+		elem = u.Elem()
+	case *types.Pointer:
+		return tokenIDs(name, u.Elem())
+	default:
+		return false
+	}
+	if sl, ok := types.Unalias(elem).Underlying().(*types.Slice); ok { // [][]int: a batch
+		elem = sl.Elem()
+	}
+	b, ok := types.Unalias(elem).Underlying().(*types.Basic)
+	if !ok || b.Info()&types.IsInteger == 0 || b.Kind() == types.Byte {
+		return false
+	}
+	for _, w := range nameWords(name) {
+		if w == "token" || w == "tok" {
 			return true
 		}
 	}
@@ -302,6 +334,10 @@ func checkFileFields(p *packages.Package, rel string, f *ast.File, allow map[str
 			fkey := key + "." + fl.Name()
 			walkAnon(fkey, fl.Type())
 			if exempt || allow[fkey] != "" {
+				continue
+			}
+			if tokenIDs(fl.Name(), fl.Type()) {
+				report(fl.Pos(), fkey, fmt.Sprintf("holds prompt token IDs as a plain %s", types.TypeString(fl.Type(), types.RelativeTo(p.Types))))
 				continue
 			}
 			// An embedded field is named after its type: a plain one is
@@ -564,6 +600,12 @@ func logSink(info *types.Info, call *ast.CallExpr) (string, bool) {
 	switch {
 	case rp == zapPkgPath, rp == goLogPkgPath, rp == "log":
 		return rn + "." + fn.Name(), true
+	case rp == "" && routerErrorFuncs[fnPkg(fn)+"."+fn.Name()] && hasSourceRouter(info, call):
+		// A router-sourced error message is shown in logs and span status
+		// (a backend-sourced one is the engine's own text and is not).
+		return fn.Name() + " (a router-sourced error message)", true
+	case rp == "" && fnPkg(fn) == "fmt" && strings.HasPrefix(fn.Name(), "Fprint") && len(call.Args) > 0 && isStdStream(info, call.Args[0]):
+		return "fmt." + fn.Name() + " to a standard stream", true
 	case rp == "go.opentelemetry.io/otel/trace" && rn == "Span":
 		switch fn.Name() {
 		case "SetStatus", "RecordError", "AddEvent", "SetAttributes", "SetName":
@@ -583,6 +625,57 @@ func logSink(info *types.Info, call *ast.CallExpr) (string, bool) {
 		return "trace." + fn.Name(), true
 	}
 	return "", false
+}
+
+// routerErrorFuncs build a router-sourced error from a message: it is shown
+// in logs and span status, so it is a sink like a log call.
+var routerErrorFuncs = map[string]bool{
+	domainPkgPath + ".NewRouterError":    true,
+	apiPkgPath + ".writeRouterError":     true,
+	apiPkgPath + ".abortWithRouterError": true,
+}
+
+// hasSourceRouter reports whether a call passes domain.SourceRouter.
+func hasSourceRouter(info *types.Info, call *ast.CallExpr) bool {
+	for _, a := range call.Args {
+		var id *ast.Ident
+		switch x := ast.Unparen(a).(type) {
+		case *ast.Ident:
+			id = x
+		case *ast.SelectorExpr:
+			id = x.Sel
+		}
+		if id == nil {
+			continue
+		}
+		if c, ok := info.Uses[id].(*types.Const); ok && c.Name() == "SourceRouter" && c.Pkg() != nil && c.Pkg().Path() == domainPkgPath {
+			return true
+		}
+	}
+	return false
+}
+
+// routerMessageName reports whether e is a variable named msg or message
+// that carries nothing by assignment: the usual name of a message the
+// router composed itself, which the name rule alone would report in every
+// router-error call.
+func routerMessageName(info *types.Info, e ast.Expr, tainted map[types.Object]string) bool {
+	id, ok := ast.Unparen(e).(*ast.Ident)
+	if !ok || (id.Name != "msg" && id.Name != "message") {
+		return false
+	}
+	obj := info.ObjectOf(id)
+	return obj != nil && tainted[obj] == ""
+}
+
+// isStdStream reports whether e is os.Stderr or os.Stdout.
+func isStdStream(info *types.Info, e ast.Expr) bool {
+	sel, ok := ast.Unparen(e).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	v, ok := info.Uses[sel.Sel].(*types.Var)
+	return ok && v.Pkg() != nil && v.Pkg().Path() == "os" && (v.Name() == "Stderr" || v.Name() == "Stdout")
 }
 
 // isRevealCall reports whether e calls Content.Bytes or Text.Reveal.
@@ -641,7 +734,7 @@ func checkLogArgs(pkgs []*packages.Package, allowArgs, allowFields map[string]st
 						name = recvTypeName(fd.Recv.List[0].Type) + "." + name
 					}
 				}
-				marshalled := marshalledVars(info, body)
+				tainted := taintedVars(info, body, allowFields)
 				ast.Inspect(body, func(n ast.Node) bool {
 					call, ok := n.(*ast.CallExpr)
 					if !ok {
@@ -658,7 +751,10 @@ func checkLogArgs(pkgs []*packages.Package, allowArgs, allowFields map[string]st
 							out = append(out, finding{p.Fset.Position(arg.Pos()), rel + "." + name + ": %p", sink + " is given %p, which skips every redacting Format"})
 							continue
 						}
-						why := taint(info, arg, marshalled, allowFields)
+						if strings.HasSuffix(sink, "(a router-sourced error message)") && routerMessageName(info, arg, tainted) {
+							continue
+						}
+						why := taint(info, arg, tainted, allowFields)
 						if why == "" {
 							continue
 						}
@@ -677,59 +773,87 @@ func checkLogArgs(pkgs []*packages.Package, allowArgs, allowFields map[string]st
 	return out
 }
 
-// marshalledVars are the variables of a function body assigned the result
-// of json.Marshal / json.MarshalIndent.
-func marshalledVars(info *types.Info, body ast.Node) map[types.Object]bool {
-	vars := map[types.Object]bool{}
-	ast.Inspect(body, func(n ast.Node) bool {
-		var lhs []ast.Expr
-		var rhs []ast.Expr
-		switch s := n.(type) {
-		case *ast.AssignStmt:
-			lhs, rhs = s.Lhs, s.Rhs
-		case *ast.ValueSpec:
-			for _, id := range s.Names {
-				lhs = append(lhs, id)
+// taintedVars are the variables of a function body that carry customer
+// content by assignment, with the reason: the result of json.Marshal /
+// json.MarshalIndent, or any expression that taint reports (a copy of
+// content under another name, a helper's result, a Sprintf of it), followed
+// until nothing new is found. Only plain variables are followed: one that
+// redacts itself stays safe.
+func taintedVars(info *types.Info, body ast.Node, allowFields map[string]string) map[types.Object]string {
+	vars := map[types.Object]string{}
+	for changed := true; changed; {
+		changed = false
+		ast.Inspect(body, func(n ast.Node) bool {
+			var lhs, rhs []ast.Expr
+			switch s := n.(type) {
+			case *ast.AssignStmt:
+				lhs, rhs = s.Lhs, s.Rhs
+			case *ast.ValueSpec:
+				for _, id := range s.Names {
+					lhs = append(lhs, id)
+				}
+				rhs = s.Values
+			default:
+				return true
 			}
-			rhs = s.Values
-		default:
-			return true
-		}
-		if len(rhs) != 1 || len(lhs) == 0 {
-			return true
-		}
-		if call, ok := ast.Unparen(rhs[0]).(*ast.CallExpr); ok && isJSONMarshal(info, call) {
-			if id, ok := lhs[0].(*ast.Ident); ok {
-				if obj := info.ObjectOf(id); obj != nil {
-					vars[obj] = true
+			if len(lhs) == 0 {
+				return true
+			}
+			why := ""
+			for _, r := range rhs {
+				if call, ok := ast.Unparen(r).(*ast.CallExpr); ok && isJSONMarshal(info, call) {
+					why = "a value encoded as JSON (json.Marshal keeps content)"
+				} else if w := taint(info, r, vars, allowFields); w != "" && why == "" {
+					why = "assigned from customer content (" + w + ")"
 				}
 			}
-		}
-		return true
-	})
+			if why == "" {
+				return true
+			}
+			for i, l := range lhs {
+				id, ok := l.(*ast.Ident)
+				if !ok || id.Name == "_" {
+					continue
+				}
+				obj := info.ObjectOf(id)
+				if obj == nil || vars[obj] != "" {
+					continue
+				}
+				// With several results (b, err := f(x)) only the first is the value.
+				if len(rhs) == 1 && i > 0 {
+					continue
+				}
+				if !plainType(obj.Type(), true) && !tokenIDs(id.Name, obj.Type()) {
+					continue
+				}
+				vars[obj], changed = why, true
+			}
+			return true
+		})
+	}
 	return vars
 }
 
 // taint says why e carries customer content, or "".
-func taint(info *types.Info, e ast.Expr, marshalled map[types.Object]bool, allowFields map[string]string) string {
+func taint(info *types.Info, e ast.Expr, tainted map[types.Object]string, allowFields map[string]string) string {
 	e = ast.Unparen(e)
 	switch x := e.(type) {
 	case *ast.BinaryExpr:
-		if w := taint(info, x.X, marshalled, allowFields); w != "" {
+		if w := taint(info, x.X, tainted, allowFields); w != "" {
 			return w
 		}
-		return taint(info, x.Y, marshalled, allowFields)
+		return taint(info, x.Y, tainted, allowFields)
 	case *ast.UnaryExpr:
-		return taint(info, x.X, marshalled, allowFields)
+		return taint(info, x.X, tainted, allowFields)
 	case *ast.StarExpr:
-		return taint(info, x.X, marshalled, allowFields)
+		return taint(info, x.X, tainted, allowFields)
 	case *ast.IndexExpr:
-		return taint(info, x.X, marshalled, allowFields)
+		return taint(info, x.X, tainted, allowFields)
 	case *ast.SliceExpr:
-		return taint(info, x.X, marshalled, allowFields)
+		return taint(info, x.X, tainted, allowFields)
 	case *ast.CallExpr:
 		if tv, ok := info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
-			return taint(info, x.Args[0], marshalled, allowFields) // a conversion
+			return taint(info, x.Args[0], tainted, allowFields) // a conversion
 		}
 		if m, ok := isRevealCall(info, x); ok {
 			return "the content itself (" + m + ")"
@@ -743,13 +867,13 @@ func taint(info *types.Info, e ast.Expr, marshalled map[types.Object]bool, allow
 			return ""
 		}
 		for _, a := range x.Args {
-			if w := taint(info, a, marshalled, allowFields); w != "" {
+			if w := taint(info, a, tainted, allowFields); w != "" {
 				return w
 			}
 		}
 		if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
 			if _, isMethod := info.Selections[sel]; isMethod {
-				return taint(info, sel.X, marshalled, allowFields)
+				return taint(info, sel.X, tainted, allowFields)
 			}
 		}
 	case *ast.Ident:
@@ -757,11 +881,14 @@ func taint(info *types.Info, e ast.Expr, marshalled map[types.Object]bool, allow
 		if obj == nil {
 			return ""
 		}
-		if marshalled[obj] {
-			return x.Name + ", a value encoded as JSON (json.Marshal keeps content)"
+		if why := tainted[obj]; why != "" {
+			return x.Name + ", " + why
 		}
 		if _, isVar := obj.(*types.Var); isVar && contentName(x.Name) && plainType(obj.Type(), true) {
 			return x.Name + ", customer content as a plain " + obj.Type().String()
+		}
+		if _, isVar := obj.(*types.Var); isVar && tokenIDs(x.Name, obj.Type()) {
+			return x.Name + ", prompt token IDs as a plain " + obj.Type().String()
 		}
 	case *ast.SelectorExpr:
 		sel, ok := info.Selections[x]
@@ -769,6 +896,9 @@ func taint(info *types.Info, e ast.Expr, marshalled map[types.Object]bool, allow
 			return ""
 		}
 		t := info.TypeOf(x)
+		if allowFields[fieldKey(sel)] == "" && tokenIDs(x.Sel.Name, t) {
+			return x.Sel.Name + ", prompt token IDs as a plain " + t.String()
+		}
 		if !plainType(t, true) || allowFields[fieldKey(sel)] != "" {
 			return ""
 		}

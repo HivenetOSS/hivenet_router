@@ -112,3 +112,19 @@ func locals() int {
 	}
 	return len(decoded{}.Text) + len(anon.Query)
 }
+
+// tokenEvent holds prompt token IDs in plain integer slices: the prompt in
+// another encoding. A count is fine.
+type tokenEvent struct {
+	TokenIDs     []int   // want fields "tokenEvent.TokenIDs"
+	tokens       []int32 // want fields "tokenEvent.tokens"
+	Batches      [][]int
+	PromptTokens int
+}
+
+// redactedTokens prints nothing of itself, so its token IDs are fine.
+type redactedTokens struct {
+	TokenIDs []int
+}
+
+func (redactedTokens) Format(f fmt.State, _ rune) {}

@@ -55,7 +55,7 @@ func (h *Handlers) Scope() gin.HandlerFunc {
 			s, err := domain.ParseScope(v)
 			if err != nil {
 				abortWithRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid,
-					fmt.Sprintf("invalid %s header %q: use country:XX (XX an upper-case ISO 3166-1 alpha-2 code, such as country:FR), EU or all", scopeHeader, v), domain.SourceRouter)
+					fmt.Sprintf("invalid %s header: use country:XX (XX an upper-case ISO 3166-1 alpha-2 code, such as country:FR), EU or all", scopeHeader), domain.SourceRouter)
 				return
 			}
 			scope = s

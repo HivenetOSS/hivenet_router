@@ -186,14 +186,13 @@ func TestContent_WireUnchanged(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"a":1}`), &c); err != nil || string(c.Bytes()) != `{"a":1}` {
 		t.Fatalf("Content reads a raw value: %v %s", err, c.Bytes())
 	}
-	// Redacted, and valid JSON whatever the bytes (not JSON, or a quote).
+	// Never encoded, whatever the bytes: see TestContent_MarshalFails.
 	for _, in := range []string{marker, `not json "` + marker, ""} {
 		b, err := json.Marshal(struct {
 			C domain.Content `json:"c"`
 		}{domain.NewContent([]byte(in))})
-		want := fmt.Sprintf(`{"c":"[redacted %d bytes]"}`, len(in))
-		if err != nil || string(b) != want {
-			t.Errorf("Content %q marshals to %s %v, want %s", in, b, err, want)
+		if err == nil || strings.Contains(err.Error(), marker) {
+			t.Errorf("Content %q marshals to %s %v, want an error without the content", in, b, err)
 		}
 	}
 }
@@ -235,6 +234,41 @@ func TestContent_NotOnTheWire(t *testing.T) {
 		if err != nil || bytes.Contains(b, []byte("redacted")) || bytes.Contains(b, []byte(marker)) {
 			t.Errorf("%T marshals its body: %s %v", v, b, err)
 		}
+	}
+}
+
+// TestContent_MarshalFails: a Content that a struct would encode as JSON is
+// an error, not a silent placeholder sent in place of the content; the
+// error holds no content.
+func TestContent_MarshalFails(t *testing.T) {
+	v := struct {
+		Model  string         `json:"model"`
+		Prompt domain.Content `json:"prompt"`
+	}{"m", domain.NewContent([]byte(marker))}
+	b, err := json.Marshal(v)
+	if err == nil {
+		t.Fatalf("a struct with a Content was encoded: %s", b)
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("the error carries the content: %v", err)
+	}
+}
+
+// TestDescribeDecodeError_FieldPath: the field path of a decode error is
+// shown only when it is made of the router's own field names; a path through
+// a map carries the client's key and is left out.
+func TestDescribeDecodeError_FieldPath(t *testing.T) {
+	var v struct {
+		Extra map[string]int `json:"extra"`
+		N     int            `json:"n"`
+	}
+	err := json.Unmarshal([]byte(`{"extra":{"`+marker+` With Spaces":"x"}}`), &v)
+	if got := domain.DescribeDecodeError(err); strings.Contains(got, marker) || !strings.Contains(got, "expected an integer, got a string") {
+		t.Errorf("map key in the path: %q", got)
+	}
+	err = json.Unmarshal([]byte(`{"n":"x"}`), &v)
+	if got := domain.DescribeDecodeError(err); got != "field n: expected an integer, got a string" {
+		t.Errorf("own field: %q", got)
 	}
 }
 

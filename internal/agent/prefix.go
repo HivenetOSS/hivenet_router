@@ -152,9 +152,7 @@ func probePromptTokenIDs(ctx context.Context, baseURL string, httpClient *http.C
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	var out struct {
-		PromptTokenIDs []int `json:"prompt_token_ids"`
-	}
+	var out tokenIDsReply
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
 		return errors.New(domain.DescribeDecodeError(err)) // a decode error quotes the response
 	}

@@ -27,7 +27,7 @@ func DescribeDecodeError(err error) string {
 	case errors.As(err, &te):
 		got, _, _ := strings.Cut(te.Value, " ") // "number 3.14159": the kind only
 		msg := fmt.Sprintf("expected %s, got %s", jsonKind(te.Type), article(got))
-		if te.Field != "" {
+		if safeFieldPath(te.Field) {
 			return fmt.Sprintf("field %s: %s", te.Field, msg)
 		}
 		return msg
@@ -39,6 +39,24 @@ func DescribeDecodeError(err error) string {
 		return "empty body"
 	}
 	return err.Error()
+}
+
+// safeFieldPath reports whether a decode error's field path can be shown:
+// the router's own field names are short, lower-case identifiers joined by
+// dots. A path through a map carries the client's key, of any text and
+// length, so anything else is left out.
+func safeFieldPath(p string) bool {
+	if p == "" || len(p) > 64 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		switch c := p[i]; {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '.':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // jsonKind names the JSON value a Go type decodes from.
