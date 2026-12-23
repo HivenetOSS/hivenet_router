@@ -2689,16 +2689,12 @@ func sanitizeRouterReport(in map[string]int64) (map[string]int64, int) {
 // own pool's share.
 func (r *Router) reportedRouters() []string {
 	pools := map[string]map[string]bool{} // router → pools of the agents that report it
-	allPools := map[string]bool{}
+	allPools := map[string]bool{}         // pools of every registered agent, reporting or not
 	var order []string
 	for _, a := range r.agents.List() {
-		reported := a.ReportedRouters()
-		if len(reported) == 0 {
-			continue
-		}
 		pool := a.Metadata.ReservedFor
 		allPools[pool] = true
-		for _, p := range reported {
+		for _, p := range a.ReportedRouters() {
 			if pools[p] == nil {
 				pools[p] = map[string]bool{}
 				order = append(order, p)

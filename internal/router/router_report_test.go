@@ -127,6 +127,20 @@ func TestReportedRouters_NeedTwoPools(t *testing.T) {
 	}
 }
 
+// A pool whose agents sent no fresh report still counts as a pool: else one
+// reporting pool would look alone and its single report would count.
+func TestReportedRouters_SilentPoolStillCounts(t *testing.T) {
+	r := &Router{agents: NewAgentRegistry()}
+	fake := testPeerID(t).String()
+	a := domain.NewAgent(testPeerID(t), domain.AgentMetadata{Model: "m", ReservedFor: "orgA"}, "tok")
+	a.SetRouterReport(map[string]int64{fake: 0})
+	r.agents.Register(a)
+	r.agents.Register(domain.NewAgent(testPeerID(t), domain.AgentMetadata{Model: "m", ReservedFor: "orgB"}, "tok")) // no report
+	if got := r.reportedRouters(); slices.Contains(got, fake) {
+		t.Errorf("orgA's report counts alone while orgB is registered without a report: %v", got)
+	}
+}
+
 // countingBody yields n bytes of 'a' and counts what was read.
 type countingBody struct{ left, read int64 }
 

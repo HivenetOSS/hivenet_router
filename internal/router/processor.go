@@ -189,10 +189,7 @@ var errResponseTooLarge = errors.New("agent response too large")
 // readAgentBody reads a non-streaming agent answer, refusing one above
 // p.maxResponseBytes (errResponseTooLarge) instead of buffering it whole.
 func (p *RequestProcessor) readAgentBody(r io.Reader) ([]byte, error) {
-	limit := p.maxResponseBytes
-	if limit <= 0 {
-		limit = defaultMaxResponseBytes
-	}
+	limit := p.responseLimit()
 	b, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, err
@@ -203,14 +200,26 @@ func (p *RequestProcessor) readAgentBody(r io.Reader) ([]byte, error) {
 	return b, nil
 }
 
+// responseTooLargeError is the client error for an agent answer above the
+// cap. It is final: another agent would give the same answer, so the
+// request is not retried, and the agent is not counted as failed (a large
+// answer, such as a big embeddings batch, may be correct).
+type responseTooLargeError struct{ *domain.RouterError }
+
+func (e *responseTooLargeError) Unwrap() error { return e.RouterError }
+
+// responseLimit is the cap on a non-streaming agent answer.
+func (p *RequestProcessor) responseLimit() int64 {
+	if p.maxResponseBytes > 0 {
+		return p.maxResponseBytes
+	}
+	return defaultMaxResponseBytes
+}
+
 // tooLargeError is the client error for an agent answer above the cap.
 func (p *RequestProcessor) tooLargeError() error {
-	limit := p.maxResponseBytes
-	if limit <= 0 {
-		limit = defaultMaxResponseBytes
-	}
-	return domain.NewRouterError(domain.ErrCodeBackendError,
-		fmt.Sprintf("Agent response larger than %d bytes", limit), domain.SourceRouter)
+	return &responseTooLargeError{domain.NewRouterError(domain.ErrCodeBackendError,
+		fmt.Sprintf("Agent response larger than %d bytes", p.responseLimit()), domain.SourceRouter)}
 }
 
 // WithOnAgentRouted sets fn to be called with the model each time a request
@@ -550,6 +559,15 @@ func (p *RequestProcessor) dispatchWithPolicy(pending *domain.PendingRequest) {
 		if errors.As(fwdErr, &unsent) {
 			p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
 			pending.Error <- unsent.err
+			return
+		}
+
+		// An answer above the size cap is final (see responseTooLargeError).
+		var tooLarge *responseTooLargeError
+		if errors.As(fwdErr, &tooLarge) {
+			p.counters.RecordSuccess(agent, 0, 0, rttMs)
+			p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
+			pending.Error <- tooLarge.RouterError
 			return
 		}
 
@@ -923,7 +941,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 
 	if resp.StatusCode != http.StatusOK {
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, min(64*1024, p.responseLimit())))
 		// The agent's envelope when it is one the router can trust, else the
 		// body classified as the backend's (DecodeAgentError).
 		return nil, rttMs, domain.DecodeAgentError(resp.StatusCode, body)

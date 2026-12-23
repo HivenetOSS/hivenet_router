@@ -30,6 +30,12 @@ type SessionManager struct {
 // an unregistered session costs memory only briefly, whatever the session TTL.
 const PendingSessionTTL = 2 * time.Minute
 
+// MaxPendingSessions bounds the sessions not yet registered, whatever the
+// agent IDs: a credential may mint any number of IDs. Above it the oldest
+// pending session is dropped; a real agent registers right after it
+// authenticates, so it is not the one dropped.
+const MaxPendingSessions = 4096
+
 // NewSessionManager creates a new session manager with a TTL for sessions.
 func NewSessionManager(ttl time.Duration) *SessionManager {
 	return &SessionManager{
@@ -62,11 +68,36 @@ func (m *SessionManager) CreateSession(agentID string, metadata *pb.AgentMetadat
 			delete(m.sessions, old)
 		}
 	}
+	if _, replaced := m.pending[agentID]; !replaced && len(m.pending) >= MaxPendingSessions {
+		m.dropOldestPendingLocked()
+	}
 	m.sessions[token] = session
 	m.pending[agentID] = token
 	m.mu.Unlock()
 
 	return token
+}
+
+// dropOldestPendingLocked removes the oldest session not yet registered.
+// It scans the pending sessions: it runs only when MaxPendingSessions is
+// reached, which a working site never does.
+func (m *SessionManager) dropOldestPendingLocked() {
+	var oldID, oldTok string
+	var oldAt time.Time
+	for id, tok := range m.pending {
+		s := m.sessions[tok]
+		if s == nil {
+			delete(m.pending, id)
+			continue
+		}
+		if oldTok == "" || s.CreatedAt.Before(oldAt) {
+			oldID, oldTok, oldAt = id, tok, s.CreatedAt
+		}
+	}
+	if oldTok != "" {
+		delete(m.pending, oldID)
+		delete(m.sessions, oldTok)
+	}
 }
 
 // dropPendingLocked forgets token as its agent's pending session.

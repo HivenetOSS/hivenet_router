@@ -4,6 +4,7 @@
 package auth
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -54,5 +55,36 @@ func TestPendingSessions_OnePerAgent(t *testing.T) {
 	}
 	if _, ok := m.ValidateSession(renewed); ok {
 		t.Fatal("agent-x's older pending session is still valid")
+	}
+}
+
+// Agent IDs minted at will cannot grow the pending sessions past
+// MaxPendingSessions: the oldest is dropped.
+func TestPendingSessions_TotalCap(t *testing.T) {
+	m := NewSessionManager(time.Hour)
+	md := &pb.AgentMetadata{Model: "m"}
+	first := m.CreateSession("agent-0", md)
+	for i := 1; i < MaxPendingSessions+500; i++ {
+		m.CreateSession(fmt.Sprintf("agent-%d", i), md)
+	}
+	if n := len(m.sessions); n != MaxPendingSessions {
+		t.Fatalf("%d sessions, want %d", n, MaxPendingSessions)
+	}
+	if len(m.pending) != MaxPendingSessions {
+		t.Fatalf("%d pending entries, want %d", len(m.pending), MaxPendingSessions)
+	}
+	if _, ok := m.ValidateSession(first); ok {
+		t.Fatal("the oldest pending session was kept")
+	}
+	// Registered sessions are never dropped by the cap.
+	reg := m.CreateSession("registered", md)
+	if !m.LinkPeerID(reg, peer.ID("p")) {
+		t.Fatal("LinkPeerID failed")
+	}
+	for i := 0; i < MaxPendingSessions+10; i++ {
+		m.CreateSession(fmt.Sprintf("flood-%d", i), md)
+	}
+	if _, ok := m.ValidateSession(reg); !ok {
+		t.Fatal("the cap dropped a registered session")
 	}
 }
