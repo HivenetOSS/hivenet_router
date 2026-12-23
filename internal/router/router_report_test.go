@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Hive Computing Services SA
+
+package router
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"hivenet_router/internal/auth"
+	"hivenet_router/internal/domain"
+	pb "hivenet_router/proto"
+
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+)
+
+func testPeerID(t *testing.T) peer.ID {
+	t.Helper()
+	k, _, err := crypto.GenerateEd25519Key(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := peer.IDFromPrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// An agent's router report keeps only libp2p peer IDs, at most as many as a
+// site may have routers.
+func TestSanitizeRouterReport(t *testing.T) {
+	in := map[string]int64{"fake-1": 1, "router\nINFO forged": 2, "": 3}
+	for i := 0; i < maxSiteRouters+10; i++ {
+		in[testPeerID(t).String()] = int64(i)
+	}
+	out, dropped := sanitizeRouterReport(in)
+	if len(out) != maxSiteRouters {
+		t.Fatalf("kept %d routers, want %d", len(out), maxSiteRouters)
+	}
+	if dropped != len(in)-maxSiteRouters {
+		t.Fatalf("dropped %d, want %d", dropped, len(in)-maxSiteRouters)
+	}
+	for id := range out {
+		if _, err := peer.Decode(id); err != nil {
+			t.Fatalf("kept %q, not a peer ID", id)
+		}
+	}
+}
+
+// A routing signal listing thousands of made-up routers is stored trimmed.
+func TestRoutingSignals_RouterReportTrimmed(t *testing.T) {
+	agentID := testPeerID(t)
+	r := &Router{sessionManager: auth.NewSessionManager(time.Hour), agents: NewAgentRegistry()}
+	token := r.sessionManager.CreateSession("agent-x", &pb.AgentMetadata{Model: "m", Capacity: 1})
+	if !r.sessionManager.LinkPeerID(token, agentID) {
+		t.Fatal("LinkPeerID failed")
+	}
+	a := domain.NewAgent(agentID, domain.AgentMetadata{Model: "m", Capacity: 1}, token)
+	r.agents.Register(a)
+
+	routers := map[string]int64{}
+	for i := 0; i < 5000; i++ {
+		routers[fmt.Sprintf("fake-%d", i)] = 1
+	}
+	real := testPeerID(t).String()
+	routers[real] = 2
+	body, _ := json.Marshal(map[string]any{"session_token": token, "routers": routers})
+	rec := httptest.NewRecorder()
+	r.handleRoutingSignals(rec, httptest.NewRequest(http.MethodPost, "/routing-signals", strings.NewReader(string(body))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	got := a.ReportedRouters()
+	if len(got) != 1 || got[0] != real {
+		t.Fatalf("stored routers %v, want only the peer ID %s", got, real)
+	}
+	if a.MarkRouterReportTrimmed() {
+		t.Error("the trimmed report was not recorded on the agent (the warning would repeat)")
+	}
+}
+
+// A router the store does not know lowers every pool's share, so one pool's
+// agents must not be able to report one alone; with a single pool they can,
+// since they only lower their own share.
+func TestReportedRouters_NeedTwoPools(t *testing.T) {
+	r := &Router{agents: NewAgentRegistry()}
+	realRouter, fake := testPeerID(t).String(), testPeerID(t).String()
+	add := func(pool string, routers ...string) {
+		a := domain.NewAgent(testPeerID(t), domain.AgentMetadata{Model: "m", ReservedFor: pool}, "tok")
+		rep := map[string]int64{}
+		for _, p := range routers {
+			rep[p] = 0
+		}
+		a.SetRouterReport(rep)
+		r.agents.Register(a)
+	}
+
+	add("orgA", realRouter)
+	if got := r.reportedRouters(); !slices.Equal(got, []string{realRouter}) {
+		t.Fatalf("one pool: got %v, want its router counted", got)
+	}
+
+	add("orgA", fake)
+	add("orgB", realRouter)
+	add("", realRouter)
+	got := r.reportedRouters()
+	if !slices.Contains(got, realRouter) {
+		t.Errorf("a router reported by three pools is missing: %v", got)
+	}
+	if slices.Contains(got, fake) {
+		t.Errorf("a router reported only by orgA's agent counts: %v", got)
+	}
+
+	add("orgB", fake) // a second pool reports it: it counts again
+	if got := r.reportedRouters(); !slices.Contains(got, fake) {
+		t.Errorf("a router reported by two pools is missing: %v", got)
+	}
+}

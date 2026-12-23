@@ -2313,7 +2313,12 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 		a.SetReportedPrefill(*payload.PendingPrefill)
 	}
 	if payload.Routers != nil {
-		a.SetRouterReport(payload.Routers)
+		routers, dropped := sanitizeRouterReport(payload.Routers)
+		if dropped > 0 && a.MarkRouterReportTrimmed() {
+			log.Warnf("agent %s (replica %q): routing signal listed %d routers that are not libp2p peer IDs or above the %d a site may have; ignored (logged once per agent)",
+				session.PeerID, a.Metadata.ReplicaID, dropped, maxSiteRouters)
+		}
+		a.SetRouterReport(routers)
 	}
 
 	region := session.Metadata.Region
@@ -2617,17 +2622,60 @@ func (r *Router) setupShared() error {
 	return nil
 }
 
+// sanitizeRouterReport keeps the entries of an agent's router report whose
+// key is a libp2p peer ID, at most maxSiteRouters of them, and returns how
+// many it dropped. An agent is connected to the routers of one site, never
+// more than maxSiteRouters, and every router is named by its peer ID.
+func sanitizeRouterReport(in map[string]int64) (map[string]int64, int) {
+	out := make(map[string]int64, min(len(in), maxSiteRouters))
+	dropped := 0
+	for id, n := range in {
+		if len(out) == maxSiteRouters {
+			dropped++
+			continue
+		}
+		if _, err := peer.Decode(id); err != nil {
+			dropped++
+			continue
+		}
+		out[id] = n
+	}
+	return out, dropped
+}
+
 // reportedRouters lists the routers the agents reported a connection to in
 // a report that is still fresh (see domain.Agent.ReportMaxAge).
+//
+// The store counts a reported router it does not list as one that may be
+// admitting, so it lowers every pool's share. One agent must not be able to
+// do that alone: a router counts only when agents of at least two pools (two
+// reservations, the shared replicas being one) report it, unless every
+// reporting agent is in the same pool, where an agent could only lower its
+// own pool's share.
 func (r *Router) reportedRouters() []string {
-	seen := map[string]bool{}
-	var out []string
+	pools := map[string]map[string]bool{} // router → pools of the agents that report it
+	allPools := map[string]bool{}
+	var order []string
 	for _, a := range r.agents.List() {
-		for _, p := range a.ReportedRouters() {
-			if !seen[p] {
-				seen[p] = true
-				out = append(out, p)
+		reported := a.ReportedRouters()
+		if len(reported) == 0 {
+			continue
+		}
+		pool := a.Metadata.ReservedFor
+		allPools[pool] = true
+		for _, p := range reported {
+			if pools[p] == nil {
+				pools[p] = map[string]bool{}
+				order = append(order, p)
 			}
+			pools[p][pool] = true
+		}
+	}
+	need := min(2, len(allPools))
+	var out []string
+	for _, p := range order {
+		if len(pools[p]) >= need {
+			out = append(out, p)
 		}
 	}
 	return out

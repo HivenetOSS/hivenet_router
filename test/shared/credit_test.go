@@ -853,3 +853,22 @@ func TestOversizedRequestAdmittedWhileDegraded(t *testing.T) {
 		t.Fatal("admitted more while the oversized request holds the whole share")
 	}
 }
+
+// Agents that report many routers the store does not list lower a router's
+// share by at most two unknown routers, not one per reported name.
+func TestUnknownRoutersCountedAtMostTwo(t *testing.T) {
+	b, ag := newBackend(t), newAgents()
+	rs := newOccFleet(t, b, ag, 2)
+	for i := 0; i < 50; i++ {
+		ag.set("a0", fmt.Sprintf("peer-fake-%d", i), true)
+	}
+	waitFor(t, 3*time.Second, "the unknown routers to be seen", func() bool { return rs[0].store.UnknownRouters() > 0 })
+	if n := rs[0].store.UnknownRouters(); n != 2 {
+		t.Fatalf("counted %d unknown routers, want 2", n)
+	}
+	const budget, w = 1000, 100
+	got := fill(rs[0], w, budget, 10)
+	if len(got) == 0 || len(got)*w > budget/4+w {
+		t.Fatalf("r0 admitted %d with 50 reported unknown routers: want its share over 2 routers + 2 unknown (about %d)", len(got), budget/4/w)
+	}
+}
