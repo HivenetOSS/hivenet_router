@@ -62,6 +62,12 @@ type signedStack struct {
 
 func startSignedStack(t *testing.T) *signedStack {
 	t.Helper()
+	return startSignedStackWith(t, nil)
+}
+
+// startSignedStackWith is startSignedStack with more router settings.
+func startSignedStackWith(t *testing.T, mutate func(*config.Config)) *signedStack {
+	t.Helper()
 	dir := t.TempDir()
 	s := &signedStack{t: t, key: testutil.NewAgentSigningKey(t), keysFile: filepath.Join(dir, "agent-keys.pem")}
 	testutil.WritePublicKeys(t, s.keysFile, s.key)
@@ -73,6 +79,9 @@ func startSignedStack(t *testing.T) *signedStack {
 		c.AgentTokenAudience = tokenPool
 		c.GRPCTLSCertFile, c.GRPCTLSKeyFile = s.tls.CertFile, s.tls.KeyFile
 		c.PrefixHashKey = strings.Repeat("p", 40)
+		if mutate != nil {
+			mutate(c)
+		}
 	}})
 	base, rt, stop := launchRouter(t, s.cfg)
 	s.base = base
@@ -414,4 +423,24 @@ func TestSignedAgentTokens_SameReplica(t *testing.T) {
 	if copyHits.Load() != served {
 		t.Fatal("the stopped copy still received requests")
 	}
+}
+
+// TestSignedAgentTokens_SessionEnd: an agent whose session ends (here a 3 s
+// session; in production its token expiring, not renewed) leaves the routing
+// pool when it ends, not at its next heartbeat (30 s here) or after the
+// missed-heartbeat timeout.
+func TestSignedAgentTokens_SessionEnd(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	s := startSignedStackWith(t, func(c *config.Config) {
+		c.SessionTTL = 3 * time.Second
+		c.HeartbeatInterval = 30 * time.Second
+		c.UnhealthyAfter = 90 * time.Second
+		c.RemoveAfter = 180 * time.Second
+	})
+	backend, _ := countingBackend(t)
+	s.agent(backend.URL, s.token(s.key, "acme-0", "acme"), "acme-0", "acme")
+	waitFor(t, 20*time.Second, "acme's agent", func() bool { return s.healthy("acme") == "1" })
+	waitFor(t, 8*time.Second, "acme's agent out when its session ends", func() bool { return s.healthy("acme") == "0" })
 }

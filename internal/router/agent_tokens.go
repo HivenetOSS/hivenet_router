@@ -176,11 +176,7 @@ func (r *Router) ReloadAgentTokenKeys() {
 	peers := r.sessionManager.SetAgentKeys(r.agentTokens.KeyIDs())
 	for _, p := range peers {
 		r.metrics.AgentAuthRefused(auth.RefusedRevoked)
-		if r.p2pHost != nil {
-			if err := r.p2pHost.Network().ClosePeer(p); err != nil {
-				log.Warnf("revoked agent %s: closing its connection: %v", shortID(p), err)
-			}
-		}
+		r.takeOutOfPool(p, "", "its token's key was removed")
 	}
 	if len(removed) > 0 || len(peers) > 0 {
 		log.Warnf("agent token keys %v removed: %d agent session(s) ended", removed, len(peers))
@@ -210,6 +206,59 @@ func (r *Router) checkSignedRegistration(session *domain.Session, replicaID stri
 	return fmt.Errorf("replica_id %q differs from the token's %q", replicaID, session.Replica)
 }
 
+// takeOutOfPool takes a registered agent out of the routing pool and closes
+// its connection: its session was revoked or has expired. With token set,
+// only while the agent is still registered with that session (a renewed
+// session is left alone). It holds connHealthMu, as a heartbeat does when it
+// marks an agent healthy, and a heartbeat re-checks its session under that
+// lock, so an agent taken out cannot come back on the session it lost.
+func (r *Router) takeOutOfPool(id peer.ID, token, why string) {
+	r.connHealthMu.Lock()
+	a := r.agents.Get(id)
+	if a != nil && token != "" {
+		a.RLock()
+		same := a.SessionToken == token
+		a.RUnlock()
+		if !same {
+			r.connHealthMu.Unlock()
+			return
+		}
+	}
+	if a != nil && a.IsHealthy() {
+		a.SetHealthy(false)
+		if r.storage != nil {
+			r.storage.UpdateAgentStatus(id, false, time.Now()) //nolint:errcheck // best-effort, the in-memory registry is authoritative
+		}
+	}
+	r.connHealthMu.Unlock()
+	if a != nil {
+		log.Warnf("agent %s out of the routing pool: %s", shortID(id), why)
+	}
+	if r.p2pHost != nil {
+		if err := r.p2pHost.Network().ClosePeer(id); err != nil {
+			log.Warnf("agent %s: closing its connection: %v", shortID(id), err)
+		}
+	}
+}
+
+// retireAtExpiry takes an agent with a signed agent token out of the pool
+// when its session ends (at the latest when its token expires), unless it
+// registered again with a renewed session by then. Without this an agent
+// whose token expired would stay in the pool until its next heartbeat, or
+// until the missed-heartbeat timeout if it sends none.
+func (r *Router) retireAtExpiry(id peer.ID, token string, expires time.Time) {
+	time.AfterFunc(time.Until(expires), func() {
+		if _, ok := r.sessionManager.ValidateSession(token); ok {
+			return
+		}
+		r.takeOutOfPool(id, token, "its session ended (token expired, not renewed)")
+	})
+}
+
+// errSessionEnded refuses a registration whose session ended (revoked or
+// expired) while it was being handled.
+var errSessionEnded = errors.New("session ended")
+
 // installSignedAgent is installAgent for an agent with a signed agent token:
 // it refuses the agent while another agent with the same replica ID is
 // registered and connected (a copied token), and installs it otherwise. The
@@ -221,9 +270,15 @@ func (r *Router) checkSignedRegistration(session *domain.Session, replicaID stri
 // on a short network cut, it must authenticate again when it comes back, and
 // it is then refused (and counted) while this agent is connected, instead of
 // serving next to it on its old session.
+//
+// The session is checked again under connHealthMu: a session revoked while
+// the registration was handled never installs a healthy agent.
 func (r *Router) installSignedAgent(a *domain.Agent) (connected bool, err error) {
 	r.connHealthMu.Lock()
 	defer r.connHealthMu.Unlock()
+	if _, ok := r.sessionManager.ValidateSession(a.SessionToken); !ok {
+		return false, errSessionEnded
+	}
 	replica := a.Metadata.ReplicaID
 	var stale []*domain.Agent
 	for _, other := range r.agents.List() {

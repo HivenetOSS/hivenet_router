@@ -2508,9 +2508,14 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 		if connected, err = r.installSignedAgent(agent); err != nil {
 			r.refuseRegistration(peerID, payload.SessionToken)
 			log.Warnf("handleAgentRegister: agent %s refused: %v", shortID(peerID), err)
-			http.Error(w, err.Error(), http.StatusConflict)
+			code := http.StatusConflict
+			if errors.Is(err, errSessionEnded) {
+				code = http.StatusUnauthorized
+			}
+			http.Error(w, err.Error(), code)
 			return
 		}
+		r.retireAtExpiry(peerID, payload.SessionToken, session.ExpiresAt)
 	} else {
 		connected = r.installAgent(agent)
 	}
@@ -2615,6 +2620,14 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 		r.connHealthMu.Unlock()
 		log.Debugf("handleAgentHeartbeat: %s has no connection — heartbeat ignored", peerIDStr[:8])
 		http.Error(w, "agent not connected", http.StatusConflict)
+		return
+	}
+	// The session again, under connHealthMu: one revoked, ended or taken
+	// from a displaced agent since the check above must not mark the agent
+	// healthy (see takeOutOfPool, installSignedAgent).
+	if _, ok := r.sessionManager.ValidateSession(payload.SessionToken); !ok {
+		r.connHealthMu.Unlock()
+		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
 		return
 	}
 

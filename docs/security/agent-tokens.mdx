@@ -44,7 +44,7 @@ A registration is then refused when its `replica_id` differs from the token's `s
 
 Every refusal is counted in `hivenet_agent_auth_refused_total{reason}` (see [Prometheus metrics](/observability/prometheus-metrics)).
 
-A session opened with a token never outlives it: it lasts `--session-ttl` or until the token expires, whichever comes first, and the agent authenticates again before it ends.
+A session opened with a token never outlives it: it lasts `--session-ttl` or until the token expires, whichever comes first, and the agent authenticates again before it ends. An agent whose session ends without a renewal leaves the routing pool at that moment and is disconnected.
 
 ## Set up the router
 
@@ -67,7 +67,7 @@ A session opened with a token never outlives it: it lasts `--session-ttl` or unt
 
 The JWT secret is then neither needed nor used; a router that still has one warns that it is unused.
 
-The public keys file is re-read every minute and on `SIGHUP`. A file that cannot be read or parsed is refused, with an error in the log, and the keys in use stay. A key **removed** from the file ends at once every session its tokens opened, including one being opened while the file was re-read: the agents' connections are closed, and they cannot authenticate again with a token that key signed.
+The public keys file is re-read every minute and on `SIGHUP`. A file that cannot be read or parsed (including one with a single damaged key) is refused, with an error in the log, and the keys in use stay. A key **removed** from the file ends at once every session its tokens opened, including one being opened while the file was re-read: the agents leave the routing pool and their connections are closed, and they cannot authenticate again with a token that key signed.
 
 The gRPC certificate is re-read every minute and on `SIGHUP`, so a renewed certificate is used without a restart; its expiry is exported as `hivenet_grpc_tls_cert_expiry_timestamp_seconds`. The certificate must carry every name or address the agents dial (their `--routers`, and each router's `--advertise-grpc-addr`): with several routers, a wildcard or one name per router. A router whose `--advertise-grpc-addr` is not in its certificate warns at startup.
 

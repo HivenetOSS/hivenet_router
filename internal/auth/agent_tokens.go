@@ -206,14 +206,24 @@ func hasKey(keys []agentPublicKey, id string) bool {
 // are comments. One or two Ed25519 keys, each listed once.
 func ParseAgentPublicKeys(raw []byte) ([]agentPublicKey, error) {
 	var pubs []ed25519.PublicKey
-	if bytes.Contains(raw, []byte("-----BEGIN")) {
+	if bytes.Contains(raw, []byte(pemBegin)) {
 		rest := raw
 		for {
-			var block *pem.Block
-			block, rest = pem.Decode(rest)
-			if block == nil {
+			i := bytes.Index(rest, []byte(pemBegin))
+			if i < 0 {
 				break
 			}
+			if !onlyComments(rest[:i]) {
+				return nil, fmt.Errorf("text before PEM block %d", len(pubs)+1)
+			}
+			// pem.Decode skips a damaged block and returns the next one: a
+			// block must be decoded where it starts, or the file is refused
+			// (a damaged key would otherwise count as removed).
+			block, after := pem.Decode(rest[i:])
+			if block == nil || bytes.Count(rest[i:], []byte(pemBegin))-bytes.Count(after, []byte(pemBegin)) != 1 {
+				return nil, fmt.Errorf("PEM block %d is malformed", len(pubs)+1)
+			}
+			rest = after
 			if block.Type != "PUBLIC KEY" {
 				return nil, fmt.Errorf("PEM block %q: want PUBLIC KEY (never a private key)", block.Type)
 			}
@@ -227,7 +237,7 @@ func ParseAgentPublicKeys(raw []byte) ([]agentPublicKey, error) {
 			}
 			pubs = append(pubs, ek)
 		}
-		if len(bytes.TrimSpace(rest)) != 0 {
+		if !onlyComments(rest) {
 			return nil, errors.New("text after the last PEM block")
 		}
 	} else {
@@ -258,6 +268,19 @@ func ParseAgentPublicKeys(raw []byte) ([]agentPublicKey, error) {
 		keys = append(keys, agentPublicKey{id: id, key: p})
 	}
 	return keys, nil
+}
+
+const pemBegin = "-----BEGIN"
+
+// onlyComments reports whether b holds only blank lines and lines starting
+// with '#'.
+func onlyComments(b []byte) bool {
+	for _, line := range strings.Split(string(b), "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			return false
+		}
+	}
+	return true
 }
 
 // AgentKeyID names a public key in logs: the first 16 hex digits of the

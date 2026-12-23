@@ -211,6 +211,22 @@ func TestAgentTokens_Rotation(t *testing.T) {
 	if _, err := v.Verify(oldTok); auth.RefusalReason(err) != auth.RefusedSignature {
 		t.Fatalf("token of the removed key: %v", err)
 	}
+	// One of the two keys damaged: refused, and no key counts as removed.
+	testutil.WritePublicKeys(t, path, cur, next)
+	if _, _, err := v.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WriteFileAtomic(t, path, append(damagedPEM(cur.PublicPEM(t)), next.PublicPEM(t)...))
+	if _, removed, err := v.Reload(); err == nil || len(removed) != 0 {
+		t.Fatalf("file with a damaged key: removed %v err %v", removed, err)
+	}
+	if _, err := v.Verify(oldTok); err != nil {
+		t.Fatalf("the damaged key's tokens refused: %v", err)
+	}
+	testutil.WritePublicKeys(t, path, next)
+	if _, _, err := v.Reload(); err != nil {
+		t.Fatal(err)
+	}
 	// Broken file: refused, the keys in use stay.
 	testutil.WriteFileAtomic(t, path, []byte("not a key\n"))
 	if _, _, err := v.Reload(); err == nil {
@@ -242,6 +258,7 @@ func TestAgentTokens_KeysFile(t *testing.T) {
 		"one PEM":            a.PublicPEM(t),
 		"two PEM":            append(a.PublicPEM(t), b.PublicPEM(t)...),
 		"base64 lines (raw)": []byte("# current\n" + b64(a) + "\n\n# next\n" + b64(b) + "\n"),
+		"PEM with comments":  []byte("# current\n" + string(a.PublicPEM(t)) + "\n# next\n" + string(b.PublicPEM(t)) + "# end\n"),
 	}
 	for name, body := range good {
 		if _, err := auth.ParseAgentPublicKeys(body); err != nil {
@@ -257,6 +274,10 @@ func TestAgentTokens_KeysFile(t *testing.T) {
 		"bad base64":    []byte("not-base64!\n"),
 		"wrong length":  []byte(base64.StdEncoding.EncodeToString([]byte("short")) + "\n"),
 		"text after":    append(a.PublicPEM(t), []byte("junk")...),
+		"text before":   append([]byte("junk\n"), a.PublicPEM(t)...),
+		// pem.Decode would skip the damaged block and return the next one.
+		"a damaged PEM block, then a good one": append(damagedPEM(a.PublicPEM(t)), b.PublicPEM(t)...),
+		"a good PEM block, then a damaged one": append(a.PublicPEM(t), damagedPEM(b.PublicPEM(t))...),
 	}
 	for name, body := range bad {
 		if _, err := auth.ParseAgentPublicKeys(body); err == nil {
@@ -392,4 +413,11 @@ func TestDeletePeerSessions(t *testing.T) {
 			t.Fatalf("session valid=%v, want %v", ok, want)
 		}
 	}
+}
+
+// damagedPEM breaks the base64 inside a PEM block, keeping its frame.
+func damagedPEM(p []byte) []byte {
+	lines := strings.Split(string(p), "\n")
+	lines[1] = "!!!" + lines[1][3:]
+	return []byte(strings.Join(lines, "\n"))
 }
