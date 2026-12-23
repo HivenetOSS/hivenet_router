@@ -1364,6 +1364,7 @@ func (h *Handlers) awaitResponse(c *gin.Context, pending *domain.PendingRequest,
 	ctx := c.Request.Context()
 	select {
 	case resp := <-pending.Response:
+		defer resp.ReleaseBuffer()
 		if resp.Body == nil && ctx.Err() != nil {
 			markUnservedResponse(c, pending)
 			return
@@ -1912,6 +1913,7 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 	ctx := c.Request.Context()
 	select {
 	case resp := <-pending.Response:
+		defer resp.ReleaseBuffer()
 		if ctx.Err() != nil {
 			markUnservedResponse(c, pending)
 			return

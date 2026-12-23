@@ -138,9 +138,12 @@ type ChatResponse struct {
 	ServiceTier       string   `json:"service_tier,omitempty"`
 	// additional internal fields, not in the OpenAI spec
 	// removed when sending the response to the client
-	HttpHeaders http.Header   `json:"-"`
-	RawBytes    []byte        `json:"-"`
-	Body        io.ReadCloser `json:"-"` // non-nil for streaming responses; handler must Close
+	HttpHeaders http.Header `json:"-"`
+	RawBytes    []byte      `json:"-"`
+	// Release, when set, frees what the router accounts for RawBytes; the
+	// handler calls it once the answer is written (ReleaseBuffer).
+	Release func()        `json:"-"`
+	Body    io.ReadCloser `json:"-"` // non-nil for streaming responses; handler must Close
 	// UsageEstimated reports that Usage of an embedding or rerank response is
 	// the router's estimate: the backend reported no usage, or one not in
 	// tokens.
@@ -423,4 +426,11 @@ func GetMessageTextContent(message ChatCompletionMessage) string {
 		}
 	}
 	return result
+}
+
+// ReleaseBuffer calls Release, if set. Safe on a nil response.
+func (r *ChatResponse) ReleaseBuffer() {
+	if r != nil && r.Release != nil {
+		r.Release()
+	}
 }

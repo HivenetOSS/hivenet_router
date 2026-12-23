@@ -796,7 +796,7 @@ func (r *Router) Start() error {
 	// Create request processor now that httpHost is ready
 	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
-		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes),
+		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes, r.cfg.MaxAgentResponseTotalBytes),
 		WithOnAgentRouted(func(model string) {
 			if r.demandFeed != nil {
 				r.demandFeed.MarkRouted(model)
@@ -2350,10 +2350,12 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 	if payload.Routers != nil {
 		routers, dropped := sanitizeRouterReport(payload.Routers)
 		if dropped > 0 && a.MarkRouterReportTrimmed() {
-			log.Warnf("agent %s (replica %q): routing signal listed %d routers that are not libp2p peer IDs or above the %d a site may have; ignored (logged once per agent)",
+			log.Warnf("agent %s (replica %q): routing signal listed %d routers that are not libp2p peer IDs, or more than the %d a site may have (the report is then ignored whole); logged once per agent",
 				session.PeerID, a.Metadata.ReplicaID, dropped, maxSiteRouters)
 		}
-		a.SetRouterReport(routers)
+		if routers != nil {
+			a.SetRouterReport(routers)
+		}
 	}
 
 	region := session.Metadata.Region
@@ -2658,20 +2660,22 @@ func (r *Router) setupShared() error {
 }
 
 // sanitizeRouterReport keeps the entries of an agent's router report whose
-// key is a libp2p peer ID, at most maxSiteRouters of them, and returns how
-// many it dropped. An agent is connected to the routers of one site, never
-// more than maxSiteRouters, and every router is named by its peer ID.
+// key is a libp2p peer ID, and returns how many it dropped. A report with
+// more than maxSiteRouters such entries is not trimmed but ignored whole
+// (nil): which entries a trim keeps would be arbitrary, and a live router
+// missing from a stored report reads as "the agent left it", which lets the
+// other routers take its credits back. Ignored, the agent simply has no
+// fresh report.
 func sanitizeRouterReport(in map[string]int64) (map[string]int64, int) {
 	out := make(map[string]int64, min(len(in), maxSiteRouters))
 	dropped := 0
 	for id, n := range in {
-		if len(out) == maxSiteRouters {
-			dropped++
-			continue
-		}
 		if _, err := peer.Decode(id); err != nil {
 			dropped++
 			continue
+		}
+		if len(out) == maxSiteRouters {
+			return nil, len(in)
 		}
 		out[id] = n
 	}
@@ -2685,8 +2689,15 @@ func sanitizeRouterReport(in map[string]int64) (map[string]int64, int) {
 // admitting, so it lowers every pool's share. One agent must not be able to
 // do that alone: a router counts only when agents of at least two pools (two
 // reservations, the shared replicas being one) report it, unless every
-// reporting agent is in the same pool, where an agent could only lower its
-// own pool's share.
+// registered agent, reporting or not, is in the same pool, where an agent
+// could only lower its own pool's share.
+//
+// The cost: a router the store never listed (one that is starting, or has
+// wrong store settings) and that only one of several pools reports is not
+// counted. A router that was listed and then lost the store is not concerned:
+// its credits stay out of reach by the pool's own accounting, without any
+// report. Setting --sync-min-routers to the site's router count covers the
+// rest: no router ever takes more than budget ÷ that count.
 func (r *Router) reportedRouters() []string {
 	pools := map[string]map[string]bool{} // router → pools of the agents that report it
 	allPools := map[string]bool{}         // pools of every registered agent, reporting or not

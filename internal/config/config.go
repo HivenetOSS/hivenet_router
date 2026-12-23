@@ -126,10 +126,17 @@ type Config struct {
 
 	// MaxAgentResponseBytes caps the body of a non-streaming agent answer
 	// (chat, embeddings, rerank, errors), which the router reads whole
-	// before it answers: a larger one is refused with 502 backend_error,
-	// so one agent cannot exhaust the router's memory. Default 64 MiB.
+	// before it answers: a larger one is refused with 502 backend_error.
+	// Default 256 MiB, above a full embeddings batch.
 	// Env: HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES (value in bytes, > 0).
 	MaxAgentResponseBytes int64
+	// MaxAgentResponseTotalBytes caps all such answers held at once (the
+	// first MiB of each is not counted): above it a large answer is refused
+	// with 503 no_capacity, so agents cannot exhaust the router's memory
+	// with many large answers at once. Never below MaxAgentResponseBytes.
+	// Default 1 GiB.
+	// Env: HIVENET_ROUTER_MAX_AGENT_RESPONSE_TOTAL_BYTES (bytes, > 0).
+	MaxAgentResponseTotalBytes int64
 
 	// Protocol
 	ProtocolID string
@@ -442,9 +449,10 @@ func DefaultConfig() *Config {
 		ImageTokensDefault:           1024,
 		QueueDepth:                   30,
 		AdmissionQueueDepth:          -1,
-		MaxRequestBytes:              10 << 20, // 10 MB
-		MaxAgentResponseBytes:        64 << 20, // 64 MiB
-		AdmitFraction:                0.90,     // learned estimator + true-up now cover the token-estimate error
+		MaxRequestBytes:              10 << 20,  // 10 MB
+		MaxAgentResponseBytes:        256 << 20, // 256 MiB
+		MaxAgentResponseTotalBytes:   1 << 30,   // 1 GiB
+		AdmitFraction:                0.90,      // learned estimator + true-up now cover the token-estimate error
 		AdmitParkTimeout:             250 * time.Millisecond,
 		AdmitFromEngineKV:            true,
 		DefaultMaxInflightPerReplica: 8,
@@ -652,11 +660,18 @@ func LoadFromEnv() *Config {
 			cfg.MaxRequestBytes = n
 		}
 	}
-	if v := os.Getenv("HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES"); v != "" {
+	for env, dst := range map[string]*int64{
+		"HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES":       &cfg.MaxAgentResponseBytes,
+		"HIVENET_ROUTER_MAX_AGENT_RESPONSE_TOTAL_BYTES": &cfg.MaxAgentResponseTotalBytes,
+	} {
+		v := os.Getenv(env)
+		if v == "" {
+			continue
+		}
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			cfg.MaxAgentResponseBytes = n
+			*dst = n
 		} else {
-			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES=%q: must be an integer > 0", v))
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("%s=%q: must be an integer > 0", env, v))
 		}
 	}
 	if v := os.Getenv("HIVENET_ROUTER_AUTH_CONFIG"); v != "" {

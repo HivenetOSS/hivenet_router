@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -36,24 +37,49 @@ func testPeerID(t *testing.T) peer.ID {
 	return id
 }
 
-// An agent's router report keeps only libp2p peer IDs, at most as many as a
-// site may have routers.
+// An agent's router report keeps only libp2p peer IDs; one with more of
+// them than a site may have routers is ignored whole, never trimmed.
 func TestSanitizeRouterReport(t *testing.T) {
 	in := map[string]int64{"fake-1": 1, "router\nINFO forged": 2, "": 3}
-	for i := 0; i < maxSiteRouters+10; i++ {
+	for i := 0; i < maxSiteRouters; i++ {
 		in[testPeerID(t).String()] = int64(i)
 	}
 	out, dropped := sanitizeRouterReport(in)
-	if len(out) != maxSiteRouters {
-		t.Fatalf("kept %d routers, want %d", len(out), maxSiteRouters)
+	if len(out) != maxSiteRouters || dropped != 3 {
+		t.Fatalf("kept %d dropped %d, want %d and 3", len(out), dropped, maxSiteRouters)
 	}
-	if dropped != len(in)-maxSiteRouters {
-		t.Fatalf("dropped %d, want %d", dropped, len(in)-maxSiteRouters)
+	in[testPeerID(t).String()] = 1
+	if out, dropped := sanitizeRouterReport(in); out != nil || dropped == 0 {
+		t.Fatalf("a report with %d peer IDs was trimmed to %d, want ignored", maxSiteRouters+1, len(out))
 	}
-	for id := range out {
-		if _, err := peer.Decode(id); err != nil {
-			t.Fatalf("kept %q, not a peer ID", id)
-		}
+}
+
+// A report with too many routers leaves the agent's earlier report alone:
+// a live router must not read as one the agent left.
+func TestRoutingSignals_OversizedReportIgnored(t *testing.T) {
+	agentID := testPeerID(t)
+	r := &Router{sessionManager: auth.NewSessionManager(time.Hour), agents: NewAgentRegistry()}
+	token := r.sessionManager.CreateSession("agent-x", &pb.AgentMetadata{Model: "m", Capacity: 1})
+	if !r.sessionManager.LinkPeerID(token, agentID) {
+		t.Fatal("LinkPeerID failed")
+	}
+	a := domain.NewAgent(agentID, domain.AgentMetadata{Model: "m", Capacity: 1}, token)
+	r.agents.Register(a)
+	live := testPeerID(t).String()
+	a.SetRouterReport(map[string]int64{live: 1})
+
+	routers := map[string]int64{}
+	for i := 0; i < maxSiteRouters+5; i++ {
+		routers[testPeerID(t).String()] = 1
+	}
+	body, _ := json.Marshal(map[string]any{"session_token": token, "routers": routers})
+	rec := httptest.NewRecorder()
+	r.handleRoutingSignals(rec, httptest.NewRequest(http.MethodPost, "/routing-signals", strings.NewReader(string(body))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	if fresh, connected := a.ConnectedTo(live); !fresh || !connected {
+		t.Fatalf("after an oversized report the live router reads fresh=%v connected=%v", fresh, connected)
 	}
 }
 
@@ -190,22 +216,68 @@ func TestValidAgentID(t *testing.T) {
 	}
 }
 
-// A non-streaming agent answer above the cap is refused, not buffered.
+// A non-streaming agent answer above the per-answer cap is refused, not
+// buffered; the cap may be the largest integer.
 func TestReadAgentBodyCapped(t *testing.T) {
 	p := &RequestProcessor{}
-	WithMaxResponseBytes(1024)(p)
-	if b, err := p.readAgentBody(strings.NewReader(strings.Repeat("a", 1024))); err != nil || len(b) != 1024 {
+	WithMaxResponseBytes(1024, 0)(p)
+	if b, _, err := p.readAgentBody(strings.NewReader(strings.Repeat("a", 1024))); err != nil || len(b) != 1024 {
 		t.Fatalf("1024 bytes at a 1024 cap: %d, %v", len(b), err)
 	}
 	body := &countingBody{left: 1 << 30}
-	if _, err := p.readAgentBody(body); err != errResponseTooLarge {
+	if _, _, err := p.readAgentBody(body); err != errResponseTooLarge {
 		t.Fatalf("1 GiB answer: err %v, want errResponseTooLarge", err)
 	}
 	if body.read > 2048 {
 		t.Fatalf("read %d bytes of a 1 GiB answer at a 1024 cap", body.read)
 	}
-	var re *domain.RouterError
-	if err := p.tooLargeError(); !errors.As(err, &re) || re.Code != domain.ErrCodeBackendError {
-		t.Fatalf("too-large error %v, want backend_error (502)", err)
+	var fe *responseFinalError
+	if err := p.bodyError(errResponseTooLarge); !errors.As(err, &fe) || fe.Code != domain.ErrCodeBackendError || !fe.Charge {
+		t.Fatalf("too-large error %v, want a charged backend_error (502)", err)
+	}
+
+	huge := &RequestProcessor{}
+	WithMaxResponseBytes(math.MaxInt64, math.MaxInt64)(huge)
+	if b, _, err := huge.readAgentBody(strings.NewReader("hello")); err != nil || string(b) != "hello" {
+		t.Fatalf("cap at the largest integer: %q, %v", b, err)
+	}
+}
+
+// Large answers held at once are bounded in total: the one that would pass
+// the total is refused, and room comes back when an answer is released.
+func TestReadAgentBodyTotalCap(t *testing.T) {
+	p := &RequestProcessor{}
+	WithMaxResponseBytes(16<<20, 24<<20)(p)
+	big := func() io.Reader { return &countingBody{left: 10 << 20} }
+
+	b1, l1, err := p.readAgentBody(big())
+	if err != nil || len(b1) != 10<<20 || l1 == nil {
+		t.Fatalf("first: %d bytes, lease %v, err %v", len(b1), l1 != nil, err)
+	}
+	b2, l2, err := p.readAgentBody(big())
+	if err != nil || len(b2) != 10<<20 {
+		t.Fatalf("second: %d bytes, err %v", len(b2), err)
+	}
+	if _, _, err := p.readAgentBody(big()); err != errResponseBudget {
+		t.Fatalf("third: err %v, want errResponseBudget", err)
+	}
+	var fe *responseFinalError
+	if e := p.bodyError(errResponseBudget); !errors.As(e, &fe) || fe.Code != domain.ErrCodeNoCapacity || fe.Charge {
+		t.Fatalf("budget error %v, want an uncharged no_capacity (503)", e)
+	}
+	// Small answers never touch the total.
+	if _, l, err := p.readAgentBody(strings.NewReader("small")); err != nil || l != nil {
+		t.Fatalf("small answer: lease %v, err %v", l != nil, err)
+	}
+	l1.release()
+	l1.release() // idempotent
+	if _, l3, err := p.readAgentBody(big()); err != nil {
+		t.Fatalf("after a release: %v", err)
+	} else {
+		l3.release()
+	}
+	l2.release()
+	if held := p.responseHeld.Load(); held != 0 {
+		t.Fatalf("%d bytes still held after every release", held)
 	}
 }

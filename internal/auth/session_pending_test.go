@@ -12,49 +12,31 @@ import (
 	pb "hivenet_router/proto"
 )
 
-// An agent that authenticates again and again keeps one unregistered
-// session, which lives PendingSessionTTL until it registers.
-func TestPendingSessions_OnePerAgent(t *testing.T) {
+// Sessions of one agent ID coexist: with a shared secret any agent can sign
+// any ID, so a new authentication must not cancel an earlier token. An
+// unregistered session lives PendingSessionTTL, a registered one the full TTL.
+func TestPendingSessions_SameIDCoexist(t *testing.T) {
 	m := NewSessionManager(time.Hour)
 	md := &pb.AgentMetadata{Model: "m"}
-	var last string
+	victim := m.CreateSession("agent-x", md)
 	for i := 0; i < 150; i++ {
-		last = m.CreateSession("agent-x", md)
+		m.CreateSession("agent-x", md) // another agent signing the same ID
 	}
-	if n := len(m.sessions); n != 1 {
-		t.Fatalf("%d sessions after 150 authentications of one agent, want 1", n)
-	}
-	s, ok := m.ValidateSession(last)
+	s, ok := m.ValidateSession(victim)
 	if !ok {
-		t.Fatal("the last session is not valid")
+		t.Fatal("authentications under the same agent ID cancelled an earlier session")
 	}
 	if d := time.Until(s.ExpiresAt); d > PendingSessionTTL || d < PendingSessionTTL-time.Second {
 		t.Fatalf("unregistered session expires in %v, want %v", d, PendingSessionTTL)
 	}
-
-	// Registering gives it the full TTL, and a new authentication no longer
-	// replaces it (the agent renews its session before it expires).
-	if !m.LinkPeerID(last, peer.ID("p1")) {
+	if !m.LinkPeerID(victim, peer.ID("p1")) {
 		t.Fatal("LinkPeerID failed")
 	}
 	if d := time.Until(s.ExpiresAt); d < time.Hour-time.Minute {
 		t.Fatalf("registered session expires in %v, want about 1h", d)
 	}
-	renewed := m.CreateSession("agent-x", md)
-	if _, ok := m.ValidateSession(last); !ok {
-		t.Fatal("a new authentication removed the registered session")
-	}
-	if _, ok := m.ValidateSession(renewed); !ok {
-		t.Fatal("the renewed session is not valid")
-	}
-	// Another agent's pending session is untouched.
-	other := m.CreateSession("agent-y", md)
-	m.CreateSession("agent-x", md)
-	if _, ok := m.ValidateSession(other); !ok {
-		t.Fatal("agent-x's authentication removed agent-y's pending session")
-	}
-	if _, ok := m.ValidateSession(renewed); ok {
-		t.Fatal("agent-x's older pending session is still valid")
+	if len(m.pending) != 150 {
+		t.Fatalf("%d pending, want 150", len(m.pending))
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"hivenet_router/internal/auth"
 	"hivenet_router/internal/config"
@@ -96,7 +97,7 @@ func (s *AuthServer) Authenticate(ctx context.Context, req *pb.AuthRequest) (*pb
 
 	// Generate Session Token (This token will later be verified over the libp2p connection.)
 	sessionToken := s.sessionManager.CreateSession(agentID, req.Metadata)
-	log.Debugf("Session created: %s... (expires in %v)", sessionToken[:min(len(sessionToken), 6)], s.cfg.SessionTTL)
+	log.Debugf("Session created: %s... (expires in %v unless the agent registers, then %v)", sessionToken[:min(len(sessionToken), 6)], auth.PendingSessionTTL, s.cfg.SessionTTL)
 
 	// Return authentication success along with:
 	// - Session token
@@ -162,7 +163,6 @@ func (s *AuthServer) validateMetadata(meta *pb.AgentMetadata) error {
 	}{
 		{"model", meta.Model, 256}, {"version", meta.Version, 128}, {"engine", meta.Engine, 64},
 		{"region", meta.Region, 128}, {"organization", meta.Organization, 128}, {"machine", meta.Machine, 256},
-		{"llm_pretty_name", meta.LlmPrettyName, 128}, {"llm_info", meta.LlmInfo, 1024},
 		{"capability", meta.Capability, 32}, {"gpu_model", meta.GpuModel, 64},
 	} {
 		if len(f.v) > f.max {
@@ -172,15 +172,38 @@ func (s *AuthServer) validateMetadata(meta *pb.AgentMetadata) error {
 			return fmt.Errorf("%s contains a control character", f.name)
 		}
 	}
+	// Display-only fields and tags are cleaned, never refused: an agent
+	// that ran with a long or multi-line description before these limits
+	// must still join after the router is upgraded.
+	meta.LlmPrettyName = cleanDisplay(meta.LlmPrettyName, 128)
+	meta.LlmInfo = cleanDisplay(meta.LlmInfo, 1024)
 	if len(meta.Tags) > maxMetadataTags {
-		return fmt.Errorf("%d tags, more than %d", len(meta.Tags), maxMetadataTags)
+		meta.Tags = meta.Tags[:maxMetadataTags]
 	}
-	for _, t := range meta.Tags {
-		if len(t) > 64 || strings.ContainsFunc(t, isControl) {
-			return fmt.Errorf("a tag is longer than 64 bytes or contains a control character")
-		}
+	for i, t := range meta.Tags {
+		meta.Tags[i] = cleanDisplay(t, 64)
 	}
 	return nil
+}
+
+// cleanDisplay replaces control characters with a space and cuts s to at
+// most max bytes, on a character boundary.
+func cleanDisplay(s string, max int) string {
+	if strings.ContainsFunc(s, isControl) {
+		s = strings.Map(func(r rune) rune {
+			if isControl(r) {
+				return ' '
+			}
+			return r
+		}, s)
+	}
+	if len(s) > max {
+		s = s[:max]
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
 }
 
 // maxMetadataTags bounds the tags an agent declares.
