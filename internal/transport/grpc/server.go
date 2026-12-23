@@ -89,6 +89,10 @@ func (s *AuthServer) Authenticate(ctx context.Context, req *pb.AuthRequest) (*pb
 
 	// Validate Metadata
 	if err := s.validateMetadata(req.Metadata); err != nil {
+		// Said on the router too: the agent only logs a failed authentication,
+		// and an agent that ran before these limits would otherwise leave
+		// the site without a word here.
+		log.Warnf("gRPC Auth: agent %.80q refused: invalid metadata: %.200v", agentID, err)
 		return &pb.AuthResponse{
 			Success: false,
 			Message: fmt.Sprintf("Invalid metadata: %v", err),
@@ -97,7 +101,7 @@ func (s *AuthServer) Authenticate(ctx context.Context, req *pb.AuthRequest) (*pb
 
 	// Generate Session Token (This token will later be verified over the libp2p connection.)
 	sessionToken := s.sessionManager.CreateSession(agentID, req.Metadata)
-	log.Debugf("Session created: %s... (expires in %v unless the agent registers, then %v)", sessionToken[:min(len(sessionToken), 6)], auth.PendingSessionTTL, s.cfg.SessionTTL)
+	log.Debugf("Session token issued to %.80q (to register within %v; the session then lasts %v)", agentID, auth.PendingSessionTTL, s.cfg.SessionTTL)
 
 	// Return authentication success along with:
 	// - Session token
@@ -177,11 +181,23 @@ func (s *AuthServer) validateMetadata(meta *pb.AgentMetadata) error {
 	// must still join after the router is upgraded.
 	meta.LlmPrettyName = cleanDisplay(meta.LlmPrettyName, 128)
 	meta.LlmInfo = cleanDisplay(meta.LlmInfo, 1024)
+	// Tags are not display-only: routing policies match on them. An agent
+	// with too many or too long tags still joins, but a tag that is dropped
+	// or changed no longer matches its policy, so say it.
+	dropped, changed := 0, 0
 	if len(meta.Tags) > maxMetadataTags {
+		dropped = len(meta.Tags) - maxMetadataTags
 		meta.Tags = meta.Tags[:maxMetadataTags]
 	}
 	for i, t := range meta.Tags {
-		meta.Tags[i] = cleanDisplay(t, 64)
+		if c := cleanDisplay(t, maxMetadataTagBytes); c != t {
+			meta.Tags[i] = c
+			changed++
+		}
+	}
+	if dropped > 0 || changed > 0 {
+		log.Warnf("agent metadata (model %q): %d tag(s) dropped (more than %d) and %d cut to %d bytes or cleaned of control characters; a routing policy that matches on one of them no longer matches this agent",
+			meta.Model, dropped, maxMetadataTags, changed, maxMetadataTagBytes)
 	}
 	return nil
 }
@@ -206,8 +222,12 @@ func cleanDisplay(s string, max int) string {
 	return s
 }
 
-// maxMetadataTags bounds the tags an agent declares.
-const maxMetadataTags = 32
+// maxMetadataTags bounds the tags an agent declares, maxMetadataTagBytes
+// the length of each.
+const (
+	maxMetadataTags     = 32
+	maxMetadataTagBytes = 64
+)
 
 // maxAuthRequestBytes bounds one gRPC message (an authentication request
 // with its metadata); a real one is well under a kilobyte.

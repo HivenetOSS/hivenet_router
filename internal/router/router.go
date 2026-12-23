@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/api"
@@ -89,20 +91,16 @@ const maxAgentControlBody = 1 << 20
 
 // maxAgentIDLen bounds the deployment and replica IDs an agent registers
 // with: they label metrics, logs and registration events.
-const maxAgentIDLen = 128
+const maxAgentIDLen = 256
 
-// validAgentID reports whether an agent-supplied deployment or replica ID is
-// empty or at most maxAgentIDLen printable ASCII characters.
+// validAgentID reports whether an agent-supplied deployment or replica ID
+// is usable: empty, or at most maxAgentIDLen bytes of valid UTF-8 without a
+// control character (which would start a log line of the agent's making).
+// Anything else an operator may have chosen, such as a space or a non-ASCII
+// letter, is accepted as before: the ID is the key an external scheduler
+// joins on, so it is never rewritten.
 func validAgentID(v string) bool {
-	if len(v) > maxAgentIDLen {
-		return false
-	}
-	for i := 0; i < len(v); i++ {
-		if v[i] < 0x21 || v[i] > 0x7e {
-			return false
-		}
-	}
-	return true
+	return len(v) <= maxAgentIDLen && utf8.ValidString(v) && !strings.ContainsFunc(v, unicode.IsControl)
 }
 
 // boundedEngineVersion keeps an agent-reported engine version to what can
@@ -796,7 +794,7 @@ func (r *Router) Start() error {
 	// Create request processor now that httpHost is ready
 	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
-		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes, r.cfg.MaxAgentResponseTotalBytes),
+		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes),
 		WithOnAgentRouted(func(model string) {
 			if r.demandFeed != nil {
 				r.demandFeed.MarkRouted(model)
@@ -861,17 +859,11 @@ func (r *Router) Start() error {
 	go r.startHTTPServer()
 
 	go func() {
-		// Every minute: unregistered sessions expire after
-		// auth.PendingSessionTTL and should not wait long to be freed.
-		t := time.NewTicker(time.Minute)
+		t := time.NewTicker(5 * time.Minute)
 		defer t.Stop()
-		for tick := 1; ; tick++ {
-			<-t.C
+		for range t.C {
 			if n := r.sessionManager.CleanupExpired(); n > 0 {
 				log.Infof("Session GC: removed %d expired sessions", n)
-			}
-			if tick%5 != 0 {
-				continue
 			}
 			if n := r.sweepLimiterState(); n > 0 {
 				log.Infof("Limiter GC: removed %d idle rate/occupancy entries", n)
@@ -1944,7 +1936,10 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if !validAgentID(payload.DeploymentID) || !validAgentID(payload.ReplicaID) {
-		http.Error(w, fmt.Sprintf("deployment_id and replica_id must be at most %d printable ASCII characters", maxAgentIDLen), http.StatusBadRequest)
+		// Said on the router too: the agent only sees a failed registration.
+		log.Warnf("handleAgentRegister: peer %s refused: deployment_id (%d bytes) or replica_id (%d bytes) is longer than %d bytes, not valid UTF-8, or has a control character",
+			shortID(peerID), len(payload.DeploymentID), len(payload.ReplicaID), maxAgentIDLen)
+		http.Error(w, fmt.Sprintf("deployment_id and replica_id must be at most %d bytes of UTF-8 without control characters", maxAgentIDLen), http.StatusBadRequest)
 		return
 	}
 
@@ -2350,7 +2345,7 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 	if payload.Routers != nil {
 		routers, dropped := sanitizeRouterReport(payload.Routers)
 		if dropped > 0 && a.MarkRouterReportTrimmed() {
-			log.Warnf("agent %s (replica %q): routing signal listed %d routers that are not libp2p peer IDs, or more than the %d a site may have (the report is then ignored whole); logged once per agent",
+			log.Warnf("agent %s (replica %q): routing signal listed %d routers that are not libp2p peer IDs, or more than the %d a site may have (the report is then ignored whole); logged once per registration",
 				session.PeerID, a.Metadata.ReplicaID, dropped, maxSiteRouters)
 		}
 		if routers != nil {
@@ -2685,39 +2680,21 @@ func sanitizeRouterReport(in map[string]int64) (map[string]int64, int) {
 // reportedRouters lists the routers the agents reported a connection to in
 // a report that is still fresh (see domain.Agent.ReportMaxAge).
 //
-// The store counts a reported router it does not list as one that may be
-// admitting, so it lowers every pool's share. One agent must not be able to
-// do that alone: a router counts only when agents of at least two pools (two
-// reservations, the shared replicas being one) report it, unless every
-// registered agent, reporting or not, is in the same pool, where an agent
-// could only lower its own pool's share.
-//
-// The cost: a router the store never listed (one that is starting, or has
-// wrong store settings) and that only one of several pools reports is not
-// counted. A router that was listed and then lost the store is not concerned:
-// its credits stay out of reach by the pool's own accounting, without any
-// report. Setting --sync-min-routers to the site's router count covers the
-// rest: no router ever takes more than budget ÷ that count.
+// Agents cannot prove that a router they report exists, and on a router
+// whose agents share one secret nothing an agent declares about itself (its
+// pool included) can separate an honest report from a false one. So the
+// bound on false reports is not here: the store counts at most
+// maxUnknownRouters of them (shared.Store), and a report is limited to
+// peer IDs, maxSiteRouters at most (sanitizeRouterReport).
 func (r *Router) reportedRouters() []string {
-	pools := map[string]map[string]bool{} // router → pools of the agents that report it
-	allPools := map[string]bool{}         // pools of every registered agent, reporting or not
-	var order []string
-	for _, a := range r.agents.List() {
-		pool := a.Metadata.ReservedFor
-		allPools[pool] = true
-		for _, p := range a.ReportedRouters() {
-			if pools[p] == nil {
-				pools[p] = map[string]bool{}
-				order = append(order, p)
-			}
-			pools[p][pool] = true
-		}
-	}
-	need := min(2, len(allPools))
+	seen := map[string]bool{}
 	var out []string
-	for _, p := range order {
-		if len(pools[p]) >= need {
-			out = append(out, p)
+	for _, a := range r.agents.List() {
+		for _, p := range a.ReportedRouters() {
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
 		}
 	}
 	return out

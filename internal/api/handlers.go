@@ -1364,7 +1364,6 @@ func (h *Handlers) awaitResponse(c *gin.Context, pending *domain.PendingRequest,
 	ctx := c.Request.Context()
 	select {
 	case resp := <-pending.Response:
-		defer resp.ReleaseBuffer()
 		if resp.Body == nil && ctx.Err() != nil {
 			markUnservedResponse(c, pending)
 			return
@@ -1706,9 +1705,9 @@ func (h *Handlers) writeModelDetail(c *gin.Context, applyAllowSet bool) {
 // agentsOfPool keeps the agents a key with this reservation can be routed
 // to: the agents reserved for it, or the shared agents for a key without
 // one, the same rule as routing. A client's model list then shows only its
-// own pool: another tenant's replicas (their count, health and regions) stay
-// out of it, and another tenant's agent cannot set the name, description or
-// visibility the client sees.
+// own pool: another pool's replicas (their count, health and regions) stay
+// out of it, and the name, description and visibility the client sees come
+// from its own pool's agents. An agent is in the pool it declares.
 func agentsOfPool(agents []*domain.AgentRegistration, reservation string) []*domain.AgentRegistration {
 	out := make([]*domain.AgentRegistration, 0, len(agents))
 	for _, a := range agents {
@@ -1913,7 +1912,6 @@ func (h *Handlers) enqueueInferenceRequest(c *gin.Context, capability string) {
 	ctx := c.Request.Context()
 	select {
 	case resp := <-pending.Response:
-		defer resp.ReleaseBuffer()
 		if ctx.Err() != nil {
 			markUnservedResponse(c, pending)
 			return

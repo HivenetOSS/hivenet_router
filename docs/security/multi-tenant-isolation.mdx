@@ -38,7 +38,7 @@ Every router of a site must use the same salt secret: every agent serves every r
 | `--require-model-allowlist` | A key with no model allowlist can call and list no model. Cannot be turned off |
 | `--cache-salt` | Each tenant gets its own prefix-cache namespace on every engine that supports it. On by default; see the opt-out below |
 | `--hide-agent-identity` | `GET /v1/models/{model}` leaves out agent peer IDs, organization, machine, version and last-seen time, and only the backend response headers that describe the body reach the client. Cannot be turned off |
-| Model discovery per pool | `GET /v1/models` and `GET /v1/models/{model}` show only the agents the key can be routed to (its reservation's, or the shared agents for a key without one): another tenant's replica count, health and regions stay out of it, and another tenant's agent cannot set the name, description or `hide_llm` the key sees. Always on |
+| Model discovery per pool | `GET /v1/models` and `GET /v1/models/{model}` show only the agents the key can be routed to (its reservation's, or the shared agents for a key without one): another tenant's replica count, health and regions stay out of it, and the name, description and `hide_llm` the key sees come from the agents of its own pool only. An agent is in the pool it declares (`--reserved-for`): this separates tenants as long as each agent is one the operator runs and configures. Always on |
 
 The router refuses to start in multi-tenant mode when:
 
