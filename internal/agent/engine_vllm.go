@@ -95,7 +95,11 @@ func (e *VLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClie
 		return nil, fmt.Errorf("vllm ScrapeMetrics: /metrics returned HTTP %d", resp.StatusCode)
 	}
 
-	scalars, buckets, finishReasons, sums := parsePrometheusTextFull(resp.Body)
+	return parseVLLMMetricsBody(resp.Body)
+}
+
+func parseVLLMMetricsBody(r io.Reader) (*domain.BackendMetrics, error) {
+	scalars, buckets, finishReasons, sums := parsePrometheusTextFull(r)
 
 	m := &domain.BackendMetrics{}
 	m.KVCacheUtilization = metricVal(scalars, "vllm:kv_cache_usage_perc")
