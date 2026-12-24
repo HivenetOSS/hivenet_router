@@ -299,11 +299,14 @@ The exact event structure comes from the backend.
 </Info>
 
 <Warning>
-  If the upstream stream is cut short mid-generation (agent disconnection, request deadline), the router appends a terminal
+  If the upstream stream is cut short mid-generation (for example, the agent disconnects), the router appends a terminal
   `data: {"error":{"code":"stream_truncated",…}}` frame before closing the stream. Everything before that frame is partial;
   treat the frame as a retryable error rather than a complete answer. On the Anthropic Messages endpoint the router sends an
   `event: error` with an `api_error` whose message starts with `stream_truncated` instead. The event is counted in the
   `hivenet_stream_truncated_total` router metric.
+
+  When the request deadline (`--request-timeout`) cuts the stream, the final frame is a
+  [`request_timeout`](/reference/error-codes#stream-cut-by-the-request-deadline) error instead, and the tokens delivered are billed.
 </Warning>
 
 ## Anthropic Messages
