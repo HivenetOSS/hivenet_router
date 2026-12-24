@@ -32,18 +32,6 @@ var log = logging.Logger("api")
 // reads the access log. Each Server also owns its writer and closes it.
 var lastAccessWriter atomic.Pointer[bounded.BoundedWriter]
 
-// draining is set on SIGTERM so /ready reports 503 while the process shuts
-// down, letting a load balancer stop routing to it before the listener closes.
-var draining atomic.Bool
-
-// forceClosedAt is the time (unix nanoseconds) Shutdown force-closed the remaining
-// connections, 0 until then. A request whose context ended at or after it was cut
-// by the shutdown; one that ended earlier, during the grace, was a client leaving.
-var forceClosedAt atomic.Int64
-
-// SetDraining marks the process as shutting down for the /ready probe.
-func SetDraining() { draining.Store(true) }
-
 // accessLogSink returns the io.Writer the gin access logger writes to.
 // It is a bounded, non-blocking writer around gin.DefaultWriter:
 // when the container's stdout stops draining (a storage hang can stall the
@@ -152,7 +140,179 @@ type Server struct {
 	// served request has written its audit line. Shutdown waits on it after a
 	// forced close, so those deferred writes are not cut off.
 	inflight *atomic.Int64
+	// inferenceInflight counts the inference requests (/v1 with a body: chat,
+	// messages, embeddings, rerank, count_tokens) being served, held or
+	// streamed: what a drain waits for, without the admin streams and probes.
+	inferenceInflight atomic.Int64
+	// admittedInflight counts, of those, the requests that passed the
+	// checks up to the quota (authentication, body, model, quota): the
+	// router's load for an autoscaler. A request still sending its body, or
+	// one the quota refuses, is not load a new router would take.
+	admittedInflight atomic.Int64
+	// clientBodyTimeout and clientWriteTimeout (nanoseconds; 0 = none) bound
+	// a client that sends its request body, or reads its answer, too slowly
+	// (SetClientTimeouts).
+	clientBodyTimeout  atomic.Int64
+	clientWriteTimeout atomic.Int64
+	// readyReason says why /ready answers 503 now, "" when it answers 200.
+	readyReason func() string
 }
+
+// InferenceInFlight returns how many inference requests are being served,
+// held or streamed now, from their first byte: what a drain waits for.
+func (s *Server) InferenceInFlight() int64 { return s.inferenceInflight.Load() }
+
+// AdmittedInFlight returns how many inference requests that passed the quota
+// are being served, held or streamed now: the router's load.
+func (s *Server) AdmittedInFlight() int64 { return s.admittedInflight.Load() }
+
+// Ready reports whether /ready answers 200 now.
+func (s *Server) Ready() bool { return s.readyReason == nil || s.readyReason() == "" }
+
+// SetClientTimeouts bounds the two things a client can keep a request open
+// with for as long as it likes: sending the request body (body: the whole
+// body must arrive within it) and reading the answer (write: each write to
+// the client must go through within it, so a stream may last as long as it
+// produces output the client takes). 0 removes a bound. Only the client that
+// is slow pays: its request ends, with 408 for a body that did not arrive.
+// Without them such a request is counted in flight for ever, which holds
+// every drain to its full grace and inflates the load an autoscaler reads.
+func (s *Server) SetClientTimeouts(body, write time.Duration) {
+	s.clientBodyTimeout.Store(int64(max(body, 0)))
+	s.clientWriteTimeout.Store(int64(max(write, 0)))
+}
+
+// clientWriteDeadline ends, on the HTTP API port, the answer of a client that
+// keeps it waiting for clientWriteTimeout (see deadlineWriter). The deadline
+// is set when the request starts, before each write and flush with what is
+// left of the wait, and once more when the handler returns, for the server's
+// final flush.
+func (s *Server) clientWriteDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d := time.Duration(s.clientWriteTimeout.Load())
+		if d <= 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		dw := &deadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w), d: d}
+		_ = dw.rc.SetWriteDeadline(time.Now().Add(d))
+		defer dw.finish()
+		next.ServeHTTP(dw, r)
+	})
+}
+
+// errClientNotReading is what a write gets once the client has kept the
+// answer waiting for the whole write timeout.
+var errClientNotReading = errors.New("the client is not reading its answer")
+
+// deadlineWriter ends the answer of a client that does not read it.
+//
+// It adds up the time writes spend waiting for the client's connection to
+// take them. A write the connection takes at once shows the client has
+// caught up and starts the count again. Once writes have waited d in a row,
+// the answer is over: that write and every later one fail at once, so the
+// handler returns and the connection is closed.
+//
+// One write blocked for d is the simple case. Counting the wait of several
+// writes also ends a client that takes a few bytes now and then: its buffers
+// go on absorbing a little, each write gets through within d, and with a
+// deadline per write the request would stay open, and keep a router from
+// stopping, for as long as that client liked.
+type deadlineWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+	d  time.Duration
+
+	mu     sync.Mutex
+	waited time.Duration // time writes spent waiting since the client last kept up
+	dead   bool
+}
+
+// slowWrite is the least a write takes to count as waiting for the client.
+func (w *deadlineWriter) slowWrite() time.Duration { return min(time.Second, w.d/4) }
+
+// begin gives the next write what is left of the wait, or reports that the
+// answer is over.
+func (w *deadlineWriter) begin() (time.Time, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.dead {
+		return time.Time{}, false
+	}
+	now := time.Now()
+	_ = w.rc.SetWriteDeadline(now.Add(w.d - w.waited))
+	return now, true
+}
+
+// end counts what a write took.
+func (w *deadlineWriter) end(start time.Time, err error) {
+	took := time.Since(start)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch {
+	case err != nil:
+		w.dead = true
+	case took >= w.slowWrite():
+		if w.waited += took; w.waited >= w.d {
+			w.dead = true
+		}
+	default:
+		w.waited = 0
+	}
+	if w.dead {
+		// Whatever is still written to this connection fails at once.
+		_ = w.rc.SetWriteDeadline(time.Now())
+	}
+}
+
+func (w *deadlineWriter) Write(p []byte) (int, error) {
+	start, ok := w.begin()
+	if !ok {
+		return 0, errClientNotReading
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.end(start, err)
+	return n, err
+}
+
+// Flush implements http.Flusher, which streamed responses need.
+func (w *deadlineWriter) Flush() {
+	start, ok := w.begin()
+	if !ok {
+		return
+	}
+	w.end(start, w.rc.Flush())
+}
+
+// finish leaves the server the write timeout to send the end of an answer
+// that was read; for one that was not, nothing more is waited for.
+func (w *deadlineWriter) finish() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.dead {
+		_ = w.rc.SetWriteDeadline(time.Now().Add(w.d))
+	}
+}
+
+// Unwrap lets http.ResponseController reach the connection.
+func (w *deadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// StartDrain marks the server as shutting down (see Handlers.StartDrain).
+func (s *Server) StartDrain() {
+	if s.handlers != nil {
+		s.handlers.StartDrain()
+	}
+}
+
+// EndDemandFeed ends the demand feeds (see Handlers.EndDemandFeed).
+func (s *Server) EndDemandFeed() {
+	if s.handlers != nil {
+		s.handlers.EndDemandFeed()
+	}
+}
+
+// Draining reports whether the server is shutting down.
+func (s *Server) Draining() bool { return s.handlers != nil && s.handlers.Draining() }
 
 // NewServer creates a new HTTP server (Follows a "constructor" pattern).
 // healthyAgentCount may be nil — per-model RPM quotas remain enforced but the
@@ -183,24 +343,23 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 	// balancer can stop sending traffic to this replica. It is registered
 	// before the middleware, like /health, so it is neither gated nor audited.
 	adminDown := &atomic.Bool{}
+	readyReason := func() string {
+		switch {
+		case handlers != nil && handlers.Draining():
+			return "shutting down"
+		case !AuditReady():
+			return "audit log unavailable"
+		case adminDown.Load():
+			return "admin API unavailable"
+		case handlers != nil && handlers.waitingFor != nil:
+			return handlers.waitingFor()
+		}
+		return ""
+	}
 	engine.GET("/ready", func(c *gin.Context) {
-		if draining.Load() {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "shutting down"})
+		if reason := readyReason(); reason != "" {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": reason})
 			return
-		}
-		if !AuditReady() {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "audit log unavailable"})
-			return
-		}
-		if adminDown.Load() {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "admin API unavailable"})
-			return
-		}
-		if handlers != nil && handlers.waitingFor != nil {
-			if reason := handlers.waitingFor(); reason != "" {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": reason})
-				return
-			}
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
@@ -266,9 +425,13 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 			IdleTimeout: httpIdleTimeout, MaxHeaderBytes: maxHeaderBytes,
 			ErrorLog: serverErrorLog, DisableGeneralOptionsHandler: true,
 		},
-		inflight:  inflight,
-		adminDown: adminDown,
+		inflight:    inflight,
+		adminDown:   adminDown,
+		readyReason: readyReason,
 	}
+	// Every answer of the HTTP API port goes through the write deadline
+	// (SetClientTimeouts; none until it is set).
+	s.httpServer.Handler = unreadBodyCloser(s.clientWriteDeadline(engine))
 
 	// Register all HTTP routes/endpoints (Keep routing logic separate from startup).
 	s.registerRoutes()
@@ -320,8 +483,33 @@ func (s *Server) registerRoutes() {
 	}
 
 	inference := v1.Group("")
+	inference.Use(func(c *gin.Context) {
+		s.inferenceInflight.Add(1)
+		defer s.inferenceInflight.Add(-1)
+		// When this request's context ends, and when this server force-closed
+		// its connections: a request cut by the shutdown is told apart from
+		// a client that left (cutByShutdown), with or without billing.
+		ended := &atomic.Int64{}
+		c.Set(ctxKeyCtxEnded, ended)
+		if s.handlers != nil {
+			c.Set(ctxKeyForceClosedAt, &s.handlers.forceClosedAt)
+		}
+		stopWatch := context.AfterFunc(c.Request.Context(), func() { ended.Store(time.Now().UnixNano()) })
+		defer stopWatch()
+		c.Next()
+		// A request the shutdown cut is not a success: say so in the audit
+		// log and the HTTP metrics. A stream keeps the 200 it already sent,
+		// with the error code; a request that answered nothing is recorded
+		// as 503 (nothing reaches the client: its connection is closed).
+		if c.Request.Context().Err() != nil && cutByShutdown(c) {
+			c.Set(auditKeyErrorCode, auditShutdownCut)
+			if !c.Writer.Written() {
+				c.Status(http.StatusServiceUnavailable)
+			}
+		}
+	})
 	// Cap body size before quota/handler work buffers the payload into memory.
-	inference.Use(BodyLimitMiddleware(s.maxRequestBytes))
+	inference.Use(BodyLimitMiddleware(s.maxRequestBytes, func() time.Duration { return time.Duration(s.clientBodyTimeout.Load()) }))
 	// Exactly one JSON object, checked once here: every later step reads and
 	// edits the body as one object.
 	inference.Use(JSONObjectBody())
@@ -353,6 +541,13 @@ func (s *Server) registerRoutes() {
 	// so the redirecting router charges nothing. No-op when disabled.
 	inference.Use(s.handlers.RedirectDecision())
 	inference.Use(QuotaMiddlewareWithReplicas(s.rateLimiter, s.routerMetrics, s.handlers.QuotaReplicas(s.healthyAgentCount)))
+	// From here on the request is load (AdmittedInFlight): it has a body,
+	// a model its key may use, and room in its quota.
+	inference.Use(func(c *gin.Context) {
+		s.admittedInflight.Add(1)
+		defer s.admittedInflight.Add(-1)
+		c.Next()
+	})
 	// Billing admission (off unless configured): a tenant the billing
 	// service refuses is answered here, before a scaled-to-zero model is
 	// woken for it or any capacity is reserved.
@@ -571,7 +766,10 @@ func (c *limitConn) Close() error {
 // minimum) and re-reads the certificate every CertReloadInterval. Call it
 // before Listen or Start.
 func (s *Server) SetAdminListener(addr string, certs *CertReloader) {
-	s.httpServer.Handler = unreadBodyCloser(s.onlyPaths(false))
+	// The HTTP API port keeps the write timeout of its clients' answers:
+	// without it here, a router with an admin listener would never end the
+	// answer of a client that does not read.
+	s.httpServer.Handler = unreadBodyCloser(s.clientWriteDeadline(s.onlyPaths(false)))
 	s.adminServer = &http.Server{
 		Addr:                         addr,
 		Handler:                      unreadBodyCloser(s.onlyPaths(true)),
@@ -848,7 +1046,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if err != nil {
 		// The client connections still open are force-closed below: mark
 		// the time first, so their requests are billed as shutdown cuts.
-		forceClosedAt.Store(time.Now().UnixNano())
+		if s.handlers != nil {
+			s.handlers.forceClosedAt.Store(time.Now().UnixNano())
+		}
 	}
 	wg.Wait()
 	// Listeners bound by Listen but never served are not closed by Shutdown.

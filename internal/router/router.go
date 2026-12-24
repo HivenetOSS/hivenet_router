@@ -952,6 +952,18 @@ func (r *Router) Start() (err error) {
 	r.keysChanged(nil)
 	go r.startGRPCServer()
 	go r.healthMonitor(processorCtx)
+	fs := r.processor.Slots()
+	r.metrics.RegisterLoad(metrics.LoadSources{
+		InFlight: r.AdmittedInFlight,
+		Held:     r.wake.Held, // nil holder (hold at zero off): 0
+		Draining: r.Draining,
+		Ready:    r.Ready,
+		Slots: func() (inUse, overflow, limit, waiting int) {
+			inUse, overflow, _ = fs.InUse("")
+			return inUse, overflow, fs.Limit(), fs.Waiting()
+		},
+		SlotCeiling: fs.Ceiling,
+	})
 	go r.processor.Start(processorCtx)
 	go r.runPrefixIndex(processorCtx)
 	if r.demandFeed != nil {
@@ -1160,6 +1172,119 @@ func (r *Router) startGRPCServer() {
 	}
 }
 
+// drainProgress is how often Drain logs the requests still in progress.
+const drainProgress = 10 * time.Second
+
+// drainIdleCheck is how often Drain checks whether any inference request is
+// left, and drainIdleClose how long it waits once none is before it closes
+// the connections that carry none: a connection a client or proxy opened in
+// advance counts as busy for the HTTP server for a few seconds, and would
+// hold the shutdown for nothing.
+const (
+	drainIdleCheck = 100 * time.Millisecond
+	drainIdleClose = time.Second
+)
+
+// Drain shuts the HTTP API down for a process exit: it reports not ready at
+// once and ends the registration feed, goes on serving for delay (so the
+// requests a load balancer still sends before it learns the router is
+// leaving are served, not refused), then stops accepting requests, and waits
+// up to grace for the inference requests in progress (streams, held
+// requests) to finish, logging every 10 s how many remain. Once none is left
+// it ends the demand feed and closes the idle connections, and returns. At
+// grace, or when ctx ends (a second signal), the remaining connections are
+// closed; ctx also ends the delay.
+func (r *Router) Drain(ctx context.Context, delay, grace time.Duration) {
+	s := r.apiServer.Load()
+	if s == nil {
+		return
+	}
+	s.StartDrain()
+	if delay > 0 {
+		log.Infof("draining: not ready from now on; still accepting requests for %v, the time for load balancers to stop sending them here", delay)
+		t := time.NewTimer(delay)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+		}
+	}
+	log.Infof("draining: waiting up to %v for %d inference requests in progress", grace, s.InferenceInFlight())
+	start := time.Now()
+	graceCtx, cancelGrace := context.WithTimeout(ctx, grace)
+	defer cancelGrace()
+	shutdownCtx, idle := context.WithCancel(graceCtx)
+	defer idle()
+	done := make(chan error, 1)
+	go func() { done <- s.Shutdown(shutdownCtx) }()
+
+	tick := time.NewTicker(drainProgress)
+	defer tick.Stop()
+	check := time.NewTicker(drainIdleCheck)
+	defer check.Stop()
+	var idleSince time.Time
+	for {
+		select {
+		case err := <-done:
+			switch {
+			case err == nil:
+				log.Infof("drained after %v", time.Since(start).Round(time.Millisecond))
+			case ctx.Err() != nil:
+				log.Warnf("drain stopped after %v by a second signal: the requests still in progress were closed", time.Since(start).Round(time.Second))
+			case graceCtx.Err() != nil:
+				log.Warnf("drained after %v: requests still in progress at --drain-grace were closed", time.Since(start).Round(time.Second))
+			default:
+				log.Infof("drained after %v (idle connections closed)", time.Since(start).Round(time.Millisecond))
+			}
+			return
+		case <-check.C:
+			if s.InferenceInFlight() > 0 {
+				idleSince = time.Time{}
+				continue
+			}
+			if idleSince.IsZero() {
+				idleSince = time.Now()
+				s.EndDemandFeed()
+			} else if time.Since(idleSince) >= drainIdleClose {
+				idle()
+			}
+		case <-tick.C:
+			log.Infof("draining: %d inference requests still in progress after %v", s.InferenceInFlight(), time.Since(start).Round(time.Second))
+		}
+	}
+}
+
+// Draining reports whether the router is shutting down (Drain).
+func (r *Router) Draining() bool {
+	s := r.apiServer.Load()
+	return s != nil && s.Draining()
+}
+
+// InferenceInFlight returns how many inference requests the HTTP API is
+// serving, holding or streaming now (0 before it starts).
+func (r *Router) InferenceInFlight() int64 {
+	if s := r.apiServer.Load(); s != nil {
+		return s.InferenceInFlight()
+	}
+	return 0
+}
+
+// AdmittedInFlight returns how many inference requests that passed the quota
+// the router serves, holds or streams now: its load.
+func (r *Router) AdmittedInFlight() int64 {
+	if s := r.apiServer.Load(); s != nil {
+		return s.AdmittedInFlight()
+	}
+	return 0
+}
+
+// Ready reports whether the router's /ready answers 200 now; false before
+// the HTTP API is up.
+func (r *Router) Ready() bool {
+	s := r.apiServer.Load()
+	return s != nil && s.Ready()
+}
+
 // ShutdownHTTP stops the HTTP server and waits (bounded by ctx) for in-flight
 // requests to finish, so every served request writes its audit line before
 // SyncAuditLog closes the audit writer. Safe to call before the server exists.
@@ -1275,6 +1400,7 @@ func (r *Router) newHTTPServer() *api.Server {
 	if r.httpCerts != nil {
 		server.SetHTTPTLS(r.httpCerts)
 	}
+	server.SetClientTimeouts(r.cfg.ClientBodyTimeout, r.cfg.ClientWriteTimeout)
 	// Probes reach /health and /ready on the metrics port too, in plain
 	// HTTP, so the HTTP API port need not be open to them.
 	r.metrics.SetHealthHandler(server.HealthHandler())

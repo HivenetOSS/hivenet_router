@@ -236,3 +236,7 @@ Suggested alerts:
 ```
 
 Adjust `hivenet_sync_peers` to the number of routers you run minus one.
+
+## Scale and restart routers
+
+A router that leaves (scale-down, rolling restart) reports not ready, goes on serving for `--drain-delay` so the load balancer stops sending it requests, then finishes its requests, up to `--drain-grace`: set both, and the termination grace period, as [Shutdown and drain](/reference/configuration-reference#shutdown-and-drain) says, so that no request is refused and long streams and held requests are not cut. The occupancy credits it no longer uses go back to the others as its load falls. To size the number of routers, scale on [the router load metrics](/observability/prometheus-metrics#router-load).

@@ -615,6 +615,48 @@ Exported only with `--sync-store=valkey`. See [Run several routers](/deploy/mult
 | `hivenet_sync_unknown_routers` | gauge | Routers the agents report a connection to that the store does not list |
 | `hivenet_admission_reaped_total` | counter | Occupancy reservations released because they outlived any request (a leak caught; should stay `0`) |
 
+## Router load
+
+The load of one router, for an autoscaler that sizes the number of routers of a site, and for the [drain](/reference/configuration-reference#shutdown-and-drain) on shutdown.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `hivenet_requests_in_flight` | gauge | Inference requests this router is serving, holding while a model wakes, or streaming now, counted once they passed authentication, the read of their body and their quota: a request still sending its body, or one the quota refuses, is not load. Admin calls, probes, `/v1/models` and the admin feeds are not counted |
+| `hivenet_ready` | gauge | `1` while `GET /ready` answers `200`: the router is not starting (keys, agents), not draining, and its audit log and admin API are up |
+| `hivenet_requests_held` | gauge | Of those, the requests held while their model wakes, each counted on its own (a client's retries of one request count each, unlike `hivenet_pending_demand`); `0` when none is, or [hold at zero](/routing/hold-at-zero) is off |
+| `hivenet_draining` | gauge | `1` while the router shuts down: not ready, finishing the requests in progress |
+| `hivenet_forward_slots_in_use` | gauge | Requests holding a [forward slot](/reference/configuration-reference#concurrent-forwards): sent to an agent, or waiting for a free slot on one of their pool's agents, until their answer starts |
+| `hivenet_forward_slots_overflow_in_use` | gauge | Forward slots held above the pools' own shares, which `--max-concurrent` bounds |
+| `hivenet_forward_slots_overflow_limit` | gauge | `--max-concurrent` |
+| `hivenet_forward_slots_waiting` | gauge | Requests above their pool's share waiting for a forward slot |
+| `hivenet_forward_slots_ceiling` | gauge | `--max-forwards`, `0` when there is no ceiling. `hivenet_forward_slots_in_use` close to it for a while means the router is about to refuse requests |
+
+A router mostly waits on the GPUs, so its CPU is a poor scaling signal. Scale on the average requests in flight per router instead, with a target per router taken from a load test of your hardware, and add routers too when requests keep waiting for a forward slot:
+
+```promql
+# Requests in flight per router, without the ones held while a model wakes
+# (a burst of them costs the router little, and a new router would not get
+# them), over the routers that take traffic: not the ones starting or
+# draining. Every router exports the three gauges.
+avg(
+  (hivenet_requests_in_flight - hivenet_requests_held)
+  and on(instance) hivenet_ready == 1
+)
+
+# Requests waiting for a forward slot during the whole last minute.
+min_over_time(sum(hivenet_forward_slots_waiting)[1m:]) > 0
+```
+
+Use `hivenet_requests_held` for the subtraction, not `hivenet_pending_demand`: the pending demand counts a client's retries of one request once, and has no series on a router with nothing to hold. Give the scale-down a stabilization window: a router that leaves waits for its requests, up to `--drain-grace`.
+
+What to know about this query:
+
+- **The label.** `on(instance)` matches the two gauges of one router by the label Prometheus gives every target. If your scrape configuration identifies a router by another label (`pod`, for example), use that one: with a label the series do not carry, the query returns nothing.
+- **It is an average.** A router that is busy with long streams stays busy when routers are added: new routers take new requests, and only lower the average. Size the target for that.
+- **No router ready.** When every router is starting or draining the query returns no data. Make the autoscaler keep the current number of routers on no data, not scale to its minimum.
+- **A wake.** Requests released by a wake stop counting as held at once and are in flight until answered, so a wake shows up as load for a moment.
+- **KEDA.** This query is already per router. With the Prometheus scaler set `metricType: Value`: the default, `AverageValue`, divides by the number of replicas a second time.
+
 ## Admin listener certificate
 
 Exported only when the admin listener serves HTTPS (`--admin-tls-cert-file`, `--admin-tls-key-file`). See [Admin listener](/reference/configuration-reference#admin-listener).

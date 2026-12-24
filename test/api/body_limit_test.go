@@ -49,7 +49,7 @@ func TestBodyLimitMiddleware(t *testing.T) {
 	}
 
 	t.Run("under limit passes and body is readable downstream", func(t *testing.T) {
-		w := serve(api.BodyLimitMiddleware(limit), newReq(10, false))
+		w := serve(api.BodyLimitMiddleware(limit, nil), newReq(10, false))
 		if w.Code != http.StatusOK {
 			t.Fatalf("code = %d, want 200", w.Code)
 		}
@@ -59,7 +59,7 @@ func TestBodyLimitMiddleware(t *testing.T) {
 	})
 
 	t.Run("over limit with honest length -> 413", func(t *testing.T) {
-		w := serve(api.BodyLimitMiddleware(limit), newReq(limit+1, false))
+		w := serve(api.BodyLimitMiddleware(limit, nil), newReq(limit+1, false))
 		if w.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("code = %d, want 413", w.Code)
 		}
@@ -70,14 +70,14 @@ func TestBodyLimitMiddleware(t *testing.T) {
 	})
 
 	t.Run("over limit with dishonest length -> 413 via reader", func(t *testing.T) {
-		w := serve(api.BodyLimitMiddleware(limit), newReq(limit*4, true))
+		w := serve(api.BodyLimitMiddleware(limit, nil), newReq(limit*4, true))
 		if w.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("code = %d, want 413", w.Code)
 		}
 	})
 
 	t.Run("disabled when limit <= 0", func(t *testing.T) {
-		w := serve(api.BodyLimitMiddleware(0), newReq(limit*10, false))
+		w := serve(api.BodyLimitMiddleware(0, nil), newReq(limit*10, false))
 		if w.Code != http.StatusOK {
 			t.Fatalf("code = %d, want 200 (disabled)", w.Code)
 		}

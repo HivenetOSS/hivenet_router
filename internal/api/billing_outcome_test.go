@@ -33,12 +33,13 @@ func TestBillingOutcomeCancelledContext(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			forceClosedAt.Store(tc.forceClosedAt)
-			t.Cleanup(func() { forceClosedAt.Store(0) })
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil).WithContext(ctx)
+			mark := &atomic.Int64{}
+			mark.Store(tc.forceClosedAt)
+			c.Set(ctxKeyForceClosedAt, mark)
 			if tc.ctxEnded != 0 {
 				ended := &atomic.Int64{}
 				ended.Store(tc.ctxEnded)

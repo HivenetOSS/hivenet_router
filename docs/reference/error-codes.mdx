@@ -893,6 +893,8 @@ HTTP 504
 
 The router’s end-to-end deadline expired.
 
+The same code comes with `HTTP 408` when the request body of an inference request did not arrive within `HIVENET_ROUTER_CLIENT_BODY_TIMEOUT` (default `60s`): the message is `request body not received within 1m0s`, and the connection is closed. See [Slow clients](/reference/configuration-reference#slow-clients).
+
 The deadline can include:
 
 - waiting for processor concurrency

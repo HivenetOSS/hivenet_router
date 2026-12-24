@@ -372,6 +372,26 @@ func TestLoadFromEnv_WakeHold(t *testing.T) {
 	}
 }
 
+// TestLoadFromEnv_DrainGrace: the shutdown drain. Default 5 s, as the fixed
+// wait was; a bad value refuses startup via EnvErrors and keeps the default.
+func TestLoadFromEnv_DrainGrace(t *testing.T) {
+	if c := config.LoadFromEnv(); c.DrainGrace != 5*time.Second {
+		t.Fatalf("default drain grace %v, want 5s", c.DrainGrace)
+	}
+	t.Setenv("HIVENET_ROUTER_DRAIN_GRACE", "6m")
+	if c := config.LoadFromEnv(); c.DrainGrace != 6*time.Minute || len(c.EnvErrors) != 0 {
+		t.Fatalf("override: %v, errors %v", c.DrainGrace, c.EnvErrors)
+	}
+	for _, v := range []string{"later", "0s", "-1m"} {
+		t.Run(v, func(t *testing.T) {
+			t.Setenv("HIVENET_ROUTER_DRAIN_GRACE", v)
+			if c := config.LoadFromEnv(); len(c.EnvErrors) != 1 || c.DrainGrace != 5*time.Second {
+				t.Errorf("%q: errors %v, grace %v; want one error and the default", v, c.EnvErrors, c.DrainGrace)
+			}
+		})
+	}
+}
+
 // The occupancy queue follows --queue-depth unless set on its own.
 func TestLoadFromEnv_AdmissionQueueDepth(t *testing.T) {
 	if got := config.DefaultConfig().AdmissionQueueDepth; got != -1 {

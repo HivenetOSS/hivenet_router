@@ -2057,6 +2057,90 @@ func (m *RouterMetrics) RegisterSemanticDecisionLog(dropped, writeErrors func() 
 	)
 }
 
+// LoadSources are read at every scrape by RegisterLoad.
+type LoadSources struct {
+	// InFlight is how many inference requests that passed the quota the
+	// router serves, holds or streams now.
+	InFlight func() int64
+	// Ready reports whether the router's /ready answers 200 now.
+	Ready func() bool
+	// SlotCeiling returns the ceiling on all forward slots, 0 when none.
+	SlotCeiling func() int
+	// Held is how many of them are held while their model wakes, each
+	// request counted on its own, as InFlight counts them.
+	Held func() int
+	// Draining reports whether the router is shutting down.
+	Draining func() bool
+	// Slots returns the forward slots in use, those above the pools' shares
+	// (the overflow), the limit on the overflow, and the requests waiting.
+	Slots func() (inUse, overflow, limit, waiting int)
+}
+
+// RegisterLoad exports the router's load, the input of an autoscaler that
+// sizes the number of routers: the inference requests in flight, the forward
+// slots, and whether the router is draining. Call once.
+func (m *RouterMetrics) RegisterLoad(src LoadSources) {
+	slot := func(i int) func() float64 {
+		return func() float64 {
+			a, b, c, d := src.Slots()
+			return float64([]int{a, b, c, d}[i])
+		}
+	}
+	m.registry.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_requests_in_flight",
+			Help: "Inference requests this router is serving, holding while a model wakes, or streaming now, counted once they passed authentication, the read of their body and their quota. The router's load: an autoscaler averages it over the routers of a site.",
+		}, func() float64 { return float64(src.InFlight()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_ready",
+			Help: "1 while the router's /ready answers 200: not starting (keys, agents), not draining, its audit log and admin API up. Select on it to average the load over the routers that take traffic.",
+		}, func() float64 {
+			if src.Ready != nil && src.Ready() {
+				return 1
+			}
+			return 0
+		}),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_ceiling",
+			Help: "The ceiling on all forward slots (--max-forwards), 0 when there is none. hivenet_forward_slots_in_use close to it for a while: the router is about to refuse requests.",
+		}, func() float64 {
+			if src.SlotCeiling == nil {
+				return 0
+			}
+			return float64(src.SlotCeiling())
+		}),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_requests_held",
+			Help: "Of hivenet_requests_in_flight, the requests held while their model wakes, each counted on its own (0 when none is, or hold at zero is off). Subtract it to get the requests the router is working on.",
+		}, func() float64 { return float64(src.Held()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_draining",
+			Help: "1 while the router shuts down: not ready, finishing the requests in progress (--drain-grace).",
+		}, func() float64 {
+			if src.Draining() {
+				return 1
+			}
+			return 0
+		}),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_in_use",
+			Help: "Requests holding a forward slot: sent to an agent, or waiting for a free slot on one of their pool's agents, until their answer starts.",
+		}, slot(0)),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_overflow_in_use",
+			Help: "Forward slots held above the pools' own shares, which --max-concurrent bounds.",
+		}, slot(1)),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_overflow_limit",
+			Help: "The limit on the forward slots above the pools' shares (--max-concurrent).",
+		}, slot(2)),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_waiting",
+			Help: "Requests above their pool's share waiting for a forward slot. Above 0 for a while: the router is saturated.",
+		}, slot(3)),
+	)
+}
+
 // RegisterKeysComplete exports whether the dynamic key registry is complete,
 // with either key store. Call once, only when a dynamic registry exists.
 func (m *RouterMetrics) RegisterKeysComplete(complete func() bool) {

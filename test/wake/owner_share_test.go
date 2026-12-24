@@ -257,3 +257,28 @@ func TestOwnerShare_AfterAWokenRequest(t *testing.T) {
 	holdOwned(t, h, "m", "beta", "b1", "1")
 	holdOwned(t, h, "m", "beta", "b2", "2")
 }
+
+// TestHold_HeldCountsEveryRequest checks Held against the pending demand: a
+// client's retries of one request count once in the demand, each in Held,
+// as the router's in-flight count counts them. A nil holder holds nothing.
+func TestHold_HeldCountsEveryRequest(t *testing.T) {
+	h, _ := newOwnerHolder(10)
+	if got := (*wake.Holder)(nil).Held(); got != 0 {
+		t.Fatalf("nil holder: Held() = %d, want 0", got)
+	}
+	holdOwned(t, h, "m", "acme", "k1", "same-id")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go holdNow(h, ctx, "m", "k1", "same-id", wake.Options{Budget: time.Minute, Owner: "acme"}) // a retry
+	deadline := time.Now().Add(time.Second)
+	for h.Held() != 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got, demand := h.Held(), h.Demand()["m"]; got != 2 || demand != 1 {
+		t.Fatalf("Held() = %d, demand %d; want 2 and 1", got, demand)
+	}
+	holdOwned(t, h, "m2", "beta", "k2", "other")
+	if got := h.Held(); got != 3 {
+		t.Fatalf("Held() over two models = %d, want 3", got)
+	}
+}

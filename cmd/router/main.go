@@ -127,6 +127,8 @@ func main() {
 	wakeHoldMax := flag.Int("wake-hold-max", cfg.WakeHoldMax, "Most requests held per model and pool while it wakes, shared fairly among the key owners holding requests for it; more get 503 model_waking (env: HIVENET_ROUTER_WAKE_HOLD_MAX)")
 	wakeHoldMaxPerKey := flag.Int("wake-hold-max-per-key", cfg.WakeHoldMaxPerKey, "Most requests held per API key and model while it wakes (env: HIVENET_ROUTER_WAKE_HOLD_MAX_PER_KEY)")
 	wakeHoldMaxTotal := flag.Int("wake-hold-max-total", cfg.WakeHoldMaxTotal, "Most requests held across all models; bounds the memory held requests use (env: HIVENET_ROUTER_WAKE_HOLD_MAX_TOTAL)")
+	drainGrace := flag.Duration("drain-grace", cfg.DrainGrace, "On SIGTERM, how long to wait for inference requests in progress (streams, held requests) before closing them; the router exits as soon as they are done. Set it to the longest a request can live: the hold budget plus --request-timeout (env: HIVENET_ROUTER_DRAIN_GRACE)")
+	drainDelay := flag.Duration("drain-delay", cfg.DrainDelay, "On SIGTERM, how long the router goes on accepting and serving requests while it already reports not ready, so that a load balancer stops sending requests here before the listener closes; 0 closes it at once. Add it to the container's termination grace (env: HIVENET_ROUTER_DRAIN_DELAY)")
 	wakeKeepAlive := flag.Duration("wake-keepalive", cfg.WakeKeepAlive, "Delay before, and interval between, keepalive bytes sent to a held request; 0 disables them (env: HIVENET_ROUTER_WAKE_KEEPALIVE)")
 
 	syncStore := flag.String("sync-store", cfg.SyncStore, "Share each key's rate and daily limits with the other routers of this site: none (default) or valkey (env: HIVENET_ROUTER_SYNC_STORE)")
@@ -275,6 +277,14 @@ func main() {
 	cfg.RedirectTokenTTL = *redirectTokenTTL
 	cfg.RedirectAllowedDomains = strings.TrimSpace(*redirectAllowedDomains)
 	cfg.RedirectOverloadSpill = *redirectOverloadSpill
+	if *drainGrace <= 0 {
+		log.Fatalf("--drain-grace must be > 0, got %v", *drainGrace)
+	}
+	if *drainDelay < 0 {
+		log.Fatalf("--drain-delay must be 0 or more, got %v", *drainDelay)
+	}
+	cfg.DrainDelay = *drainDelay
+	cfg.DrainGrace = *drainGrace
 	if *maxConcurrentForwards <= 0 {
 		log.Fatalf("--max-concurrent must be > 0, got %d", *maxConcurrentForwards)
 	}
@@ -531,20 +541,32 @@ func main() {
 	go func() {
 		<-sigChan
 		log.Info("Received shutdown signal...")
-		// Report not-ready immediately so a load balancer stops routing here.
-		// Pair this with a preStop sleep (and terminationGracePeriodSeconds >=
-		// 45s) so the endpoint update propagates before the listener closes.
-		api.SetDraining()
-		// Stop accepting requests next and wait for in-flight ones to finish:
-		// their deferred audit write must land before SyncAuditLog closes the
-		// writer. The grace is short on purpose — long-lived SSE streams would
-		// otherwise hold shutdown until the request timeout; after it, the
-		// remaining connections are force-closed and their handlers still run
-		// the deferred audit write.
-		const httpShutdownGrace = 5 * time.Second
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
-		r.ShutdownHTTP(shutdownCtx)
-		cancel()
+		// A second signal stops the drain: the requests still in progress
+		// are closed and the router goes on with its close.
+		drainCtx, forceStop := context.WithCancel(context.Background())
+		var drained atomic.Bool
+		go func() {
+			<-sigChan
+			if drained.Load() {
+				log.Warn("Received a second shutdown signal: the drain is over, the router is already closing")
+				return
+			}
+			log.Warn("Received a second shutdown signal: stopping the drain")
+			forceStop()
+		}()
+		// Report not-ready immediately so a load balancer stops routing here
+		// (Drain does it first), and go on serving for --drain-delay: the
+		// load balancer learns it a moment later, and the requests it sends
+		// meanwhile must not find the listener closed. Give the container a
+		// terminationGracePeriodSeconds of --drain-delay + --drain-grace +
+		// 60s for the close stages below.
+		// Stop accepting requests next and wait for in-flight ones to finish,
+		// up to --drain-grace: streams and held requests run to their end
+		// (Router.Drain). After it, the remaining connections are
+		// force-closed and their handlers still run the deferred audit
+		// write, which must land before SyncAuditLog closes the writer.
+		r.Drain(drainCtx, cfg.DrainDelay, cfg.DrainGrace)
+		drained.Store(true)
 		exitCode := 0
 		if listenerFailed.Load() {
 			exitCode = 1
@@ -582,17 +604,21 @@ func main() {
 // the container's termination grace, or the container sits "Terminating" until
 // the thaw and is then SIGKILLed with 137.
 //
-// The full worst case has to fit inside terminationGracePeriodSeconds (45s, as
-// the audit-logging docs ask for), counted from SIGTERM:
+// The full worst case has to fit inside terminationGracePeriodSeconds,
+// counted from SIGTERM: --drain-delay plus --drain-grace plus about 45s with
+// a forced close, so delay + grace + 60s, as the docs ask for, leaves a
+// margin:
 //
-//	preStop sleep (a few seconds, set in the deployment)    ~ 5s
-//	HTTP shutdown grace (httpShutdownGrace)                   5s
+//	still serving, not ready (--drain-delay, default 3s)      delay
+//	drain (--drain-grace, default 5s)                         grace
+//	forced close: wait for the closed handlers' audit writes   2s
 //	libp2p host close (network, unbounded, normally fast)     ~ 1s
-//	shared-store credit release (own timeout)                 2s
+//	shared-store credit release (own timeout)                  2s
 //	billing close (Gate.CloseBudget: grace 3s + POST 5s + 2s) 10s
-//	counter flush + side stores + storage close (3 × 5s)     15s
-//	                                                       -------
-//	                                                         ~ 38s
+//	counter flush + side stores + storage close (3 × 5s)      15s
+//	audit queue drained and synced, application log flushed  ~ 15s
+//	                                                        -------
+//	                                           delay + grace + ~45s
 //
 // On a healthy store every step finishes in milliseconds; the budgets only
 // matter when the volume is faulted.

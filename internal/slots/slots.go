@@ -370,6 +370,9 @@ func (s *Slots) InUse(pool string) (total, overflow, held int) {
 	return s.total, s.overflow, held
 }
 
+// Limit returns the global limit on the overflow.
+func (s *Slots) Limit() int { return s.limit }
+
 // Waiting returns how many requests wait for a slot.
 func (s *Slots) Waiting() int {
 	s.mu.Lock()

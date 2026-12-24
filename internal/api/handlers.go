@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -159,6 +160,14 @@ type RegistrationFeed interface {
 // This struct is injected into the API server and reused across requests.
 type Handlers struct {
 
+	// forceClosedAt is the time (unix nanoseconds) this server's Shutdown
+	// force-closed the remaining connections, 0 until then. A request whose
+	// context ended at or after it was cut by the shutdown; one that ended
+	// earlier, during the grace, was a client leaving. It belongs to the
+	// server, not to the process: several routers in one process (tests)
+	// must not read each other's shutdown.
+	forceClosedAt atomic.Int64
+
 	// storage provides access to routing and agent state.
 	// It is an interface, allowing different implementations (in-memory, DB, etc.).
 	storage storage.RoutingStorage
@@ -242,6 +251,8 @@ type Handlers struct {
 	// demandFeed serves GET /admin/demand-stream; nil when hold at zero is
 	// disabled (the handler answers 501).
 	demandFeed DemandFeed
+	// drain is the server's shutdown state (StartDrain).
+	drain drainState
 
 	// admission enforces the per-model KV-occupancy admit budget before a request
 	// is queued. Nil disables the gate (e.g. tests, or when no policy declares a

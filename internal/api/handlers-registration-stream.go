@@ -55,6 +55,11 @@ func (h *Handlers) RegistrationStream(c *gin.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.drainStarted():
+			// The router is shutting down: end the stream, so a watcher of
+			// every router does not hold this one open until the drain grace
+			// ends.
+			return
 		case <-keepalive.C:
 			if _, err := fmt.Fprintf(c.Writer, ": keep-alive\n\n"); err != nil {
 				return

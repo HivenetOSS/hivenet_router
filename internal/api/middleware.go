@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -74,7 +75,13 @@ func metricMethod(m string) string {
 // case surface as a single, consistent 413 through the standard error envelope
 // rather than a downstream 400/429. The buffered bytes are put back on the
 // request so handlers read them normally.
-func BodyLimitMiddleware(maxBytes int64) gin.HandlerFunc {
+//
+// timeout, when it returns more than 0, is how long the whole body may take
+// to arrive: a client that sends it more slowly gets 408 and its connection
+// is closed. Without it a client with a valid key could keep a request open,
+// and counted in flight, for as long as it liked by sending a byte now and
+// then.
+func BodyLimitMiddleware(maxBytes int64, timeout func() time.Duration) gin.HandlerFunc {
 	tooLarge := func(c *gin.Context) {
 		abortWithRouterError(c, http.StatusRequestEntityTooLarge, domain.ErrCodeRequestInvalid,
 			fmt.Sprintf("request body too large: limit is %d bytes", maxBytes), domain.SourceRouter)
@@ -88,11 +95,30 @@ func BodyLimitMiddleware(maxBytes int64) gin.HandlerFunc {
 			tooLarge(c)
 			return
 		}
+		var wait time.Duration
+		if timeout != nil {
+			wait = timeout()
+		}
+		rc := http.NewResponseController(c.Writer)
+		if wait > 0 {
+			_ = rc.SetReadDeadline(time.Now().Add(wait))
+		}
 		body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes))
+		if wait > 0 {
+			// The deadline is for the body only: left in place it would end
+			// the request when it passes, however far the answer is.
+			_ = rc.SetReadDeadline(time.Time{})
+		}
 		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				tooLarge(c)
+				return
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				c.Header("Connection", "close")
+				abortWithRouterError(c, http.StatusRequestTimeout, domain.ErrCodeRequestTimeout,
+					fmt.Sprintf("request body not received within %v", wait), domain.SourceRouter)
 				return
 			}
 			abortWithRouterError(c, http.StatusBadRequest, domain.ErrCodeRequestInvalid,

@@ -171,6 +171,32 @@ type Config struct {
 	WakeHoldMaxTotal  int
 	WakeKeepAlive     time.Duration
 
+	// DrainGrace is how long the router, on SIGTERM, waits for the inference
+	// requests in progress (streams, held requests) to finish before it
+	// closes them. It exits as soon as they are all done. A pool sets it to
+	// the longest a request can live: the hold budget plus --request-timeout.
+	// Default 5s. Env: HIVENET_ROUTER_DRAIN_GRACE. Flag: --drain-grace.
+	DrainGrace time.Duration
+	// DrainDelay is how long the router, on SIGTERM, goes on accepting and
+	// serving requests while it already reports not ready. A load balancer
+	// learns that a router is leaving a moment after the router does (its
+	// next readiness probe, or the endpoint update of its orchestrator), and
+	// the requests it sends meanwhile would find the listener closed. 0
+	// closes the listener at once.
+	// Default 3s. Env: HIVENET_ROUTER_DRAIN_DELAY. Flag: --drain-delay.
+	DrainDelay time.Duration
+	// ClientBodyTimeout is how long a client has to send its whole request
+	// body on an inference endpoint; after it the request gets 408 and its
+	// connection is closed. ClientWriteTimeout is how long one write of an
+	// answer to a client may take: a client that stops reading its answer
+	// has it ended. Without them a slow client keeps its request in flight
+	// for as long as it likes, which inflates the load an autoscaler reads
+	// and holds every drain to its full grace. 0 removes a bound.
+	// Default 60s each. Env: HIVENET_ROUTER_CLIENT_BODY_TIMEOUT,
+	// HIVENET_ROUTER_CLIENT_WRITE_TIMEOUT.
+	ClientBodyTimeout  time.Duration
+	ClientWriteTimeout time.Duration
+
 	// MaxRequestBytes caps request body size on the /v1/* inference endpoints,
 	// protecting the router from memory exhaustion by an oversized payload
 	// (bodies are buffered before parsing). Default 10 MB.
@@ -555,6 +581,10 @@ func DefaultConfig() *Config {
 		WakeHoldMaxPerKey:            20,
 		WakeHoldMaxTotal:             1000,
 		WakeKeepAlive:                15 * time.Second,
+		DrainGrace:                   5 * time.Second,
+		DrainDelay:                   3 * time.Second,
+		ClientBodyTimeout:            60 * time.Second,
+		ClientWriteTimeout:           60 * time.Second,
 
 		// Semantic decision log queue (the log itself is off unless a path is set).
 		SemanticDecisionLogBuffer: 4096,
@@ -727,13 +757,17 @@ func LoadFromEnv() *Config {
 			cfg.RedirectOverloadSpill = b
 		}
 	}
-	// Hold-at-zero values are validated strictly too.
+	// Hold-at-zero values and the drain grace are validated strictly too.
 	for env, dst := range map[string]struct {
 		d         *time.Duration
 		allowZero bool
 	}{
-		"HIVENET_ROUTER_WAKE_HOLD_BUDGET": {&cfg.WakeHoldBudget, false},
-		"HIVENET_ROUTER_WAKE_KEEPALIVE":   {&cfg.WakeKeepAlive, true},
+		"HIVENET_ROUTER_WAKE_HOLD_BUDGET":     {&cfg.WakeHoldBudget, false},
+		"HIVENET_ROUTER_WAKE_KEEPALIVE":       {&cfg.WakeKeepAlive, true},
+		"HIVENET_ROUTER_DRAIN_GRACE":          {&cfg.DrainGrace, false},
+		"HIVENET_ROUTER_DRAIN_DELAY":          {&cfg.DrainDelay, true},
+		"HIVENET_ROUTER_CLIENT_BODY_TIMEOUT":  {&cfg.ClientBodyTimeout, true},
+		"HIVENET_ROUTER_CLIENT_WRITE_TIMEOUT": {&cfg.ClientWriteTimeout, true},
 	} {
 		v := strings.TrimSpace(os.Getenv(env))
 		if v == "" {
