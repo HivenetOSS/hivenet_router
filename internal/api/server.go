@@ -196,6 +196,12 @@ func NewServer(handlers *Handlers, port string, apiAuth, adminAuth auth.Provider
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": "admin API unavailable"})
 			return
 		}
+		if handlers != nil && handlers.waitingFor != nil {
+			if reason := handlers.waitingFor(); reason != "" {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unready", "reason": reason})
+				return
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
 
@@ -427,13 +433,17 @@ func (s *Server) registerRoutes() {
 		// DELETE /admin/api-keys/:id          — revoke an API key (dynamic mode)
 		// POST /admin/api-keys/replace        — atomically replace the entire key registry (dynamic mode)
 		// GET  /admin/api-keys/version        — current registry version and key count (dynamic mode)
+		// POST /admin/api-keys/replace-owners — replace the keys of many owners in one call (dynamic, multi-tenant)
+		// GET  /admin/api-keys/owners         — every owner's version and key count (dynamic, multi-tenant)
 		// POST /admin/api-keys/owners         — remove the keys of owners not in the live list (dynamic, multi-tenant)
 		admin.GET("/api-keys", s.handlers.ListAPIKeys)
 		admin.GET("/api-keys/:id", s.handlers.GetAPIKey)
 		admin.PUT("/api-keys/:id", s.handlers.UpsertAPIKey)
 		admin.DELETE("/api-keys/:id", s.handlers.DeleteAPIKey)
 		admin.POST("/api-keys/replace", s.handlers.ReplaceAPIKeys)
+		admin.POST("/api-keys/replace-owners", s.handlers.ReplaceAPIKeyOwners)
 		admin.GET("/api-keys/version", s.handlers.GetAPIKeyVersion)
+		admin.GET("/api-keys/owners", s.handlers.ListAPIKeyOwners)
 		admin.POST("/api-keys/owners", s.handlers.ReconcileAPIKeyOwners)
 
 		// GET  /admin/sibling-map — this site's ID and the current sibling map

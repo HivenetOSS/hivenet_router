@@ -135,8 +135,10 @@ func TestOwnerState_OrphanOwnerDroppedOnRestore(t *testing.T) {
 	}
 }
 
-// An owner whose keys only ever came from upserts was never confirmed by a
-// replace: with a max age its keys are not restored.
+// An owner whose keys only ever came from upserts is dated by its first
+// upsert, as a replace dates it: a restart before the key-sync service's
+// next sweep restores its keys, and an owner that is never replaced still
+// ages out at the max age, whatever upserts follow.
 func TestOwnerState_NeverReplacedOwnerDropped(t *testing.T) {
 	dir := t.TempDir()
 	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
@@ -147,11 +149,25 @@ func TestOwnerState_NeverReplacedOwnerDropped(t *testing.T) {
 	if err := p.Upsert("rev_00000001", persistEntry("c1", "org-c")); err != nil {
 		t.Fatal(err)
 	}
-	fresh, rep := reopen(t, p, dir, clock, true, auth.KeyStoreLoadOptions{MaxAge: time.Hour})
-	if !authenticates(fresh, "a1") || authenticates(fresh, "c1") {
+	young, rep := reopen(t, p, dir, clock, true, auth.KeyStoreLoadOptions{MaxAge: time.Hour})
+	if !authenticates(young, "a1") || !authenticates(young, "c1") || len(rep.StaleOwners) != 0 {
+		t.Fatalf("a restart right after the first upsert: a1=%v c1=%v stale=%v; want both restored",
+			authenticates(young, "a1"), authenticates(young, "c1"), rep.StaleOwners)
+	}
+	// Two hours later org-a was replaced again, org-c only upserted again:
+	// its date is still its first upsert's.
+	clock.Add(2 * time.Hour)
+	if err := young.ReplaceOwner("rev_00000002", "org-a", []auth.DynamicKeyEntry{persistEntry("a1", "org-a")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := young.Upsert("rev_00000002", persistEntry("c2", "org-c")); err != nil {
+		t.Fatal(err)
+	}
+	fresh, rep := reopen(t, young, dir, clock, true, auth.KeyStoreLoadOptions{MaxAge: time.Hour})
+	if !authenticates(fresh, "a1") || authenticates(fresh, "c1") || authenticates(fresh, "c2") {
 		t.Fatal("the replaced owner's key must be restored, the never-replaced owner's dropped")
 	}
-	if rep.StaleOwners["org-c"] != 1 {
+	if rep.StaleOwners["org-c"] != 2 {
 		t.Fatalf("StaleOwners = %v", rep.StaleOwners)
 	}
 
@@ -379,8 +395,8 @@ func TestOwnerState_MultiToSingleTenantDiscardsSnapshot(t *testing.T) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	if fmt.Sprint(keys) != "[confirmed_at gen saved_at schema version]" {
-		t.Fatalf("single-tenant meta record fields = %v, want the pre-per-owner shape", keys)
+	if fmt.Sprint(keys) != "[complete confirmed_at gen saved_at schema version]" {
+		t.Fatalf("single-tenant meta record fields = %v, want the pre-per-owner shape and complete", keys)
 	}
 }
 

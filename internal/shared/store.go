@@ -469,6 +469,33 @@ func (s *Store) AgentsOf(run string) ([]string, bool) {
 	return a, ok
 }
 
+// PeerAgents returns the agents (libp2p peer IDs) the other live routers of
+// the site serve, each once, as of the last successful tick. ok is false
+// while that may miss some: before the first tick, while a live router has
+// not published its list yet, and just after the store's data was created
+// (a store that lost its data does not list the live routers until they are
+// back in it).
+func (s *Store) PeerAgents() (ids []string, ok bool) {
+	if s.seq.Load() == 0 || time.Since(time.Unix(0, s.youngSince.Load())) < reconnectAfter*s.cfg.Interval {
+		return nil, false
+	}
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	seen := map[string]bool{}
+	for _, run := range s.others {
+		if s.agentVer[run] == "" {
+			return nil, false
+		}
+		for _, id := range s.agentsOf[run] {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids, true
+}
+
 // AddApplier registers a receiver for the other routers' usage. Call before Start.
 func (s *Store) AddApplier(a Applier) { s.appliers = append(s.appliers, a) }
 

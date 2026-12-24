@@ -357,6 +357,42 @@ type Config struct {
 	// Flag: --multi-tenant   Env: HIVENET_ROUTER_MULTI_TENANT
 	MultiTenant bool
 
+	// ReadyWhenSynced keeps /ready at 503 until the router holds what its
+	// control plane pushes: every API key (auth.DynamicKeyProvider.Complete)
+	// and, with SiteID, the sibling map; and, with SyncStore, until the
+	// agents the site's other routers serve are connected here too, for at
+	// most ReadyAgentWait. A load balancer then sends no request to a router
+	// that would refuse valid keys or has no agent for the model. Needs API
+	// auth mode dynamic. The pushes must reach a router that is not ready.
+	// Flag: --ready-when-synced   Env: HIVENET_ROUTER_READY_WHEN_SYNCED
+	ReadyWhenSynced bool
+
+	// ReadyAgentWait is how long after its start a router with
+	// ReadyWhenSynced waits for the agents, so one that cannot reach it does
+	// not keep it out of service. It is longer than an agent's longest retry
+	// delay (30 s), so an agent that was waiting to retry has come back.
+	// Flag: --ready-agent-wait   Env: HIVENET_ROUTER_READY_AGENT_WAIT
+	ReadyAgentWait time.Duration
+
+	// ReadyKeysMaxWait is how long a router with ReadyWhenSynced goes on
+	// waiting for one owner's API keys after their replace was first
+	// refused for a reason the key-sync service has to fix (a stale version,
+	// a key registered to another owner). After it the router serves without
+	// that owner's keys, so one owner cannot keep it out of service for
+	// every owner. 0 waits without limit.
+	// Flag: --ready-keys-max-wait   Env: HIVENET_ROUTER_READY_KEYS_MAX_WAIT
+	ReadyKeysMaxWait time.Duration
+
+	// ReadyMaxSnapshotAge is how recently a restored key store must have
+	// been written for its keys to be taken as complete at once. The router
+	// stamps its store once a minute while it runs, so an older store means
+	// the router was stopped meanwhile (a pod scaled down and back up on its
+	// old volume): its keys are restored, but it is not ready until the
+	// key-sync service has replaced every owner, so it does not serve keys
+	// revoked while it was stopped. 0 means no limit; otherwise at least 2m.
+	// Flag: --ready-max-snapshot-age   Env: HIVENET_ROUTER_READY_MAX_SNAPSHOT_AGE
+	ReadyMaxSnapshotAge time.Duration
+
 	// RequireModelAllowlist makes a key with no model allowlist (no `models`
 	// / `allowed_models` and no `quota.per_model`) unable to call or list any
 	// model, instead of every model. For shared multi-tenant routers, where an
@@ -454,6 +490,9 @@ func DefaultConfig() *Config {
 		UnhealthyAfter:               15 * time.Second, // 3× HeartbeatInterval — tolerates one missed heartbeat
 		RemoveAfter:                  30 * time.Second, // 6× HeartbeatInterval — removes after ~5 missed heartbeats
 		HeartbeatInterval:            5 * time.Second,
+		ReadyAgentWait:               45 * time.Second,
+		ReadyKeysMaxWait:             5 * time.Minute,
+		ReadyMaxSnapshotAge:          10 * time.Minute,
 		QueueSize:                    100,
 		MaxConcurrentForwards:        50,
 		DiskDBPath:                   "./badger_disk",
@@ -790,6 +829,25 @@ func LoadFromEnv() *Config {
 		cfg.KeyStoreSecret = v
 	}
 	envBool(cfg, "HIVENET_ROUTER_MULTI_TENANT", &cfg.MultiTenant)
+	envBool(cfg, "HIVENET_ROUTER_READY_WHEN_SYNCED", &cfg.ReadyWhenSynced)
+	for env, dst := range map[string]*time.Duration{
+		"HIVENET_ROUTER_READY_AGENT_WAIT":       &cfg.ReadyAgentWait,
+		"HIVENET_ROUTER_READY_KEYS_MAX_WAIT":    &cfg.ReadyKeysMaxWait,
+		"HIVENET_ROUTER_READY_MAX_SNAPSHOT_AGE": &cfg.ReadyMaxSnapshotAge,
+	} {
+		v := os.Getenv(env)
+		if v == "" {
+			continue
+		}
+		switch d, err := time.ParseDuration(v); {
+		case err != nil:
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("%s=%q: %w", env, v, err))
+		case d < 0:
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("%s=%q: must be >= 0", env, v))
+		default:
+			*dst = d
+		}
+	}
 	envBool(cfg, "HIVENET_ROUTER_REQUIRE_MODEL_ALLOWLIST", &cfg.RequireModelAllowlist)
 	// Only a value that parses counts as set: an empty variable must not opt
 	// a multi-tenant router out of prefix-cache isolation.
@@ -891,7 +949,13 @@ type AgentConfig struct {
 	// forever (which leaks libp2p streams and eventually exhausts the resource manager).
 	// 0 disables it.
 	StreamWriteIdleTimeout time.Duration
-	IdentityPath           string // Path to the persistent libp2p private key file (Ed25519)
+	// RouterConnectTimeout bounds one connection attempt to a router, TLS
+	// handshake included. Short by default, so an agent that still resolves
+	// a restarted router's old address gives up and resolves again; raise it
+	// when the routers are reached over a slow link.
+	// Flag: --router-connect-timeout   Env: HIVENET_AGENT_ROUTER_CONNECT_TIMEOUT
+	RouterConnectTimeout time.Duration
+	IdentityPath         string // Path to the persistent libp2p private key file (Ed25519)
 
 	// P2PListenPort is the local port of the agent's libp2p node, bound to
 	// 127.0.0.1 only (0 = random). The agent needs no inbound port: it dials the
@@ -1004,6 +1068,7 @@ func DefaultAgentConfig() *AgentConfig {
 		Capability:             "llm",
 		HTTPTimeout:            120 * time.Second,
 		StreamWriteIdleTimeout: 60 * time.Second,
+		RouterConnectTimeout:   3 * time.Second,
 		IdentityPath:           "./agent_identity.key",
 		HardwareSampleInterval: 2 * time.Second,
 		EngineSampleInterval:   500 * time.Millisecond,
