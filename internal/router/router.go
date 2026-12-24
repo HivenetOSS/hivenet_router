@@ -542,6 +542,7 @@ func New(cfg *config.Config) (*Router, error) {
 	sessionManager := auth.NewSessionManager(cfg.SessionTTL)
 	if agentTokens != nil {
 		sessionManager.SetAgentKeys(agentTokens.KeyIDs())
+		sessionManager.SetRetireGrace(expiryGrace(cfg))
 	}
 	jwtValidator := auth.NewJWTValidator([]byte(cfg.JWTSecret))
 	agents := NewAgentRegistry()
@@ -2625,7 +2626,7 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
-	session, valid := r.sessionManager.ValidateSession(payload.SessionToken)
+	session, retiring, valid := r.controlSession(payload.SessionToken)
 	if !valid {
 		log.Warnf("handleAgentHeartbeat: invalid or expired session token from %s", req.RemoteAddr)
 		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
@@ -2640,6 +2641,20 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 	a := r.agents.Get(session.PeerID)
 	if a == nil {
 		http.Error(w, "agent not found", http.StatusNotFound)
+		return
+	}
+	if retiring {
+		// The session ended and the agent is finishing its requests
+		// (retireAtExpiry). Answer, or the agent takes this router for lost
+		// and drops them; keep it registered until then (LastSeen), and
+		// change nothing else: above all not its health, which would send
+		// it new requests.
+		r.connHealthMu.Lock()
+		if _, still, ok := r.controlSession(payload.SessionToken); ok && still && r.peerConnected(session.PeerID) {
+			a.UpdateLastSeen()
+		}
+		r.connHealthMu.Unlock()
+		r.writeHeartbeatReply(w)
 		return
 	}
 
@@ -2752,12 +2767,32 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 		r.enginePunctual.Update(session.PeerID, model, engine, organization, machine, a.Metadata.DeploymentID, payload.BackendMetrics)
 	}
 
+	r.writeHeartbeatReply(w)
+}
+
+// writeHeartbeatReply answers a heartbeat with the site's live routers.
+func (r *Router) writeHeartbeatReply(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	reply := domain.HeartbeatReply{}
 	for _, sr := range r.siteRouters() {
 		reply.Routers = append(reply.Routers, domain.SiteRouter{GRPCAddr: sr.GetGrpcAddr(), PeerID: sr.GetPeerId()})
 	}
 	_ = json.NewEncoder(w).Encode(reply)
+}
+
+// controlSession returns the session that a control message of a registered
+// agent carries (heartbeat, routing signals, prefix state). retiring is true
+// for a session that has ended while its agent may still be finishing
+// requests (retireAtExpiry): the message is answered, so that the agent does
+// not take the router for lost and drop them, and it changes nothing.
+func (r *Router) controlSession(token string) (s *domain.Session, retiring, ok bool) {
+	if s, ok = r.sessionManager.ValidateSession(token); ok {
+		return s, false, true
+	}
+	if s, ok = r.sessionManager.RetiringSession(token); ok {
+		return s, true, true
+	}
+	return nil, false, false
 }
 
 // maxSiteRouters bounds the list handed to agents.
@@ -2923,7 +2958,7 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
-	session, valid := r.sessionManager.ValidateSession(payload.SessionToken)
+	session, retiring, valid := r.controlSession(payload.SessionToken)
 	if !valid {
 		log.Warnf("handleRoutingSignals: invalid or expired session token from %s", req.RemoteAddr)
 		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
@@ -2931,6 +2966,12 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 	}
 	if !sessionOfCaller(session, req) {
 		http.Error(w, "session belongs to another peer", http.StatusForbidden)
+		return
+	}
+	if retiring {
+		// Answered and ignored: the agent gets no new request (see
+		// handleAgentHeartbeat).
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 

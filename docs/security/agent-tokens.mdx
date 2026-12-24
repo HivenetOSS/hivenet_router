@@ -53,7 +53,7 @@ Every refusal is counted in `hivenet_agent_auth_refused_total{reason}` (see [Pro
 
 A session opened with a token never outlives it: it lasts `--session-ttl` or until the token expires, whichever comes first, and the agent authenticates again before it ends. The router keeps nothing for an agent that authenticated and has not registered yet, so authenticating again and again costs it no memory. After registration a session token is accepted only from the libp2p peer that registered with it.
 
-An agent whose session ends without a renewal gets no new request from that moment. The requests it is serving finish: they were sent while its token was valid, and an expiry is not a revocation. Its connection is closed once they are done, after `--request-timeout` at the latest. A key removed from the routers' file is a revocation: it cuts at once, requests in progress included.
+An agent whose session ends without a renewal gets no new request from that moment. The requests it is serving finish: they were sent while its token was valid, and an expiry is not a revocation. Meanwhile the router goes on answering the agent's heartbeats without acting on them, since an agent whose heartbeat is refused takes the router for lost and drops what it serves for it. Its connection is closed once the requests are done, after `--request-timeout` at the latest. A request that was still waiting for a slot on that agent gets `503`, like a new one. A key removed from the routers' file is a revocation: it cuts at once, requests in progress included.
 
 <Note>
   The router's clock decides. A router more than 2 minutes behind the signer reads new tokens as not valid yet; the agent's clock is never used.

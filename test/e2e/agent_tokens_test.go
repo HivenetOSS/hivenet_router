@@ -546,13 +546,17 @@ func TestSignedAgentTokens_CopyRefusedOnEveryRouterOfTheSite(t *testing.T) {
 // session ends because its token was not renewed, the agent gets no new
 // request, and the request it is serving finishes: an expiry is not a
 // revocation. Before, the request was cut with the connection.
+//
+// The agent sends heartbeats all along, as a real one does: the router must
+// go on answering them after the session ended, or the agent takes the
+// router for lost and drops the request itself.
 func TestSignedAgentTokens_RequestInProgressAtExpiryFinishes(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping e2e stack in -short mode")
 	}
 	s := startSignedStackWith(t, func(c *config.Config) {
 		c.SessionTTL = 3 * time.Second
-		c.HeartbeatInterval = 30 * time.Second
+		c.HeartbeatInterval = time.Second // the agent takes it in whole seconds
 		c.UnhealthyAfter = 90 * time.Second
 		c.RemoveAfter = 180 * time.Second
 		c.RequestTimeout = 30 * time.Second

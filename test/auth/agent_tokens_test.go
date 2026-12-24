@@ -496,3 +496,80 @@ func damagedPEM(p []byte) []byte {
 	lines[1] = "!!!" + lines[1][3:]
 	return []byte(strings.Join(lines, "\n"))
 }
+
+// TestSignedSessions_RetiringAfterTheEnd: a session that ended (its agent
+// token expired) is no longer valid, so it gets no request and cannot
+// register, but for the retire grace it is still known as retiring: the
+// router answers its agent's heartbeats meanwhile, or the agent would take
+// the router for lost and drop the requests it is finishing. A removed key
+// is a revocation: no grace. Without a grace nothing changes.
+func TestSignedSessions_RetiringAfterTheEnd(t *testing.T) {
+	meta := &pb.AgentMetadata{Model: "m", ReservedFor: "acme"}
+	open := func(m *auth.SessionManager, peerID string) string {
+		t.Helper()
+		// The agent token expires in 150 ms: the session ends then.
+		tok, _, err := m.CreateSignedSession("acme-0", meta, auth.SignedSession{Replica: "acme-0", KeyID: "k1", Expires: time.Now().Add(150 * time.Millisecond)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.LinkPeerID(tok, peer.ID(peerID)) {
+			t.Fatal("the agent could not register")
+		}
+		return tok
+	}
+
+	m := auth.NewSessionManager(time.Hour)
+	m.SetAgentKeys([]string{"k1"})
+	m.SetRetireGrace(400 * time.Millisecond)
+	tok := open(m, "peer-a")
+	if _, ok := m.RetiringSession(tok); ok {
+		t.Fatal("a session that has not ended is reported as retiring")
+	}
+	time.Sleep(200 * time.Millisecond) // the session has ended
+	if _, ok := m.ValidateSession(tok); ok {
+		t.Fatal("an ended session is still valid")
+	}
+	if byKey, _ := m.SignedSessions(); len(byKey) != 0 {
+		t.Fatalf("an ended session is still counted: %v", byKey)
+	}
+	if m.LinkPeerID(tok, "peer-a") {
+		t.Fatal("an agent registered again with an ended session")
+	}
+	s, ok := m.RetiringSession(tok)
+	if !ok || s.PeerID != "peer-a" {
+		t.Fatalf("within the grace: retiring = %v (%+v), want the session of peer-a", ok, s)
+	}
+	m.CleanupExpired()
+	if _, ok := m.RetiringSession(tok); !ok {
+		t.Fatal("the cleanup removed a session within its grace")
+	}
+	time.Sleep(450 * time.Millisecond) // the grace is over
+	if _, ok := m.RetiringSession(tok); ok {
+		t.Fatal("a session is still retiring after its grace")
+	}
+
+	// The router ends the grace itself once the agent's requests are done.
+	tok = open(m, "peer-b")
+	time.Sleep(200 * time.Millisecond)
+	m.DeleteSession(tok)
+	if _, ok := m.RetiringSession(tok); ok {
+		t.Fatal("a deleted session is still retiring")
+	}
+
+	// A key removed during the grace: a revocation, the grace ends at once.
+	tok = open(m, "peer-c")
+	time.Sleep(200 * time.Millisecond)
+	m.SetAgentKeys([]string{"k2"})
+	if _, ok := m.RetiringSession(tok); ok {
+		t.Fatal("a session of a removed key is still retiring")
+	}
+
+	// No grace set: an ended session is gone, as before.
+	plain := auth.NewSessionManager(time.Hour)
+	plain.SetAgentKeys([]string{"k1"})
+	tok = open(plain, "peer-d")
+	time.Sleep(200 * time.Millisecond)
+	if _, ok := plain.RetiringSession(tok); ok {
+		t.Fatal("with no grace an ended session is retiring")
+	}
+}

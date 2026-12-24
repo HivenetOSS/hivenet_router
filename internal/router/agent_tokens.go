@@ -284,11 +284,7 @@ func (r *Router) retireAtExpiry(id peer.ID, token string, expires time.Time) {
 		if !r.stopRoutingTo(id, token, "its session ended (token expired, not renewed): no new request, its requests in progress may finish") {
 			return
 		}
-		grace := r.cfg.RequestTimeout
-		if grace <= 0 {
-			grace = time.Minute
-		}
-		deadline := time.Now().Add(grace)
+		deadline := time.Now().Add(expiryGrace(r.cfg))
 		for {
 			a := r.agents.Get(id)
 			if a == nil {
@@ -308,8 +304,20 @@ func (r *Router) retireAtExpiry(id peer.ID, token string, expires time.Time) {
 			}
 			time.Sleep(expiryIdleCheck)
 		}
+		// From here the agent's heartbeats are refused again, and its
+		// connection goes.
+		r.sessionManager.DeleteSession(token)
 		r.closeAgent(id)
 	})
+}
+
+// expiryGrace is how long an agent whose session ended may take to finish
+// the requests it is serving: the longest a request lives.
+func expiryGrace(cfg *config.Config) time.Duration {
+	if cfg.RequestTimeout > 0 {
+		return cfg.RequestTimeout
+	}
+	return time.Minute
 }
 
 // expiryIdleCheck is how often an agent whose session ended is checked for

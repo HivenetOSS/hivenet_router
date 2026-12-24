@@ -47,6 +47,10 @@ type SessionManager struct {
 	// agentKeys are the IDs of the agent token keys in use: a signed session
 	// is opened only with a token one of them verified (see SetAgentKeys).
 	agentKeys map[string]bool
+	// retireGrace is how long after its end a signed session still answers
+	// the control messages of the agent that registered with it (see
+	// SetRetireGrace).
+	retireGrace time.Duration
 }
 
 // PendingSessionTTL is how long an issued token can be used to register (or
@@ -300,7 +304,9 @@ func (m *SessionManager) ValidateSession(token string) (*domain.Session, bool) {
 	session, exists := m.sessions[token]
 	if exists {
 		if session.IsExpired() {
-			delete(m.sessions, token)
+			if !m.retiringLocked(session) {
+				delete(m.sessions, token)
+			}
 			m.mu.Unlock()
 			return nil, false
 		}
@@ -314,6 +320,41 @@ func (m *SessionManager) ValidateSession(token string) (*domain.Session, bool) {
 	}
 	s, ok := m.issued(token)
 	if !ok || !m.keyInUse(s) {
+		return nil, false
+	}
+	return s, true
+}
+
+// SetRetireGrace sets how long after its end the session of a signed agent
+// token is still known as retiring (RetiringSession). An agent whose session
+// ended may be finishing requests it got while the session was valid; it
+// goes on sending heartbeats meanwhile, and an agent whose heartbeat is
+// refused takes the router for lost and drops what it serves for it. 0, the
+// default, ends a session at once. Call before the manager is used.
+func (m *SessionManager) SetRetireGrace(d time.Duration) {
+	m.mu.Lock()
+	m.retireGrace = d
+	m.mu.Unlock()
+}
+
+// retiringLocked reports whether an ended session is within its retire
+// grace: a signed agent token's, registered, with its key still in use (a
+// removed key is a revocation, with no grace). The caller holds m.mu.
+func (m *SessionManager) retiringLocked(s *domain.Session) bool {
+	return m.retireGrace > 0 && s.KeyID != "" && s.PeerID != "" && m.agentKeys[s.KeyID] &&
+		time.Now().Before(s.ExpiresAt.Add(m.retireGrace))
+}
+
+// RetiringSession returns the session of token when it has ended (it is no
+// longer valid: ValidateSession refuses it, and it cannot register) but is
+// within its retire grace. The router answers such an agent's control
+// messages without acting on them until it closes the agent's connection
+// (DeleteSession then ends the grace).
+func (m *SessionManager) RetiringSession(token string) (*domain.Session, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.sessions[token]
+	if !ok || !s.IsExpired() || !m.retiringLocked(s) {
 		return nil, false
 	}
 	return s, true
@@ -392,7 +433,7 @@ func (m *SessionManager) CleanupExpired() int {
 
 	count := 0
 	for token, session := range m.sessions {
-		if session.IsExpired() {
+		if session.IsExpired() && !m.retiringLocked(session) {
 			delete(m.sessions, token)
 			count++
 		}
