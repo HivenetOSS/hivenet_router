@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hivenet_router/internal/domain"
@@ -31,6 +32,9 @@ var agentLabels = []string{"peer_id", "region", "engine", "model", "capacity", "
 // RouterMetrics holds all Prometheus collectors for the routing table.
 // It is safe for concurrent use after construction.
 type RouterMetrics struct {
+	// health answers /health and /ready on the metrics server (SetHealthHandler).
+	health atomic.Pointer[http.Handler]
+
 	reapOnce        sync.Once
 	admissionReaped prometheus.Counter
 
@@ -2137,6 +2141,17 @@ func (m *RouterMetrics) ObserveHTTPClientRequest(provider string, statusCode int
 func (m *RouterMetrics) ServeMetrics(addr, token string) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", m.MetricsHandler(token))
+	// /health and /ready as on the HTTP API port (SetHealthHandler), without
+	// the token: a probe carries none.
+	health := func(w http.ResponseWriter, r *http.Request) {
+		if h := m.health.Load(); h != nil {
+			(*h).ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, "starting", http.StatusServiceUnavailable)
+	}
+	mux.HandleFunc("/health", health)
+	mux.HandleFunc("/ready", health)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -2174,6 +2189,45 @@ func (m *RouterMetrics) SetCacheIsolation(enabled bool, gaps func() map[[2]strin
 			[]string{"model", "engine"}, nil)})
 	}
 }
+
+// RegisterAdminTLSCertExpiry registers
+// hivenet_admin_tls_cert_expiry_timestamp_seconds: the expiry of the
+// certificate the admin listener serves, read from notAfter at every scrape,
+// so a renewal that is not picked up shows before the certificate expires.
+// Call once, at startup, only when the admin listener serves HTTPS.
+func (m *RouterMetrics) RegisterAdminTLSCertExpiry(notAfter func() time.Time) {
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "hivenet_admin_tls_cert_expiry_timestamp_seconds",
+		Help: "Unix time at which the certificate the admin listener serves expires.",
+	}, func() float64 { return float64(notAfter().Unix()) }))
+}
+
+// RegisterHTTPTLSCertExpiry registers
+// hivenet_http_tls_cert_expiry_timestamp_seconds, the same as
+// RegisterAdminTLSCertExpiry for the HTTP API port's certificate.
+func (m *RouterMetrics) RegisterHTTPTLSCertExpiry(notAfter func() time.Time) {
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "hivenet_http_tls_cert_expiry_timestamp_seconds",
+		Help: "Unix time at which the certificate the HTTP API port serves expires.",
+	}, func() float64 { return float64(notAfter().Unix()) }))
+}
+
+// RegisterTLSCertReloadFailures registers
+// hivenet_tls_cert_reload_failures_total{listener}: the reads of a
+// listener's certificate files that gave no usable certificate, plus the
+// reads that found the certificate in use expired. A value that grows means
+// the listener keeps an old or expired certificate.
+func (m *RouterMetrics) RegisterTLSCertReloadFailures(listener string, failures func() uint64) {
+	m.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name:        "hivenet_tls_cert_reload_failures_total",
+		Help:        "Reads of a listener's TLS certificate files that gave no usable certificate, or found the one in use expired.",
+		ConstLabels: prometheus.Labels{"listener": listener},
+	}, func() float64 { return float64(failures()) }))
+}
+
+// SetHealthHandler makes the metrics server answer /health and /ready with h
+// (the HTTP API's own handlers).
+func (m *RouterMetrics) SetHealthHandler(h http.Handler) { m.health.Store(&h) }
 
 // SetCacheSaltSecretMismatch sets hivenet_cache_salt_secret_mismatch.
 func (m *RouterMetrics) SetCacheSaltSecretMismatch(n int) {

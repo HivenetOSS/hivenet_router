@@ -33,7 +33,7 @@ import (
 // label so cardinality stays bounded (no path parameters leak into labels).
 func REDMiddleware(m *metrics.RouterMetrics) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		method := c.Request.Method
+		method := metricMethod(c.Request.Method)
 		route := c.FullPath()
 		if route == "" {
 			route = "unmatched" // 404s / unknown routes
@@ -48,6 +48,19 @@ func REDMiddleware(m *metrics.RouterMetrics) gin.HandlerFunc {
 		m.HTTPActiveRequestsDec(method, route)
 		m.ObserveHTTPRequest(method, route, c.Writer.Status(), duration)
 	}
+}
+
+// metricMethod is the method label of the HTTP metrics: the standard
+// methods, and "OTHER" for anything else. net/http accepts any token as a
+// method, so the raw value would let a caller without a key create metric
+// series, each kept for the life of the process, at will.
+func metricMethod(m string) string {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return m
+	}
+	return "OTHER"
 }
 
 // BodyLimitMiddleware rejects requests whose body exceeds maxBytes, protecting

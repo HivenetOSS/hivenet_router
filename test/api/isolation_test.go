@@ -73,6 +73,18 @@ func newIsoServer(t *testing.T) *isoServer {
 // per name in models for the discovery routes.
 func newIsoServerWith(t *testing.T, keys []auth.APIKeyEntry, models []string) *isoServer {
 	t.Helper()
+	return newIsoServerAt(t, ":0", keys, models)
+}
+
+// newIsoServerOn is newIsoServer's api.Server with its HTTP API on addr, for
+// tests that Start it.
+func newIsoServerOn(t *testing.T, addr string) *api.Server {
+	t.Helper()
+	return newIsoServerAt(t, addr, isoKeys(), nil).srv
+}
+
+func newIsoServerAt(t *testing.T, addr string, keys []auth.APIKeyEntry, models []string) *isoServer {
+	t.Helper()
 	apiProv, err := auth.NewStaticKeyProvider(keys)
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +103,8 @@ func newIsoServerWith(t *testing.T, keys []auth.APIKeyEntry, models []string) *i
 		healthy,
 		nil, nil, nil, nil, nil, nil, nil,
 	)
-	srv := api.NewServer(h, ":0", apiProv, adminProv, lim, metrics.NewRouterMetrics(), healthy, 1<<20)
+	srv := api.NewServer(h, addr, apiProv, adminProv, lim, metrics.NewRouterMetrics(), healthy, 1<<20)
+	t.Cleanup(srv.Close)
 	return &isoServer{srv: srv, apiProv: apiProv, queue: q}
 }
 
