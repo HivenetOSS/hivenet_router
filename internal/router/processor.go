@@ -24,6 +24,7 @@ import (
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/prefixhash"
 	"hivenet_router/internal/provider"
+	"hivenet_router/internal/slots"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -90,7 +91,12 @@ type RequestProcessor struct {
 	httpHost         *p2phttp.Host // libp2p HTTP host used to make outbound requests to agents
 	metrics          *metrics.RouterMetrics
 	counters         *metrics.UniversalCounterStore
-	sem              chan struct{} // semaphore that caps concurrent in-flight forwards
+	// slots caps the forwards in flight, per pool and in total (see package
+	// slots); forwardShare sizes each pool's share (WithForwardShare).
+	slots           *slots.Slots
+	forwardShare    func(poolKey string) int
+	forwardCeiling  int
+	forwardSlotWait time.Duration
 	// providerBaseURLs overrides provider endpoints by name (see
 	// WithProviderBaseURLs); nil = the providers' public APIs.
 	providerBaseURLs map[string]string
@@ -109,9 +115,10 @@ type RequestProcessor struct {
 	lastEvict     map[peer.ID]time.Time
 	// forwardFn performs the actual forward; defaults to forwardToAgent.
 	forwardFn ForwardFunc
-	// onAgentRouted, when set, is called with the model each time a request
-	// is sent to an agent (not to an external provider) (WithOnAgentRouted).
-	onAgentRouted func(model string)
+	// onAgentRouted, when set, is called with the request's pool key
+	// (domain.PoolKey) each time a request is sent to an agent (not to an
+	// external provider) (WithOnAgentRouted).
+	onAgentRouted func(poolKey string)
 
 	// prefixKeys key the prefix anchors (prefix-aware routing); prefixScope
 	// returns the scope of a tenant's anchors (nil: one scope for everyone).
@@ -124,7 +131,8 @@ type RequestProcessor struct {
 }
 
 // NewRequestProcessor creates a new request processor.
-// maxConcurrent limits how many agent-forward goroutines may run at once.
+// maxConcurrent limits how many forwards may run at once above the pools'
+// own shares (WithForwardShare); with no share, it limits them all.
 // limiter may be nil when auth is disabled.
 func NewRequestProcessor(
 	requestQueue chan *domain.PendingRequest,
@@ -142,7 +150,6 @@ func NewRequestProcessor(
 		httpHost:      httpHost,
 		metrics:       m,
 		counters:      counters,
-		sem:           make(chan struct{}, maxConcurrent),
 		limiter:       limiter,
 		evictCooldown: defaultEvictCooldown,
 		lastEvict:     make(map[peer.ID]time.Time),
@@ -156,6 +163,7 @@ func NewRequestProcessor(
 	for _, opt := range opts {
 		opt(p)
 	}
+	p.slots = slots.New(maxConcurrent, p.forwardShare).WithCeiling(p.forwardCeiling)
 	// Guarantee a non-nil closer: with a nil httpHost and no WithPeerCloser override
 	// (tests / misconfiguration), fall back to a no-op so eviction never panics.
 	if p.peers == nil {
@@ -239,15 +247,42 @@ func (p *RequestProcessor) tooLargeError() error {
 		fmt.Sprintf("Agent response larger than %d bytes", p.responseLimit()), domain.SourceRouter)}
 }
 
-// WithOnAgentRouted sets fn to be called with the model each time a request
-// is sent to an agent. It must be cheap: it runs on every request.
-func WithOnAgentRouted(fn func(model string)) ProcessorOption {
+// WithForwardCeiling sets the ceiling on all forwards in flight, the pools'
+// shares included (config.MaxForwards); 0 or less means none.
+func WithForwardCeiling(n int) ProcessorOption {
+	return func(p *RequestProcessor) { p.forwardCeiling = n }
+}
+
+// WithForwardSlotWait bounds how long a request above its pool's share
+// waits for a forward slot (config.ForwardSlotWait); 0 or less waits until
+// the request's deadline.
+func WithForwardSlotWait(d time.Duration) ProcessorOption {
+	return func(p *RequestProcessor) { p.forwardSlotWait = d }
+}
+
+// forwardRetryAfter is the Retry-After, in seconds, of a request refused at
+// the forward slots (the ceiling, or no slot within the wait): requests in
+// flight end all the time, and a retry may land on another router.
+const forwardRetryAfter = 1
+
+// WithForwardShare sets each pool's share of the forward slots: the forwards
+// a pool (domain.PoolKey) may have in flight whatever the other pools use.
+// Above its share, a pool competes for the global limit (maxConcurrent).
+// Without it, the global limit alone applies, as before pools had shares.
+func WithForwardShare(fn func(poolKey string) int) ProcessorOption {
+	return func(p *RequestProcessor) { p.forwardShare = fn }
+}
+
+// WithOnAgentRouted sets fn to be called with the request's pool key
+// (domain.PoolKey: the model for the shared pool) each time a request is
+// sent to an agent. It must be cheap: it runs on every request.
+func WithOnAgentRouted(fn func(poolKey string)) ProcessorOption {
 	return func(p *RequestProcessor) { p.onAgentRouted = fn }
 }
 
-func (p *RequestProcessor) agentRouted(model string) {
+func (p *RequestProcessor) agentRouted(poolKey string) {
 	if p.onAgentRouted != nil {
-		p.onAgentRouted(model)
+		p.onAgentRouted(poolKey)
 	}
 }
 
@@ -402,13 +437,66 @@ func (p *RequestProcessor) Start(ctx context.Context) {
 				continue
 			}
 
-			// Spawn the goroutine immediately so the loop is never blocked.
-			// The semaphore is acquired inside the goroutine: if all slots are
-			// full the goroutine waits, but the loop keeps draining the queue
-			// and can still honour ctx.Done() and request expiry.
+			// The request takes its place at the forward slots here, in
+			// dequeue order, without waiting; the wait itself runs in the
+			// goroutine, so the loop is never blocked and a request whose
+			// pool is above its share never holds up the other pools'.
+			// A request the admission gate did not bound (no occupancy
+			// reservation) is counted apart from its pool's admitted ones.
+			key := domain.PoolKey(pending.Request.Model, pending.Pool)
+			if pending.Reservation == nil {
+				key = slots.Exempt(key)
+			}
+			ticket := p.slots.Join(key)
+			if ticket.Full() {
+				// The router is at its ceiling of forwards in flight:
+				// refused at once, so that nothing queues behind it and
+				// the client retries, on another router when there is one.
+				p.metrics.ForwardRefused("ceiling")
+				p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
+				re := domain.NewRouterError(domain.ErrCodeNoCapacity, "The router is at its limit of requests in progress; retry", domain.SourceRouter)
+				re.RetryAfter = forwardRetryAfter
+				pending.Error <- re
+				continue
+			}
+			// Above its pool's share a request waits for a slot a short
+			// time only, counted from here, then is told to retry: a queue
+			// that lasted until the request timeout kept the client
+			// waiting for an error and grew without bound. A request
+			// released by a wake keeps its place until its deadline: the
+			// hold limits bound those, and refusing them right after the
+			// wait would turn a wake into a burst of errors.
+			slotDeadline, shortWait := pending.Deadline, false
+			if p.forwardSlotWait > 0 && (pending.Ctx == nil || !policy.ReleasedFromHold(pending.Ctx)) {
+				if d := time.Now().Add(p.forwardSlotWait); d.Before(slotDeadline) {
+					slotDeadline, shortWait = d, true
+				}
+			}
 			go func() {
-				p.sem <- struct{}{}
-				defer func() { <-p.sem }()
+				ctx := pending.Ctx
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				release, ok := ticket.Wait(ctx, slotDeadline)
+				if !ok {
+					// The handler's own deadline ends the context too: only
+					// a context that ended before the deadline is a client
+					// that left (clientGoneOf). A timeout is still counted.
+					if clientGoneOf(pending) {
+						return // the client left: no one reads the answer
+					}
+					p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
+					if shortWait && time.Now().Before(pending.Deadline) {
+						p.metrics.ForwardRefused("no_slot")
+						re := domain.NewRouterError(domain.ErrCodeConcurrencyLimit, "No forward slot is free for this request; retry", domain.SourceRouter)
+						re.RetryAfter = forwardRetryAfter
+						pending.Error <- re
+						return
+					}
+					pending.Error <- domain.NewRouterError(domain.ErrCodeRequestTimeout, "Request timed out waiting for a forward slot", domain.SourceRouter)
+					return
+				}
+				defer release()
 				p.dispatchWithPolicy(pending)
 			}()
 		}
@@ -889,7 +977,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		p.chargePoolingTokens(pending, tokens)
 
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-		p.agentRouted(model)
+		p.agentRouted(domain.PoolKey(model, pending.Pool))
 		// Embeddings and rerank: no engine reports a prefix-cache hit, so
 		// nothing is metered as cached input.
 		p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, tokens, 0, 0)
@@ -997,7 +1085,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		// instead of treating every streaming request as instantly idle.
 		releaseOnReturn = false
 		p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-		p.agentRouted(model)
+		p.agentRouted(domain.PoolKey(model, pending.Pool))
 		go p.drainStream(agent, pending, pw, resp, cancel, meter, region, engine, model, rttMs, decrement)
 		closeOnRequestDone(pending, pr)
 		chatResp.Body = pr
@@ -1072,7 +1160,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	}
 
 	p.metrics.RequestRouted(region, engine, model, pending.TenantID)
-	p.agentRouted(model)
+	p.agentRouted(domain.PoolKey(model, pending.Pool))
 	p.metrics.TenantRequestSucceeded(pending.TenantID, pending.KeyID, pending.DeploymentID, model, chatResp.Usage.PromptTokens, chatResp.Usage.CompletionTokens, chatResp.Usage.CachedTokens)
 	p.checkPrefix(agent, pending, rawCached, chatResp.Usage.CachedKnown)
 	decrement()

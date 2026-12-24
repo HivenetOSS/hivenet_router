@@ -18,6 +18,7 @@ import (
 
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/api"
+	"hivenet_router/internal/auth"
 	"hivenet_router/internal/domain"
 	"hivenet_router/internal/metrics"
 	"hivenet_router/internal/policy"
@@ -95,6 +96,14 @@ func newWakeSite(t *testing.T, cfg api.WakeConfig, maxHeld int, doc redirect.Map
 // ctrl is set.
 func newWakeSiteAdmission(t *testing.T, cfg api.WakeConfig, maxHeld int, doc redirect.MapDoc, ctrl *admission.Controller, pol *policy.Policy, allowed ...string) *wakeSite {
 	t.Helper()
+	return newWakeSiteKeys(t, cfg, maxHeld, doc, ctrl, pol, testKeys(t, allowed...))
+}
+
+// newWakeSiteKeys is newWakeSiteAdmission with the given keys and per-pool
+// healthy counts: s.healthy is keyed by pool key (domain.PoolKey, the model
+// for the shared pool), as the holder is.
+func newWakeSiteKeys(t *testing.T, cfg api.WakeConfig, maxHeld int, doc redirect.MapDoc, ctrl *admission.Controller, pol *policy.Policy, keys *auth.DynamicKeyProvider) *wakeSite {
+	t.Helper()
 	s := &wakeSite{testSite: &testSite{queue: make(chan *domain.PendingRequest, 8)}, healthy: map[string]int{}}
 	s.rd = &redirect.Redirector{Self: "b", Map: redirect.NewMap(testDomains), Signer: testSigner(t), Replay: redirect.NewReplayGuard(),
 		Spill: ctrl != nil,
@@ -108,7 +117,6 @@ func newWakeSiteAdmission(t *testing.T, cfg api.WakeConfig, maxHeld int, doc red
 	s.holder = wake.NewHolder(wake.Limits{PerModel: maxHeld, PerCaller: maxHeld, Total: 1000}, s.count, nil)
 	s.holder.SetPollInterval(time.Hour) // only wakeUp releases
 
-	keys := testKeys(t, allowed...)
 	lim := &atomicLimiter{fakeLimiter: fakeLimiter{remaining: 1_000_000, inAllowed: true, inRemaining: 1_000_000}}
 	s.charged = &lim.n
 	var exec *policy.Executor
@@ -123,6 +131,7 @@ func newWakeSiteAdmission(t *testing.T, cfg api.WakeConfig, maxHeld int, doc red
 		nil, ctrl, nil, nil, nil, nil, nil,
 	)
 	h.SetRedirect(s.rd)
+	h.SetPoolSignals(api.PoolSignals{Healthy: func(model, pool string) int { return s.count(domain.PoolKey(model, pool)) }})
 	h.SetWake(s.holder, cfg)
 	s.h = h
 	e := gin.New()

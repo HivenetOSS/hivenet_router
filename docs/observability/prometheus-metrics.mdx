@@ -1701,15 +1701,16 @@ A rising `reason="expired"` rate means clients take longer than `--redirect-toke
 
 ## Hold-at-zero metrics
 
-These series exist only when [cross-site redirect](/routing/cross-site-redirect) is enabled with `--site-id`. `hivenet_pending_demand` has a series for every model the sibling map places on this site with `scale_from_zero: true`, `0` when nothing is held. It has none while the router has no map, so write queries with `or vector(0)`. See [Hold at zero](/routing/hold-at-zero).
+These series exist only when [cross-site redirect](/routing/cross-site-redirect) is enabled with `--site-id`. `hivenet_pending_demand` has a shared-pool series (`pool=""`) for every model the sibling map places on this site with `scale_from_zero: true`, `0` when nothing is held, and a series for a reserved pool while requests are held for it. It has none while the router has no map, so write queries with `or vector(0)`. See [Hold at zero](/routing/hold-at-zero).
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `hivenet_pending_demand` | Gauge | `model` | Distinct requests waiting for the model on this router: held now, or released by a wake and not yet given a slot on an agent. A retry with the same API key and the same client request ID (a UUID in `X-Client-Request-ID` or `X-Request-ID`) counts once |
-| `hivenet_wake_holds_total` | Counter | `model`, `outcome` | Holds that ended: `woken` (released), `expired` (budget ran out), `full` (a hold limit was reached), `gone` (the client left) |
-| `hivenet_wake_hold_seconds` | Histogram | `model` | How long released requests were held; expired and abandoned holds are not observed |
+| `hivenet_pending_demand` | Gauge | `model`, `pool` | Distinct requests waiting for the model in the pool on this router (`pool=""` for the shared replicas, the reservation for dedicated ones): held now, or released by a wake and not yet given a slot on an agent. A retry with the same API key and the same client request ID (a UUID in `X-Client-Request-ID` or `X-Request-ID`) counts once |
+| `hivenet_wake_holds_total` | Counter | `model`, `pool`, `outcome` | Holds that ended: `woken` (released), `expired` (budget ran out), `full` (a hold limit was reached), `gone` (the client left) |
+| `hivenet_wake_hold_seconds` | Histogram | `model`, `pool` | How long released requests were held; expired and abandoned holds are not observed |
+| `hivenet_forward_refused_total` | Counter | `reason` | Requests refused at the [forward slots](/reference/configuration-reference#concurrent-forwards): `ceiling` (`503 no_capacity`: the router was at its ceiling of forwards in flight, `--max-forwards`) or `no_slot` (`429 concurrency_limit_exceeded`: a request above its pool's share found no free slot within `HIVENET_ROUTER_FORWARD_SLOT_WAIT`). Alert when `ceiling` grows: the router needs more memory and a higher ceiling, or the site more routers |
 
-Sum `hivenet_pending_demand` across the routers of a site to get its demand for a model.
+Sum `hivenet_pending_demand` across the routers of a site to get its demand for a model, keeping `pool` when an autoscaler wakes one reservation's replicas.
 
 ## Per-request duration by agent
 

@@ -1213,9 +1213,9 @@ func TestPendingDemandGauge(t *testing.T) {
 // observed in the wake-time histogram.
 func TestWakeHoldMetrics(t *testing.T) {
 	m := metrics.NewRouterMetrics()
-	m.WakeHoldDone("m", "woken", 120*time.Second)
-	m.WakeHoldDone("m", "expired", 300*time.Second)
-	m.WakeHoldDone("m", "full", 0)
+	m.WakeHoldDone("m", "", "woken", 120*time.Second)
+	m.WakeHoldDone("m", "", "expired", 300*time.Second)
+	m.WakeHoldDone("m", "acme", "full", 0)
 	fams, err := m.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -1226,6 +1226,13 @@ func TestWakeHoldMetrics(t *testing.T) {
 		case "hivenet_wake_holds_total":
 			for _, s := range f.GetMetric() {
 				holds += s.GetCounter().GetValue()
+				labels := map[string]string{}
+				for _, l := range s.GetLabel() {
+					labels[l.GetName()] = l.GetValue()
+				}
+				if labels["outcome"] == "full" && labels["pool"] != "acme" {
+					t.Errorf("full hold in pool %q, want acme", labels["pool"])
+				}
 			}
 		case "hivenet_wake_hold_seconds":
 			observed = float64(f.GetMetric()[0].GetHistogram().GetSampleCount())

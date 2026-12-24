@@ -75,8 +75,33 @@ type Config struct {
 	HeartbeatInterval   time.Duration
 
 	// Queue settings
-	QueueSize             int
-	MaxConcurrentForwards int // max goroutines forwarding requests to agents simultaneously
+	QueueSize int
+	// MaxConcurrentForwards limits the forwards in flight above the pools'
+	// own shares (internal/slots): each pool (a model and its reservation)
+	// may always forward what its replicas take at once (max_inflight ×
+	// healthy replicas; no limit when only a token budget bounds it;
+	// DefaultMaxInflightPerReplica × replicas otherwise; one replica's
+	// share for a pool with none healthy). Requests above their pool's
+	// share wait for this limit in arrival order, for at most
+	// ForwardSlotWait. Must be > 0.
+	// Flag: --max-concurrent.
+	MaxConcurrentForwards int
+	// MaxForwards is the ceiling on all forwards in flight, the pools'
+	// shares included: the shares add up, and every request in flight costs
+	// the router memory (about 135 KiB plus its body). At the ceiling a new
+	// request gets 503 no_capacity with Retry-After at once, whatever its
+	// pool, and one pool holds at most half of the ceiling within its
+	// share. 0 removes the ceiling; otherwise at least MaxConcurrentForwards.
+	// Flag: --max-forwards   Env: HIVENET_ROUTER_MAX_FORWARDS
+	MaxForwards int
+	// ForwardSlotWait bounds how long a request above its pool's share
+	// waits for one of the MaxConcurrentForwards slots before it gets 429
+	// concurrency_limit_exceeded with Retry-After: a short wait and a
+	// retry, instead of a queue that lasts until the request timeout. A
+	// request released by a wake is not bound by it (the hold limits bound
+	// those). 0 waits until the request's deadline.
+	// Env: HIVENET_ROUTER_FORWARD_SLOT_WAIT (a Go duration, e.g. "5s").
+	ForwardSlotWait time.Duration
 
 	// Storage
 	DiskDBPath             string        // path for the persistent BadgerDB instance (engineHistory)
@@ -126,7 +151,9 @@ type Config struct {
 	// serves it, is held until the model wakes. Needs SiteID. WakeHoldBudget
 	// is the longest a request is held when its placement has no
 	// hold_budget (5m: a large model can take several minutes to wake).
-	// WakeHoldMax caps the requests held per model, WakeHoldMaxPerKey per
+	// WakeHoldMax caps the requests held per model and pool, shared fairly
+	// among the key owners holding requests for it (n owners → at most
+	// WakeHoldMax/n each, at least 1), WakeHoldMaxPerKey per
 	// API key and model (so one key cannot take a model's whole share), and
 	// WakeHoldMaxTotal across all models (which bounds the memory held
 	// requests use); past any of them a request gets 503 model_waking at
@@ -157,7 +184,7 @@ type Config struct {
 	// request is retried on another agent. A non-200 answer is read up to
 	// 64 KiB only, whatever this value. It bounds each answer, not the
 	// total the router holds: an answer already read and still being sent
-	// to its client is no longer counted by --max-concurrent.
+	// to its client no longer holds a forward slot (--max-forwards).
 	// Default 256 MiB, above a full embeddings batch.
 	// Env: HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES (value in bytes, > 0).
 	MaxAgentResponseBytes int64
@@ -495,6 +522,8 @@ func DefaultConfig() *Config {
 		ReadyMaxSnapshotAge:          10 * time.Minute,
 		QueueSize:                    100,
 		MaxConcurrentForwards:        50,
+		MaxForwards:                  4000,
+		ForwardSlotWait:              5 * time.Second,
 		DiskDBPath:                   "./badger_disk",
 		StorageIsolation:             "inline", // LoadFromEnv (the router binary) switches this to "process"
 		StorageCallTimeout:           3 * time.Second,
@@ -568,6 +597,20 @@ func LoadFromEnv() *Config {
 	if v := os.Getenv("HIVENET_ROUTER_QUEUE_SIZE"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.QueueSize = n
+		}
+	}
+	if v := os.Getenv("HIVENET_ROUTER_FORWARD_SLOT_WAIT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			cfg.ForwardSlotWait = d
+		} else {
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("HIVENET_ROUTER_FORWARD_SLOT_WAIT=%q: must be a duration of 0 or more, such as 5s", v))
+		}
+	}
+	if v := os.Getenv("HIVENET_ROUTER_MAX_FORWARDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.MaxForwards = n
+		} else {
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("HIVENET_ROUTER_MAX_FORWARDS=%q: must be 0 or more", v))
 		}
 	}
 	if v := os.Getenv("HIVENET_ROUTER_DISK_DB_PATH"); v != "" {

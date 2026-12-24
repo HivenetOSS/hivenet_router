@@ -24,9 +24,11 @@ import (
 type fakeDemandFeed struct {
 	snapshot []wake.DemandEntry
 	changes  chan wake.DemandEntry
+	pools    []bool // the pools argument of every subscription
 }
 
-func (f *fakeDemandFeed) SubscribeDemand() ([]wake.DemandEntry, <-chan wake.DemandEntry, func()) {
+func (f *fakeDemandFeed) SubscribeDemand(pools bool) ([]wake.DemandEntry, <-chan wake.DemandEntry, func()) {
+	f.pools = append(f.pools, pools)
 	return f.snapshot, f.changes, func() {}
 }
 
@@ -148,4 +150,33 @@ func TestDemandStream_EndsWhenFeedStopped(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err, "stream did not end")
 	require.Contains(t, string(body), "event: snapshot")
+}
+
+// TestDemandStream_PoolsQuery checks that reserved pools are reported only
+// on request: no parameter and pools=false subscribe to the shared pools,
+// pools=true to every pool, and an invalid value is a 400.
+func TestDemandStream_PoolsQuery(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	closed := make(chan wake.DemandEntry)
+	close(closed) // each stream ends after its snapshot
+	feed := &fakeDemandFeed{changes: closed}
+	h := newDemandHandlers()
+	h.SetDemandFeed(feed)
+	router := gin.New()
+	router.GET("/admin/demand-stream", h.DemandStream)
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	for _, q := range []string{"", "?pools=false", "?pools=true"} {
+		resp, err := http.Get(srv.URL + "/admin/demand-stream" + q)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, q)
+	}
+	require.Equal(t, []bool{false, false, true}, feed.pools)
+
+	resp, err := http.Get(srv.URL + "/admin/demand-stream?pools=yes-please")
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.Len(t, feed.pools, 3, "an invalid value must not subscribe")
 }

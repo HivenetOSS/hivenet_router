@@ -240,6 +240,10 @@ type RouterMetrics struct {
 	// model_waking at once) or gone (the client left).
 	// Labels: model, outcome.
 	wakeHolds *prometheus.CounterVec
+	// forwardRefused counts the requests refused at the forward slots, by
+	// reason: the router was at its ceiling of forwards in flight
+	// (--max-forwards), or no slot freed up within the wait.
+	forwardRefused *prometheus.CounterVec
 
 	// wakeHoldSeconds is how long requests released by a wake were held:
 	// the wake time as clients see it. Expired and abandoned holds are not
@@ -626,20 +630,24 @@ func NewRouterMetrics() *RouterMetrics {
 			},
 			[]string{"reason"},
 		),
+		forwardRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hivenet_forward_refused_total",
+			Help: "Requests refused at the forward slots, by reason: ceiling (503 no_capacity: the router was at its ceiling of forwards in flight, --max-forwards) or no_slot (429 concurrency_limit_exceeded: a request above its pool's share found no free slot within the wait). A ceiling count that grows means this router needs more memory and a higher ceiling, or the site needs more routers.",
+		}, []string{"reason"}),
 		wakeHolds: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "hivenet_wake_holds_total",
-				Help: "Requests held while a model scaled to zero wakes, by outcome (woken, expired, full, gone).",
+				Help: "Requests held while a model scaled to zero wakes, by pool (\"\" for the shared one, the reservation for a reserved one) and outcome (woken, expired, full, gone).",
 			},
-			[]string{"model", "outcome"},
+			[]string{"model", "pool", "outcome"},
 		),
 		wakeHoldSeconds: prometheus.NewHistogramVec(
 			prometheus.HistogramOpts{
 				Name:    "hivenet_wake_hold_seconds",
-				Help:    "How long requests released by a model waking were held, in seconds.",
+				Help:    "How long requests released by a model waking were held, in seconds, by pool.",
 				Buckets: []float64{1, 5, 10, 30, 60, 120, 180, 240, 300, 450, 600, 900},
 			},
-			[]string{"model"},
+			[]string{"model", "pool"},
 		),
 		admissionOccupancyTokens: prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -1116,6 +1124,7 @@ func NewRouterMetrics() *RouterMetrics {
 		m.routingStrategies,
 		m.redirectRejections,
 		m.wakeHolds,
+		m.forwardRefused,
 		m.wakeHoldSeconds,
 		m.admissionOccupancyTokens,
 		m.admissionBudgetTokens,
@@ -1488,29 +1497,42 @@ func (m *RouterMetrics) RegisterSiblingMap(version, hintsExpired func() float64)
 	)
 }
 
-// WakeHoldDone records the end of a hold (see internal/wake): the outcome
-// and, for a request released by a wake, how long it was held.
-func (m *RouterMetrics) WakeHoldDone(model, outcome string, held time.Duration) {
-	m.wakeHolds.With(prometheus.Labels{"model": model, "outcome": outcome}).Inc()
+// WakeHoldDone records the end of a hold (see internal/wake) in the model's
+// pool ("" for the shared one): the outcome and, for a request released by
+// a wake, how long it was held.
+func (m *RouterMetrics) WakeHoldDone(model, pool, outcome string, held time.Duration) {
+	m.wakeHolds.With(prometheus.Labels{"model": model, "pool": pool, "outcome": outcome}).Inc()
 	if outcome == "woken" {
-		m.wakeHoldSeconds.With(prometheus.Labels{"model": model}).Observe(held.Seconds())
+		m.wakeHoldSeconds.With(prometheus.Labels{"model": model, "pool": pool}).Observe(held.Seconds())
 	}
 }
 
-// RegisterPendingDemand publishes hivenet_pending_demand{model}: how many
-// distinct requests are held for each model while it wakes. demand is read
-// at every scrape. It must return every model that may be held here, with 0
-// when none is held, so an autoscaler's query always finds a series; a model
-// that is no longer listed simply disappears, so no series is left behind.
-// Call once, only when holding is enabled.
+// ForwardRefused counts a request refused at the forward slots
+// (hivenet_forward_refused_total): reason is "ceiling" or "no_slot".
+func (m *RouterMetrics) ForwardRefused(reason string) {
+	if m == nil {
+		return
+	}
+	m.forwardRefused.WithLabelValues(reason).Inc()
+}
+
+// RegisterPendingDemand publishes hivenet_pending_demand{model, pool}:
+// how many distinct requests are held for each model and pool while it
+// wakes. demand is read at every scrape and is keyed by pool key
+// (domain.PoolKey); pool is "" for the shared pool and the reservation for
+// a reserved one. It must return
+// every model that may be held here, with 0 when none is held, so an
+// autoscaler's query always finds a series; a pool that is no longer listed
+// simply disappears, so no series is left behind. Call once, only when
+// holding is enabled.
 func (m *RouterMetrics) RegisterPendingDemand(demand func() map[string]int) {
 	m.registry.MustRegister(&pendingDemandCollector{demand: demand})
 }
 
 var pendingDemandDesc = prometheus.NewDesc(
 	"hivenet_pending_demand",
-	"Distinct requests held on this router while the model, scaled to zero here, wakes. 0 for every other model that may be held.",
-	[]string{"model"}, nil,
+	"Distinct requests held on this router while the model, scaled to zero here, wakes, per pool (pool \"\" for the shared one, the reservation for a reserved one). 0 for every other model that may be held.",
+	[]string{"model", "pool"}, nil,
 )
 
 type pendingDemandCollector struct {
@@ -1520,8 +1542,9 @@ type pendingDemandCollector struct {
 func (c *pendingDemandCollector) Describe(ch chan<- *prometheus.Desc) { ch <- pendingDemandDesc }
 
 func (c *pendingDemandCollector) Collect(ch chan<- prometheus.Metric) {
-	for model, n := range c.demand() {
-		ch <- prometheus.MustNewConstMetric(pendingDemandDesc, prometheus.GaugeValue, float64(n), model)
+	for key, n := range c.demand() {
+		model, pool := domain.SplitPoolKey(key)
+		ch <- prometheus.MustNewConstMetric(pendingDemandDesc, prometheus.GaugeValue, float64(n), model, pool)
 	}
 }
 

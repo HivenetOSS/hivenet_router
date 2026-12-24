@@ -5,10 +5,13 @@ package wake_test
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"hivenet_router/internal/domain"
 	"hivenet_router/internal/wake"
 )
 
@@ -50,7 +53,7 @@ func startFeed(t *testing.T, src *demandSource) *wake.Feed {
 	go f.Run(ctx)
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		snap, _, unsub := f.Subscribe()
+		snap, _, unsub := f.SubscribePools() // every pool, so it counts them all
 		unsub()
 		if len(snap) == len(src.read()) {
 			return f
@@ -311,4 +314,129 @@ func TestFeed_NilIsNoop(t *testing.T) {
 	var f *wake.Feed
 	f.Notify()
 	f.MarkRouted("m")
+}
+
+// TestFeed_ReportsThePool checks that SubscribePools keys the demand by
+// pool: a reserved pool's entry carries the model and its pool, the shared
+// pool's omits the pool, and removing one pool sends a removal for that pool
+// only.
+func TestFeed_ReportsThePool(t *testing.T) {
+	src := &demandSource{m: map[string]wake.DemandEntry{}}
+	src.set(domain.PoolKey("m", domain.SharedPool), 1, 0)
+	src.set(domain.PoolKey("m", "acme"), 2, 0)
+	f := startFeed(t, src)
+	snap, changes, unsub := f.SubscribePools()
+	defer unsub()
+	if len(snap) != 2 {
+		t.Fatalf("snapshot %+v, want two entries", snap)
+	}
+	if snap[0].Model != "m" || snap[0].Pool != "" || snap[0].Pending != 1 {
+		t.Errorf("first entry %+v, want the shared pool of m with 1 pending", snap[0])
+	}
+	if snap[1].Model != "m" || snap[1].Pool != "acme" || snap[1].Pending != 2 {
+		t.Errorf("second entry %+v, want acme's pool of m with 2 pending", snap[1])
+	}
+	b, _ := json.Marshal(snap)
+	if !strings.Contains(string(b), `"pool":"acme"`) || strings.Count(string(b), `"pool"`) != 1 {
+		t.Errorf("JSON %s: want the pool field on acme's entry only", b)
+	}
+
+	src.drop(domain.PoolKey("m", "acme"))
+	f.Notify()
+	select {
+	case e := <-changes:
+		if !e.Removed || e.Model != "m" || e.Pool != "acme" {
+			t.Fatalf("event %+v, want the removal of acme's pool", e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no removal event")
+	}
+}
+
+// TestFeed_SubscribeSeesTheSharedPoolOnly checks the default subscription,
+// the one a consumer written before pools uses: it never sees a reserved
+// pool, neither in the snapshot nor in the changes, so a reserved pool's
+// demand never overwrites or removes the model's shared entry.
+func TestFeed_SubscribeSeesTheSharedPoolOnly(t *testing.T) {
+	src := &demandSource{m: map[string]wake.DemandEntry{}}
+	src.set("m", 0, 0)
+	src.set(domain.PoolKey("m", "acme"), 2, 0)
+	f := startFeed(t, src)
+	snap, changes, unsub := f.Subscribe()
+	defer unsub()
+	if len(snap) != 1 || snap[0].Model != "m" || snap[0].Pool != "" || snap[0].Pending != 0 {
+		t.Fatalf("snapshot %+v, want only m's shared pool", snap)
+	}
+	// acme's demand changes, then goes away: nothing reaches this subscriber.
+	src.set(domain.PoolKey("m", "acme"), 3, 0)
+	f.Notify()
+	src.drop(domain.PoolKey("m", "acme"))
+	f.Notify()
+	// A shared change still does.
+	src.set("m", 1, 0)
+	f.Notify()
+	select {
+	case e := <-changes:
+		if e.Model != "m" || e.Pool != "" || e.Pending != 1 || e.Removed {
+			t.Fatalf("event %+v, want m's shared pool with 1 pending", e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no shared event")
+	}
+}
+
+// TestFeed_ForgetsOldRoutedTimes checks that the last routed time of a pool
+// the feed no longer reports is dropped after a while, and kept before.
+func TestFeed_ForgetsOldRoutedTimes(t *testing.T) {
+	src := &demandSource{m: map[string]wake.DemandEntry{}}
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	f := wake.NewFeed(src.read, time.Hour)
+	f.SetClock(clock)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go f.Run(ctx)
+
+	acme := domain.PoolKey("m", "acme")
+	beta := domain.PoolKey("m", "beta")
+	src.set("m", 0, 1) // the shared pool is reported all along
+	f.MarkRouted("m")
+	f.MarkRouted(acme)
+	f.MarkRouted(beta)
+	routedAt := clock()
+	advance(5 * time.Minute)
+	f.MarkRouted(beta) // beta keeps serving; acme stops
+	advance(6 * time.Minute)
+	f.Notify() // a publish forgets acme's time (11 min old), not beta's (6) nor m's (reported)
+
+	_, changes, unsub := f.SubscribePools()
+	defer unsub()
+	time.Sleep(50 * time.Millisecond) // let the publish run
+	src.set(acme, 1, 0)
+	src.set(beta, 1, 0)
+	f.Notify()
+	got := map[string]wake.DemandEntry{}
+	for got["acme"].Model == "" || got["beta"].Model == "" {
+		select {
+		case e := <-changes:
+			got[e.Pool] = e
+		case <-time.After(time.Second):
+			t.Fatalf("events %+v, want acme and beta", got)
+		}
+	}
+	if !got["acme"].LastRouted.IsZero() {
+		t.Errorf("acme last_routed %v, want forgotten", got["acme"].LastRouted)
+	}
+	snap, _, unsubSnap := f.SubscribePools()
+	unsubSnap()
+	for _, e := range snap {
+		if e.Pool == "" && !e.LastRouted.Equal(routedAt) {
+			t.Errorf("shared m last_routed %v, want %v: a reported pool is never forgotten", e.LastRouted, routedAt)
+		}
+	}
+	if want := routedAt.Add(5 * time.Minute); !got["beta"].LastRouted.Equal(want) {
+		t.Errorf("beta last_routed %v, want %v", got["beta"].LastRouted, want)
+	}
 }

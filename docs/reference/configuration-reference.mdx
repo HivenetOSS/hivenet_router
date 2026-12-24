@@ -389,10 +389,11 @@ The additional room covers reconnect overlap during restarts and fleet rollouts.
 | `--queue-size` | `HIVENET_ROUTER_QUEUE_SIZE` | `100` | Capacity of the router’s global pending-request channel |
 | `--queue-depth` | `HIVENET_ROUTER_QUEUE_DEPTH` | `30` | Requests per model that wait for a capacity slot (agents with a declared capacity), and, unless `--admission-queue-depth` is set, for room in the occupancy budget; `0` disables the queue |
 | `--admission-queue-depth` | `HIVENET_ROUTER_ADMISSION_QUEUE_DEPTH` | `-1` | Requests per model that wait for room in the occupancy budget, up to half the request timeout; `0` disables this queue, `-1` uses `--queue-depth`. Requests released by a [model waking from zero](/routing/hold-at-zero#after-the-wake) wait for room until their hold budget ends, beyond this bound |
-| `--max-concurrent` | — | `50` | Maximum simultaneous router-to-agent request forwards |
+| `--max-concurrent` | — | `50` | Router-to-agent forwards in flight above the pools' own shares: each pool may always forward its share at once, and a request above its pool's share waits for this limit, for at most `HIVENET_ROUTER_FORWARD_SLOT_WAIT` (default `5s`), then gets `429`. See [Concurrent forwards](#concurrent-forwards). Must be greater than `0` |
+| `--max-forwards` | `HIVENET_ROUTER_MAX_FORWARDS` | `4000` | Ceiling on all router-to-agent forwards in flight, the pools' shares included. At the ceiling a new request gets `503 no_capacity` with `Retry-After: 1` at once, whatever its pool. Size it to the router's memory. `0` removes the ceiling; otherwise at least `--max-concurrent`. See [Concurrent forwards](#concurrent-forwards) |
 | `--request-timeout` | `HIVENET_ROUTER_REQUEST_TIMEOUT` | `10m` | Deadline for the complete router-side request operation, including the wait for room in the occupancy budget. The router sends the agent the time left, and the agent stops the backend call when it runs out, so the engine does not keep generating a response the router has already answered with `504` |
 | — | `HIVENET_ROUTER_MAX_REQUEST_BYTES` | `10485760` | Maximum request body size for `/v1/*` endpoints in bytes; `0` disables the limit |
-| — | `HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES` | `268435456` | Maximum body of one non-streaming agent answer, which the router reads whole before it answers. The default fits a full embeddings batch (2,048 inputs of 4,096 dimensions). An embeddings or reranking answer above it gets `502 backend_error`, is not retried (its size follows from the request) and its input tokens count against the daily token budget, since the backend computed it. A chat answer above it is treated as an agent failure: the request is retried on another agent and not charged. Streamed answers are not affected. This bounds each answer, not the total the router holds: this value times `--max-concurrent` covers only the answers being read from agents. An answer already read and still being sent to its client is no longer counted by `--max-concurrent`, so slow clients add to it, and a chat answer takes more memory than its body, since the router keeps both its bytes and its parsed content. Lower this value when the router's memory is tight |
+| — | `HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES` | `268435456` | Maximum body of one non-streaming agent answer, which the router reads whole before it answers. The default fits a full embeddings batch (2,048 inputs of 4,096 dimensions). An embeddings or reranking answer above it gets `502 backend_error`, is not retried (its size follows from the request) and its input tokens count against the daily token budget, since the backend computed it. A chat answer above it is treated as an agent failure: the request is retried on another agent and not charged. Streamed answers are not affected. This bounds each answer, not the total the router holds: this value times `--max-forwards` covers only the answers being read from agents. An answer already read and still being sent to its client no longer holds a forward slot, so slow clients add to it, and a chat answer takes more memory than its body, since the router keeps both its bytes and its parsed content. Lower this value when the router's memory is tight |
 
 ### Built-in policy
 
@@ -460,7 +461,26 @@ disables the queue. Every request that does not fit then waits only `HIVENET_ROU
 
 ### Concurrent forwards
 
-`--max-concurrent` limits requests actively being forwarded to agents.
+A request holds a forward slot from the moment it leaves the request channel until its answer starts (the first byte of a stream, the whole body otherwise), including the time it waits for a free slot on one of its pool's agents.
+
+Each pool, a model's shared replicas or the replicas of one [reservation](/routing/dedicated-replicas), has a share of the forward slots, from what bounds it at the [admission gate](/routing/admission-control#b2-pool-occupancy):
+
+| The model's policy | The pool's share |
+| --- | --- |
+| Sets `max_inflight` | `max_inflight` × the pool's healthy replicas |
+| Sets no `max_inflight`, but a token budget bounds the pool (`admit_budget_tokens`, or the KV-cache size the engines report) | For the requests that go through that budget: no limit here, the budget decides how many run. For the others (endpoints the budget does not cover, such as embeddings, rerank and `count_tokens`): the default below, counted apart |
+| Neither | `HIVENET_ROUTER_DEFAULT_MAX_INFLIGHT_PER_REPLICA` (default `8`) × the pool's healthy replicas; `0` gives no share |
+| Any, with no healthy replica in the pool | What one replica would give: `max_inflight`, else the default above. Never without limit |
+
+A request within its pool's share is forwarded at once, whatever the other pools use. `--max-concurrent` limits only the slots taken above the shares: a request above its pool's share takes a slot while fewer than `--max-concurrent` such slots are in use, and waits otherwise, in the order the router took the requests in. It waits a short time only: `HIVENET_ROUTER_FORWARD_SLOT_WAIT` (default `5s`). If no slot frees up in that time it gets [`429 concurrency_limit_exceeded`](/reference/error-codes#concurrency_limit_exceeded) with `Retry-After: 1`, so the client retries instead of waiting for the request timeout, and the queue stays short. A request released by a [wake](/routing/hold-at-zero) keeps its place until its own deadline. With the wait set to `0`, every request waits until its deadline (`504 request_timeout`). A request whose deadline has passed, or whose client has left, is never given a slot. Slots used within a share never count against the limit.
+
+So one client whose replicas are slow, or who sends more than its replicas take, never holds the slots another client needs: the other client stays within its own share. A pool with no healthy replica keeps the share of one replica: its requests are about to fail, or go to the client's own provider, and they are answered at once, or sent to the provider at once, whatever the other pools use.
+
+**The ceiling.** The shares add up: with 100 pools of 64 the router may forward 6,400 requests at once, and every request in flight costs it memory. `--max-forwards` (default `4000`) is a ceiling on all forwards in flight, within a share or not. It protects the router process:
+
+- At the ceiling a new request gets [`503 no_capacity`](/reference/error-codes#no_capacity) with `Retry-After: 1` at once, whatever its pool. Nothing waits for it, so the memory does not grow further, and behind a load balancer the retry may reach another router. `hivenet_forward_refused_total{reason="ceiling"}` counts these refusals: a value that grows means the router needs more memory and a higher ceiling, or the site needs more routers.
+- One pool holds at most half of the ceiling within its share, however large the share is (a pool bounded only by a token budget has no limit of its own), so one pool cannot bring the router to the ceiling alone. A client with several such pools can: give those models a `max_inflight`.
+- Sizing: measured with 2 KB prompts, a router at rest uses about 50 MiB and each request in flight about 105 KiB (non-streaming) to 135 KiB (streaming), so 4,000 in flight take about 0.6 GiB. The request body comes on top (up to `HIVENET_ROUTER_MAX_REQUEST_BYTES` each), and so do answers still being sent to slow clients.
 
 It is separate from:
 
@@ -629,7 +649,7 @@ These settings apply when `--site-id` is set, to models that the sibling map pla
 | Flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
 | `--wake-hold-budget` | `HIVENET_ROUTER_WAKE_HOLD_BUDGET` | `5m` | Longest a request is held while its model wakes, when the placement has no `hold_budget` |
-| `--wake-hold-max` | `HIVENET_ROUTER_WAKE_HOLD_MAX` | `100` | Most requests held per model |
+| `--wake-hold-max` | `HIVENET_ROUTER_WAKE_HOLD_MAX` | `100` | Most requests held per model and pool, shared fairly among the owners holding requests for it |
 | `--wake-hold-max-per-key` | `HIVENET_ROUTER_WAKE_HOLD_MAX_PER_KEY` | `20` | Most requests held per API key and model |
 | `--wake-hold-max-total` | `HIVENET_ROUTER_WAKE_HOLD_MAX_TOTAL` | `1000` | Most requests held across all models; bounds the memory held request bodies use |
 | `--wake-keepalive` | `HIVENET_ROUTER_WAKE_KEEPALIVE` | `15s` | Delay before, and interval between, the keepalive bytes a held request receives; `0` disables them |
@@ -708,6 +728,7 @@ These settings do not have equivalent router command-line flags.
 | `HIVENET_ROUTER_ADMIT_FRACTION` | `0.90` | Fraction of the occupancy budget (`admit_budget_tokens`, or the engines' reported KV capacity when unset) available for admission; valid range `(0, 1]` |
 | `HIVENET_ROUTER_ADMIT_PARK_TIMEOUT` | `250ms` | Maximum time an over-budget request outside the `--queue-depth` wait queue waits for occupancy to free; `0` rejects it immediately |
 | `HIVENET_ROUTER_ADMIT_FROM_ENGINE_KV` | `true` | When a policy sets no `admit_budget_tokens`, take the occupancy budget from the KV-cache size the engines report (vLLM, SGLang); `false` applies the budget only when the policy sets it |
+| `HIVENET_ROUTER_FORWARD_SLOT_WAIT` | `5s` | How long a request above its pool's share waits for one of the `--max-concurrent` forward slots before it gets `429 concurrency_limit_exceeded` with `Retry-After: 1`. `0` waits until the request's deadline. See [Concurrent forwards](#concurrent-forwards) |
 | `HIVENET_ROUTER_DEFAULT_MAX_INFLIGHT_PER_REPLICA` | `8` | Requests in flight per healthy replica for a model with no occupancy bound (no `admit_budget_tokens`, no `max_inflight`, no engine KV-cache size) served by agents; a model served only by a provider is not limited. `0` disables it |
 | `HIVENET_ROUTER_RPM_BURST_SECONDS` | `0` | RPM bucket burst window in seconds; `0` keeps a full minute of burst capacity, valid range `[0, 60)` |
 | `HIVENET_ROUTER_ALLOW_INSECURE_ADMIN` | `false` | Set to `true` to permit unauthenticated `/admin/*` endpoints when administrator mode is `none`; development and testing only |
@@ -885,6 +906,7 @@ The complete current router flag set is:
 | `--cache-salt-secret-file` | `HIVENET_ROUTER_CACHE_SALT_SECRET` | Empty (required with `--cache-salt`) |
 | `--universal-flush-interval` | — | `30s` |
 | `--max-concurrent` | — | `50` |
+| `--max-forwards` | `HIVENET_ROUTER_MAX_FORWARDS` | `4000` |
 | `--policy-file` | `HIVENET_ROUTER_POLICY_FILE` | Empty |
 | `--policy-model-dir` | `HIVENET_ROUTER_POLICY_MODEL_DIR` | Empty |
 | `--semantic-decision-log` | `HIVENET_ROUTER_SEMANTIC_DECISION_LOG` | Empty |

@@ -37,6 +37,7 @@ import (
 	"hivenet_router/internal/prefixindex"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/semantic"
+	"hivenet_router/internal/slots"
 	"hivenet_router/internal/storage"
 	"hivenet_router/internal/tokenizer"
 	"hivenet_router/internal/transport/grpc"
@@ -475,6 +476,12 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := validateReadiness(cfg, keyRegistry); err != nil {
 		return nil, err
 	}
+	if cfg.MaxConcurrentForwards <= 0 {
+		return nil, fmt.Errorf("--max-concurrent must be > 0, got %d", cfg.MaxConcurrentForwards)
+	}
+	if cfg.MaxForwards < 0 || (cfg.MaxForwards != 0 && cfg.MaxForwards < cfg.MaxConcurrentForwards) {
+		return nil, fmt.Errorf("--max-forwards must be 0 (no ceiling) or at least --max-concurrent (%d), got %d", cfg.MaxConcurrentForwards, cfg.MaxForwards)
+	}
 	applyKeyVersioning(cfg, keyRegistry) // before the key store is loaded
 	salter, err := newCacheSalter(cfg)
 	if err != nil {
@@ -886,9 +893,12 @@ func (r *Router) Start() (err error) {
 	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
 		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes),
-		WithOnAgentRouted(func(model string) {
+		WithForwardShare(r.forwardShare),
+		WithForwardCeiling(r.cfg.MaxForwards),
+		WithForwardSlotWait(r.cfg.ForwardSlotWait),
+		WithOnAgentRouted(func(poolKey string) {
 			if r.demandFeed != nil {
-				r.demandFeed.MarkRouted(model)
+				r.demandFeed.MarkRouted(poolKey)
 			}
 		}),
 		WithPrefixKeys(prefixKeys(r.cfg, r.salter)),
@@ -1633,30 +1643,45 @@ const demandFeedInterval = time.Second
 
 // newWakeHolder returns the holder for requests to models scaled to zero
 // here and the feed of its demand, or nils when cross-site redirect is
-// disabled. Both publish the pending demand of every model the sibling map
-// lets this site hold, 0 when none of its requests is held.
+// disabled. Holds are per pool (domain.PoolKey): a request for a reserved
+// pool waits for that pool's agents, and the shared pool's for the shared
+// ones. Both publish the pending demand of every pool with requests held, and
+// of the shared pool of every model the sibling map lets this site hold, 0
+// when none of its requests is held.
 func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentRegistry, m *metrics.RouterMetrics) (*wake.Holder, *wake.Feed) {
 	if rd == nil {
 		return nil, nil
 	}
 	limits := wake.Limits{PerModel: cfg.WakeHoldMax, PerCaller: cfg.WakeHoldMaxPerKey, Total: cfg.WakeHoldMaxTotal}
-	// Only requests for the shared pool are held (dedicated replicas never
-	// scale to zero), so only shared agents release them: a reserved agent
-	// up for the model must not count as the shared pool waking.
-	sharedHealthy := func(model string) int { return agents.CountHealthyInPool(model, domain.SharedPool) }
-	holder := wake.NewHolder(limits, sharedHealthy, func(model string, outcome wake.Outcome, held time.Duration) {
-		m.WakeHoldDone(model, string(outcome), held)
+	// Only the pool's own agents release its requests: a reserved agent up
+	// for the model must not count as the shared pool waking, nor another
+	// owner's reserved agent as this owner's.
+	poolHealthy := func(poolKey string) int {
+		model, pool := domain.SplitPoolKey(poolKey)
+		return agents.CountHealthyInPool(model, pool)
+	}
+	holder := wake.NewHolder(limits, poolHealthy, func(poolKey string, outcome wake.Outcome, held time.Duration) {
+		model, pool := domain.SplitPoolKey(poolKey)
+		m.WakeHoldDone(model, pool, string(outcome), held)
+		name := model
+		if pool != domain.SharedPool {
+			name = model + " (reserved for " + pool + ")"
+		}
 		switch outcome {
 		case wake.Woken:
-			log.Debugf("hold at zero: released a request for %s after %v", model, held.Round(time.Millisecond))
+			log.Debugf("hold at zero: released a request for %s after %v", name, held.Round(time.Millisecond))
 		case wake.Expired:
-			log.Warnf("hold at zero: %s did not wake within the hold budget; answered 503 model_waking", model)
+			log.Warnf("hold at zero: %s did not wake within the hold budget; answered 503 model_waking", name)
 		case wake.Full:
 			// Debug only: a flood of refusals must not flood the log; the
 			// refusals are counted in hivenet_wake_holds_total{outcome="full"}.
-			log.Debugf("hold at zero: a hold limit is reached for %s; answered 503 model_waking", model)
+			log.Debugf("hold at zero: a hold limit is reached for %s; answered 503 model_waking", name)
 		}
 	})
+	// The map names models, not pools: every wakeable model gets a shared
+	// pool series at 0, and a reserved pool's series appears while requests
+	// are held for it (an autoscaler query keyed by reservation uses
+	// `or vector(0)` for the rest of the time).
 	pending := func() map[string]int {
 		demand := holder.Demand()
 		for _, model := range rd.Map.WakeableModels(rd.Self) {
@@ -1669,8 +1694,8 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 	m.RegisterPendingDemand(pending)
 	feed := wake.NewFeed(func() map[string]wake.DemandEntry {
 		out := make(map[string]wake.DemandEntry)
-		for model, n := range pending() {
-			out[model] = wake.DemandEntry{Pending: n, Active: sharedHealthy(model)}
+		for key, n := range pending() {
+			out[key] = wake.DemandEntry{Pending: n, Active: poolHealthy(key)}
 		}
 		return out
 	}, demandFeedInterval)
@@ -1678,8 +1703,48 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 	return holder, feed
 }
 
+// forwardShare is a pool's share of the forward slots (slots.Share), from
+// what bounds the pool at the admission gate: the model's max_inflight, else
+// its token budget (the policy's admit_budget_tokens or the KV-cache size
+// the pool's engines report) for the requests that went through it, else
+// the router's default per replica. key is a pool key, or slots.Exempt of
+// one for the requests the admission gate did not bound. A pool with no
+// healthy replica keeps the share of one replica: its requests (about to
+// fail, or going to the client's own provider) do not wait behind the other
+// pools.
+func (r *Router) forwardShare(key string) int {
+	poolKey, exempt := slots.SplitExempt(key)
+	model, pool := domain.SplitPoolKey(poolKey)
+	replicas := r.agents.CountHealthyInPool(model, pool)
+	var maxInflight, budget int
+	if r.executor != nil {
+		if pol := r.executor.EffectivePolicy(model); pol != nil {
+			maxInflight, budget = pol.MaxInflight, pol.AdmitBudgetTokens
+		}
+	}
+	kv := 0
+	if replicas > 0 && maxInflight == 0 && budget == 0 {
+		kv = r.EngineKVCapacityForPool(model, pool)
+	}
+	return slots.Share(replicas, maxInflight, budget, kv, r.cfg.DefaultMaxInflightPerReplica, !exempt)
+}
+
+// SetWakePollInterval sets how often held requests recheck their pool's
+// health between wake-ups (see wake.Holder.SetPollInterval). Call it before
+// the first request. For tests: a long interval proves that an agent's
+// registration releases the requests of its own pool. No-op when hold at
+// zero is disabled.
+func (r *Router) SetWakePollInterval(d time.Duration) {
+	if r.wake != nil {
+		r.wake.SetPollInterval(d)
+	}
+}
+
 // SubscribeDemand implements api.DemandFeed.
-func (r *Router) SubscribeDemand() ([]wake.DemandEntry, <-chan wake.DemandEntry, func()) {
+func (r *Router) SubscribeDemand(pools bool) ([]wake.DemandEntry, <-chan wake.DemandEntry, func()) {
+	if pools {
+		return r.demandFeed.SubscribePools()
+	}
 	return r.demandFeed.Subscribe()
 }
 
@@ -2177,8 +2242,8 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	// cannot serve them, so it wakes nothing.
 	if connected {
 		r.executor.BroadcastCapacity(domain.PoolKey(metadata.Model, metadata.ReservedFor))
-		if r.wake != nil && metadata.ReservedFor == domain.SharedPool {
-			r.wake.Wake(metadata.Model) // held requests are the shared pool's only
+		if r.wake != nil {
+			r.wake.Wake(domain.PoolKey(metadata.Model, metadata.ReservedFor)) // only the agent's own pool
 			r.demandFeed.Notify()
 		}
 	}
@@ -2315,8 +2380,8 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 			// are new capacity, and a model held at zero may now be awake.
 			r.agentJoined()
 			r.executor.BroadcastCapacity(domain.PoolKey(model, session.Metadata.ReservedFor))
-			if r.wake != nil && session.Metadata.ReservedFor == domain.SharedPool {
-				r.wake.Wake(model) // held requests are the shared pool's only
+			if r.wake != nil {
+				r.wake.Wake(domain.PoolKey(model, session.Metadata.ReservedFor)) // only the agent's own pool
 				r.demandFeed.Notify()
 			}
 		}
