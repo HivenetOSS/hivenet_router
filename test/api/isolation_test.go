@@ -1038,3 +1038,79 @@ func TestIsolation_HiddenIdentityFiltersBackendHeaders(t *testing.T) {
 		}
 	}
 }
+
+// poolStorage lists replicas of model "chat" for two dedicated customers and
+// the shared pool, each with its own display metadata.
+type poolStorage struct{ testutil.NoopStorage }
+
+func (poolStorage) ListAgents() ([]*domain.AgentRegistration, error) {
+	ag := func(id, pool, region, pretty string, healthy, hide bool) *domain.AgentRegistration {
+		return &domain.AgentRegistration{PeerID: id, Model: "chat", IsHealthy: healthy, Capacity: 1,
+			Metadata: domain.AgentMetadata{Capability: domain.CapabilityLLM, Engine: "vllm", Region: region,
+				ReservedFor: pool, LLMPrettyName: pretty, HideLLM: hide}}
+	}
+	return []*domain.AgentRegistration{
+		ag("p-acme", "acme", "eu-acme", "", false, false),
+		ag("p-beta-1", "beta", "eu-beta", "Set by beta", true, true),
+		ag("p-beta-2", "beta", "eu-beta", "Set by beta", true, true),
+		ag("p-shared", "", "eu-shared", "Shared chat", true, false),
+	}, nil
+}
+
+// TestIsolation_ModelListShowsOwnPoolOnly: a key sees in /v1/models and
+// /v1/models/:model only the replicas it can be routed to (its reservation's,
+// or the shared ones for a key without one): never another tenant's count,
+// health or regions, and never display metadata another tenant's agent set.
+// The admin view still shows every replica.
+func TestIsolation_ModelListShowsOwnPoolOnly(t *testing.T) {
+	healthy := func(string) int { return 1 }
+	lim := &fakeLimiter{}
+	h := api.NewHandlers(poolStorage{}, nil, make(chan *domain.PendingRequest, 1), time.Second,
+		nil, nil, lim, nil, nil, nil, nil, nil, nil, healthy, nil, nil, nil, nil, nil, nil, nil)
+	apiProv, err := auth.NewStaticKeyProvider([]auth.APIKeyEntry{
+		{KeyHash: sha256Hex(isoKeyA), Reservation: "acme", Metadata: auth.KeyMetadata{Name: "a", Owner: "acme"}},
+		{KeyHash: sha256Hex(isoKeyB), Metadata: auth.KeyMetadata{Name: "s", Owner: "serverless-1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminProv, _ := auth.NewStaticAdminKeyProvider([]string{isoAdminKey})
+	s := &isoServer{srv: api.NewServer(h, ":0", apiProv, adminProv, lim, metrics.NewRouterMetrics(), healthy, 1<<20)}
+
+	type detail struct {
+		PrettyName string             `json:"pretty_name"`
+		HideLLM    bool               `json:"hide_llm"`
+		Agents     domain.ModelAgents `json:"agents"`
+	}
+	get := func(path, key string) detail {
+		t.Helper()
+		w := s.do(http.MethodGet, path, nil, bearerOf(key))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status %d %s", path, w.Code, w.Body)
+		}
+		var d detail
+		if err := json.Unmarshal(w.Body.Bytes(), &d); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+
+	acme := get("/v1/models/chat", isoKeyA)
+	if acme.Agents.Total != 1 || acme.Agents.Healthy != 0 || !slices.Equal(acme.Agents.Regions, []string{"eu-acme"}) {
+		t.Errorf("acme sees %+v, want only its one unhealthy replica in eu-acme", acme.Agents)
+	}
+	if acme.PrettyName != "" || acme.HideLLM {
+		t.Errorf("acme sees display metadata of another pool: pretty %q hide %v", acme.PrettyName, acme.HideLLM)
+	}
+	shared := get("/v1/models/chat", isoKeyB)
+	if shared.Agents.Total != 1 || !slices.Equal(shared.Agents.Regions, []string{"eu-shared"}) || shared.PrettyName != "Shared chat" {
+		t.Errorf("serverless key sees %+v (pretty %q), want only the shared replica", shared.Agents, shared.PrettyName)
+	}
+	if w := s.do(http.MethodGet, "/v1/models", nil, bearerOf(isoKeyA)); strings.Contains(w.Body.String(), "beta") || strings.Contains(w.Body.String(), "eu-shared") {
+		t.Errorf("acme's list shows another pool: %s", w.Body)
+	}
+	admin := get("/admin/models/chat", isoAdminKey)
+	if admin.Agents.Total != 4 {
+		t.Errorf("admin sees %d replicas, want all 4", admin.Agents.Total)
+	}
+}

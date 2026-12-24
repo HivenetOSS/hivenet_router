@@ -853,3 +853,48 @@ func TestOversizedRequestAdmittedWhileDegraded(t *testing.T) {
 		t.Fatal("admitted more while the oversized request holds the whole share")
 	}
 }
+
+// Agents that report many routers the store does not list lower a router's
+// share by at most two unknown routers, not one per reported name.
+func TestUnknownRoutersCountedAtMostTwo(t *testing.T) {
+	b, ag := newBackend(t), newAgents()
+	rs := newOccFleet(t, b, ag, 2)
+	for i := 0; i < 50; i++ {
+		ag.set("a0", fmt.Sprintf("peer-fake-%d", i), true)
+	}
+	waitFor(t, 3*time.Second, "the unknown routers to be seen", func() bool { return rs[0].store.UnknownRouters() > 0 })
+	if n := rs[0].store.UnknownRouters(); n != 2 {
+		t.Fatalf("counted %d unknown routers, want 2", n)
+	}
+	const budget, w = 1000, 100
+	got := fill(rs[0], w, budget, 10)
+	if len(got) == 0 || len(got)*w > budget/4+w {
+		t.Fatalf("r0 admitted %d with 50 reported unknown routers: want its share over 2 routers + 2 unknown (about %d)", len(got), budget/4/w)
+	}
+}
+
+// A router that was listed and then loses the store keeps its credits out of
+// the others' reach without any agent report about it: that protection does
+// not depend on the unknown-router count, which only covers a router the
+// store never listed. So dropping a report about a router (one pool reports
+// it, another is silent) cannot make the others admit over the budget.
+func TestCutOffRouterIsCoveredWithoutReports(t *testing.T) {
+	b, ag := newBackend(t), newAgents()
+	rs := newOccFleet(t, b, ag, 2)
+	ag.set("a1", "peer-1", true) // served by r1 only: r0 hears no report about r1
+	const budget, w = 1000, 100
+	held := fill(rs[1], w, budget, 5)
+	if len(held) != 5 {
+		t.Fatalf("r1 admitted %d, want 5", len(held))
+	}
+	time.Sleep(3 * interval)
+	rs[1].proxy.setCut(true) // r1 loses the store and keeps running its 500
+	time.Sleep(settle + 10*interval)
+	if n := rs[0].store.UnknownRouters(); n != 0 {
+		t.Fatalf("r0 counts %d unknown routers; r1 was listed", n)
+	}
+	got := fill(rs[0], w, budget, 10)
+	if site := (len(got) + len(held)) * w; site > budget {
+		t.Fatalf("r0 admitted %d while cut-off r1 runs %d: the site holds %d > budget %d", len(got), len(held), site, budget)
+	}
+}

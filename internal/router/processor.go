@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -82,12 +83,14 @@ const defaultEvictCooldown = 2 * time.Second
 const maxReconnectsPerAgent = 1
 
 type RequestProcessor struct {
-	requestQueue chan *domain.PendingRequest
-	executor     *policy.Executor
-	httpHost     *p2phttp.Host // libp2p HTTP host used to make outbound requests to agents
-	metrics      *metrics.RouterMetrics
-	counters     *metrics.UniversalCounterStore
-	sem          chan struct{} // semaphore that caps concurrent in-flight forwards
+	// maxResponseBytes caps one non-streaming agent answer (WithMaxResponseBytes).
+	maxResponseBytes int64
+	requestQueue     chan *domain.PendingRequest
+	executor         *policy.Executor
+	httpHost         *p2phttp.Host // libp2p HTTP host used to make outbound requests to agents
+	metrics          *metrics.RouterMetrics
+	counters         *metrics.UniversalCounterStore
+	sem              chan struct{} // semaphore that caps concurrent in-flight forwards
 	// providerBaseURLs overrides provider endpoints by name (see
 	// WithProviderBaseURLs); nil = the providers' public APIs.
 	providerBaseURLs map[string]string
@@ -165,6 +168,75 @@ func NewRequestProcessor(
 // Intended for tests.
 func WithPeerCloser(pc PeerCloser) ProcessorOption {
 	return func(p *RequestProcessor) { p.peers = pc }
+}
+
+// WithMaxResponseBytes caps the body of one non-streaming agent answer
+// (config.MaxAgentResponseBytes); 0 keeps the default.
+func WithMaxResponseBytes(n int64) ProcessorOption {
+	return func(p *RequestProcessor) {
+		if n > 0 {
+			p.maxResponseBytes = n
+		}
+	}
+}
+
+// defaultMaxResponseBytes is the cap on one non-streaming agent answer:
+// above a full embeddings batch (2,048 inputs of 4,096 dimensions is 85 to
+// 170 MB of JSON).
+const defaultMaxResponseBytes = 256 << 20
+
+// maxAgentErrorBody is how much of a non-200 agent answer is read: an error
+// envelope is small, and the rest would only be copied around.
+const maxAgentErrorBody = 64 << 10
+
+// errResponseTooLarge reports an agent answer above the cap.
+var errResponseTooLarge = errors.New("agent response too large")
+
+// responseLimit is the cap on one non-streaming agent answer.
+func (p *RequestProcessor) responseLimit() int64 {
+	if p.maxResponseBytes > 0 {
+		return min(p.maxResponseBytes, math.MaxInt64-1)
+	}
+	return defaultMaxResponseBytes
+}
+
+// readAgentBody reads a non-streaming agent answer of the declared length
+// (-1 when unknown), refusing one above the cap (errResponseTooLarge)
+// instead of buffering it. The buffer is sized from the declared length when
+// it is within the cap, so an answer is held once, not in a buffer that
+// doubled past it.
+func (p *RequestProcessor) readAgentBody(r io.Reader, declared int64) ([]byte, error) {
+	limit := p.responseLimit()
+	if declared > limit {
+		return nil, errResponseTooLarge
+	}
+	var buf bytes.Buffer
+	if declared > 0 {
+		buf.Grow(int(declared) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(r, limit+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > limit {
+		return nil, errResponseTooLarge
+	}
+	return buf.Bytes(), nil
+}
+
+// responseTooLargeError is the client error for an embeddings or rerank
+// answer above the cap. It is final: the size of such an answer follows from
+// the request (inputs times dimensions), so another agent would give the
+// same, and the agent is not counted as failed. The backend computed it, so
+// its input tokens count against the daily token budget like any computed
+// answer. A chat answer above the cap is not this: no request asks for one,
+// so it is an agent failure (see forwardToAgent).
+type responseTooLargeError struct{ *domain.RouterError }
+
+func (e *responseTooLargeError) Unwrap() error { return e.RouterError }
+
+func (p *RequestProcessor) tooLargeError() error {
+	return &responseTooLargeError{domain.NewRouterError(domain.ErrCodeBackendError,
+		fmt.Sprintf("Agent response larger than %d bytes", p.responseLimit()), domain.SourceRouter)}
 }
 
 // WithOnAgentRouted sets fn to be called with the model each time a request
@@ -507,6 +579,17 @@ func (p *RequestProcessor) dispatchWithPolicy(pending *domain.PendingRequest) {
 			return
 		}
 
+		// An embeddings or rerank answer above the size cap is final and
+		// counted against the daily token budget (see responseTooLargeError).
+		var tooLarge *responseTooLargeError
+		if errors.As(fwdErr, &tooLarge) {
+			p.counters.RecordSuccess(agent, 0, 0, rttMs)
+			p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
+			p.chargePoolingTokens(pending, pending.EstimatedInputTokens)
+			pending.Error <- tooLarge.RouterError
+			return
+		}
+
 		// Short-circuit on non-retryable client errors (e.g. context_length_exceeded,
 		// invalid_parameter). These are request-level failures — retrying against other
 		// agents would produce the same error and incorrectly penalise healthy agents.
@@ -781,17 +864,25 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		defer resp.Body.Close()
 		forwardSpan.SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
 
-		rawBytes, err := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			// An error envelope is small: no more of the body is read.
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, min(maxAgentErrorBody, p.responseLimit())))
+			if clientGoneOf(pending) {
+				return nil, rttMs, context.Canceled
+			}
+			p.metrics.RequestFailed(region, engine, model, pending.TenantID)
+			return nil, rttMs, domain.DecodeAgentError(resp.StatusCode, body)
+		}
+		rawBytes, err := p.readAgentBody(resp.Body, resp.ContentLength)
 		if err != nil {
 			if clientGoneOf(pending) {
 				return nil, rttMs, context.Canceled
 			}
 			p.metrics.RequestFailed(region, engine, model, pending.TenantID)
+			if errors.Is(err, errResponseTooLarge) {
+				return nil, rttMs, p.tooLargeError()
+			}
 			return nil, rttMs, fmt.Errorf("failed to read agent response: %w", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			p.metrics.RequestFailed(region, engine, model, pending.TenantID)
-			return nil, rttMs, domain.DecodeAgentError(resp.StatusCode, rawBytes)
 		}
 
 		tokens, estimated := poolingTokens(engine, rawBytes, pending)
@@ -874,7 +965,7 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 
 	if resp.StatusCode != http.StatusOK {
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, min(maxAgentErrorBody, p.responseLimit())))
 		// The agent's envelope when it is one the router can trust, else the
 		// body classified as the backend's (DecodeAgentError).
 		return nil, rttMs, domain.DecodeAgentError(resp.StatusCode, body)
@@ -916,12 +1007,19 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 	}
 
 	// Non-streaming: buffer and parse the full response.
-	rawBytes, err := io.ReadAll(resp.Body)
+	// A chat answer above the cap is an agent failure like any answer the
+	// router cannot use: no chat request asks for one (its size is bounded by
+	// max_tokens), so the agent is counted as failed and the request retried
+	// elsewhere, uncharged.
+	rawBytes, err := p.readAgentBody(resp.Body, resp.ContentLength)
 	if err != nil {
 		if clientGoneOf(pending) {
 			return nil, rttMs, context.Canceled
 		}
 		p.metrics.RequestFailed(region, engine, model, pending.TenantID)
+		if errors.Is(err, errResponseTooLarge) {
+			return nil, rttMs, fmt.Errorf("agent response larger than %d bytes", p.responseLimit())
+		}
 		return nil, rttMs, fmt.Errorf("failed to read agent response body: %w", err)
 	}
 	chatResp.RawBytes = rawBytes

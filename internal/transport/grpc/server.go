@@ -8,6 +8,9 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"hivenet_router/internal/auth"
 	"hivenet_router/internal/config"
@@ -86,6 +89,10 @@ func (s *AuthServer) Authenticate(ctx context.Context, req *pb.AuthRequest) (*pb
 
 	// Validate Metadata
 	if err := s.validateMetadata(req.Metadata); err != nil {
+		// Said on the router too: the agent only logs a failed authentication,
+		// and an agent that ran before these limits would otherwise leave
+		// the site without a word here.
+		log.Warnf("gRPC Auth: agent %.80q refused: invalid metadata: %.200v", agentID, err)
 		return &pb.AuthResponse{
 			Success: false,
 			Message: fmt.Sprintf("Invalid metadata: %v", err),
@@ -94,7 +101,7 @@ func (s *AuthServer) Authenticate(ctx context.Context, req *pb.AuthRequest) (*pb
 
 	// Generate Session Token (This token will later be verified over the libp2p connection.)
 	sessionToken := s.sessionManager.CreateSession(agentID, req.Metadata)
-	log.Debugf("Session created: %s... (expires in %v)", sessionToken[:min(len(sessionToken), 6)], s.cfg.SessionTTL)
+	log.Debugf("Session token issued to %.80q (to register within %v; the session then lasts %v)", agentID, auth.PendingSessionTTL, s.cfg.SessionTTL)
 
 	// Return authentication success along with:
 	// - Session token
@@ -153,8 +160,80 @@ func (s *AuthServer) validateMetadata(meta *pb.AgentMetadata) error {
 	if meta.ReservedFor != "" && !domain.ValidReservation(meta.ReservedFor) {
 		return fmt.Errorf("reserved_for %q must be 1-64 letters, digits, '.', '_' or '-'", meta.ReservedFor)
 	}
+	for _, f := range []struct {
+		name string
+		v    string
+		max  int
+	}{
+		{"model", meta.Model, 256}, {"version", meta.Version, 128}, {"engine", meta.Engine, 64},
+		{"region", meta.Region, 128}, {"organization", meta.Organization, 128}, {"machine", meta.Machine, 256},
+		{"capability", meta.Capability, 32}, {"gpu_model", meta.GpuModel, 64},
+	} {
+		if len(f.v) > f.max {
+			return fmt.Errorf("%s is %d bytes, more than %d", f.name, len(f.v), f.max)
+		}
+		if strings.ContainsFunc(f.v, isControl) {
+			return fmt.Errorf("%s contains a control character", f.name)
+		}
+	}
+	// Display-only fields and tags are cleaned, never refused: an agent
+	// that ran with a long or multi-line description before these limits
+	// must still join after the router is upgraded.
+	meta.LlmPrettyName = cleanDisplay(meta.LlmPrettyName, 128)
+	meta.LlmInfo = cleanDisplay(meta.LlmInfo, 1024)
+	// Tags are not display-only: routing policies match on them. An agent
+	// with too many or too long tags still joins, but a tag that is dropped
+	// or changed no longer matches its policy, so say it.
+	dropped, changed := 0, 0
+	if len(meta.Tags) > maxMetadataTags {
+		dropped = len(meta.Tags) - maxMetadataTags
+		meta.Tags = meta.Tags[:maxMetadataTags]
+	}
+	for i, t := range meta.Tags {
+		if c := cleanDisplay(t, maxMetadataTagBytes); c != t {
+			meta.Tags[i] = c
+			changed++
+		}
+	}
+	if dropped > 0 || changed > 0 {
+		log.Warnf("agent metadata (model %q): %d tag(s) dropped (more than %d) and %d cut to %d bytes or cleaned of control characters; a routing policy that matches on one of them no longer matches this agent",
+			meta.Model, dropped, maxMetadataTags, changed, maxMetadataTagBytes)
+	}
 	return nil
 }
+
+// cleanDisplay replaces control characters with a space and cuts s to at
+// most max bytes, on a character boundary.
+func cleanDisplay(s string, max int) string {
+	if strings.ContainsFunc(s, isControl) {
+		s = strings.Map(func(r rune) rune {
+			if isControl(r) {
+				return ' '
+			}
+			return r
+		}, s)
+	}
+	if len(s) > max {
+		s = s[:max]
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
+}
+
+// maxMetadataTags bounds the tags an agent declares, maxMetadataTagBytes
+// the length of each.
+const (
+	maxMetadataTags     = 32
+	maxMetadataTagBytes = 64
+)
+
+// maxAuthRequestBytes bounds one gRPC message (an authentication request
+// with its metadata); a real one is well under a kilobyte.
+const maxAuthRequestBytes = 64 << 10
+
+func isControl(r rune) bool { return unicode.IsControl(r) }
 
 // StartServer starts the gRPC server with TLS enabled.
 // The TLS certificate is derived from the JWT secret via DeriveGRPCCredentials,
@@ -173,6 +252,7 @@ func StartServer(port string, authServer *AuthServer, tlsCert tls.Certificate) e
 	}
 	grpcServer := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsCfg)),
+		grpc.MaxRecvMsgSize(maxAuthRequestBytes),
 		grpc.UnaryInterceptor(recoverUnary),
 	)
 	pb.RegisterAuthServiceServer(grpcServer, authServer)

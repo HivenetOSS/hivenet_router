@@ -4,98 +4,214 @@
 package auth
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
-	"encoding/hex"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"hivenet_router/internal/domain"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	"google.golang.org/protobuf/proto"
+
 	pb "hivenet_router/proto"
 )
 
-// SessionManager manages in-memory sessions for authenticated agents.
-// Provides creation, validation, expiration, and cleanup of sessions.
+// SessionManager issues session tokens to authenticated agents and keeps the
+// sessions of the agents that registered.
+//
+// It keeps nothing for an agent that authenticated and has not registered
+// yet: the token it issues carries the agent's ID and metadata, signed with
+// a key only this process has, and the session is created when the agent
+// registers with it (LinkPeerID), over a libp2p connection that proves who
+// the agent is. So authenticating again and again costs the router no memory,
+// and there is no table of waiting sessions to bound: a bound would have to
+// drop someone or refuse someone, and with one shared secret any agent can
+// make that someone another agent.
 type SessionManager struct {
-	sessions map[string]*domain.Session // Map of sessionToken -> Session
-	mu       sync.RWMutex               // Protects concurrent access to sessions
-	ttl      time.Duration              // Default time-to-live for each session
+	sessions map[string]*domain.Session // session token -> session of a registered agent
+	// revoked holds the hash of each deleted session's token until the token
+	// could no longer be used to register anyway, so a deleted session stays
+	// deleted. Only the deletion of a registered session adds to it.
+	revoked map[[sha256.Size]byte]time.Time
+	mu      sync.RWMutex  // Protects concurrent access to sessions and revoked
+	ttl     time.Duration // Default time-to-live for each session
+	key     [32]byte      // signs the tokens this manager issues
 }
+
+// PendingSessionTTL is how long an issued token can be used to register (or
+// the session TTL, when that is shorter). An agent registers right after it
+// authenticates.
+const PendingSessionTTL = 2 * time.Minute
+
+// tokenPrefix marks a token of this format; maxTokenLen bounds what is
+// checked: a real token is well under it (the metadata is validated and
+// bounded before a token is issued).
+const (
+	tokenPrefix = "s1."
+	maxTokenLen = 32 << 10
+)
 
 // NewSessionManager creates a new session manager with a TTL for sessions.
 func NewSessionManager(ttl time.Duration) *SessionManager {
-	return &SessionManager{
-		sessions: make(map[string]*domain.Session),
-		ttl:      ttl,
+	m := &SessionManager{sessions: make(map[string]*domain.Session), revoked: make(map[[sha256.Size]byte]time.Time), ttl: ttl}
+	if _, err := rand.Read(m.key[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand unavailable: %v", err))
 	}
+	return m
 }
 
-// CreateSession generates a new session for the given agent and metadata.
-// Returns the session token string which will be used for authentication.
+// CreateSession issues the session token of an authenticated agent: the
+// agent's ID, its metadata and an expiry (PendingSessionTTL), signed. The
+// manager stores nothing until the agent registers with it (LinkPeerID).
+// Fields the schema does not know are not kept.
 func (m *SessionManager) CreateSession(agentID string, metadata *pb.AgentMetadata) string {
-
-	// Generate a random, 32-byte session token
-	token := generateSessionToken()
-
-	// Store the session in-memory
-	m.mu.Lock()
-	m.sessions[token] = domain.NewSession(agentID, metadata, m.ttl)
-	m.mu.Unlock()
-
-	return token
+	if metadata == nil {
+		metadata = &pb.AgentMetadata{}
+	}
+	clean := proto.Clone(metadata).(*pb.AgentMetadata)
+	clean.ProtoReflect().SetUnknown(nil)
+	meta, err := proto.MarshalOptions{Deterministic: true}.Marshal(clean)
+	if err != nil { // a message of plain fields always marshals
+		panic(fmt.Sprintf("auth: marshal agent metadata: %v", err))
+	}
+	// expiry | nonce | len(agentID) | agentID | metadata
+	payload := make([]byte, 0, 8+8+2+len(agentID)+len(meta))
+	payload = binary.BigEndian.AppendUint64(payload, uint64(time.Now().Add(m.pendingTTL()).UnixNano()))
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand unavailable: %v", err))
+	}
+	payload = append(payload, nonce[:]...)
+	payload = binary.BigEndian.AppendUint16(payload, uint16(min(len(agentID), 1<<16-1)))
+	payload = append(payload, agentID[:min(len(agentID), 1<<16-1)]...)
+	payload = append(payload, meta...)
+	enc := base64.RawURLEncoding
+	return tokenPrefix + enc.EncodeToString(payload) + "." + enc.EncodeToString(m.sign(payload))
 }
 
-// ValidateSession checks whether a session token is valid and not expired.
-// If expired, the session is deleted. Returns the session object if valid.
-// The entire check-and-delete runs under a single write lock to prevent a
-// TOCTOU race where CleanupExpired could delete the session between the
-// existence check and the expiry-triggered delete.
+// pendingTTL is how long an issued token can be used to register.
+func (m *SessionManager) pendingTTL() time.Duration { return min(PendingSessionTTL, m.ttl) }
+
+func (m *SessionManager) sign(payload []byte) []byte {
+	h := hmac.New(sha256.New, m.key[:])
+	h.Write(payload)
+	return h.Sum(nil)
+}
+
+// issued checks a token this manager issued and that can still be used to
+// register, and returns the session it describes (not stored, no peer).
+func (m *SessionManager) issued(token string) (*domain.Session, bool) {
+	if len(token) > maxTokenLen || !strings.HasPrefix(token, tokenPrefix) {
+		return nil, false
+	}
+	body, sig, ok := strings.Cut(token[len(tokenPrefix):], ".")
+	if !ok {
+		return nil, false
+	}
+	enc := base64.RawURLEncoding
+	payload, err := enc.DecodeString(body)
+	if err != nil {
+		return nil, false
+	}
+	mac, err := enc.DecodeString(sig)
+	if err != nil || !hmac.Equal(mac, m.sign(payload)) {
+		return nil, false
+	}
+	if len(payload) < 18 {
+		return nil, false
+	}
+	expires := time.Unix(0, int64(binary.BigEndian.Uint64(payload[:8])))
+	if time.Now().After(expires) {
+		return nil, false
+	}
+	n := int(binary.BigEndian.Uint16(payload[16:18]))
+	if len(payload) < 18+n {
+		return nil, false
+	}
+	metadata := &pb.AgentMetadata{}
+	if err := proto.Unmarshal(payload[18+n:], metadata); err != nil {
+		return nil, false
+	}
+	return &domain.Session{
+		AgentID:   string(payload[18 : 18+n]),
+		Metadata:  metadata,
+		CreatedAt: expires.Add(-m.pendingTTL()),
+		ExpiresAt: expires,
+	}, true
+}
+
+// ValidateSession checks whether a session token is valid and not expired:
+// the session of a registered agent, or a token this manager issued that can
+// still be used to register (its session then has no PeerID, and is not
+// stored). An expired session is deleted. The check-and-delete of a stored
+// session runs under one write lock, so CleanupExpired cannot delete it in
+// between.
 func (m *SessionManager) ValidateSession(token string) (*domain.Session, bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	session, exists := m.sessions[token]
-	if !exists {
+	if exists {
+		if session.IsExpired() {
+			delete(m.sessions, token)
+			m.mu.Unlock()
+			return nil, false
+		}
+		m.mu.Unlock()
+		return session, true
+	}
+	_, revoked := m.revoked[sha256.Sum256([]byte(token))]
+	m.mu.Unlock()
+	if revoked {
 		return nil, false
 	}
-	if session.IsExpired() {
-		delete(m.sessions, token)
-		return nil, false
-	}
-	return session, true
+	return m.issued(token)
 }
 
-// LinkPeerID binds a libp2p peer ID to an existing session.
+// LinkPeerID creates the session of an issued token for the libp2p peer that
+// registers with it, or confirms that an existing session is that peer's.
 // Called from handleAgentRegister with the authenticated libp2p peer of the
-// registration request. After this call, ValidateSession returns a session with
-// a non-zero PeerID, enabling O(1) agent lookup in the hot heartbeat and
+// registration request. After this call, ValidateSession returns a session
+// with a non-zero PeerID, enabling O(1) agent lookup in the hot heartbeat and
 // routing-signal handlers without scanning the entire agent registry.
-// Returns false if the token is unknown, already expired, or already bound to a
-// different peer.
+// Returns false if the token is unknown or expired, or its session is bound
+// to a different peer.
 func (m *SessionManager) LinkPeerID(token string, id peer.ID) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	session, exists := m.sessions[token]
-	if !exists || session.IsExpired() {
+	if session, exists := m.sessions[token]; exists {
+		// A session belongs to the first peer that registers with it.
+		// Re-linking the same peer is fine; another peer is refused.
+		return !session.IsExpired() && session.PeerID == id
+	}
+	if _, revoked := m.revoked[sha256.Sum256([]byte(token))]; revoked {
 		return false
 	}
-	// A session belongs to the first peer that registers with it. Re-linking
-	// the same peer is fine; switching to a different peer is refused.
-	if session.PeerID != "" && session.PeerID != id {
+	issued, ok := m.issued(token)
+	if !ok {
 		return false
 	}
+	session := domain.NewSession(issued.AgentID, issued.Metadata, m.ttl)
 	session.PeerID = id
+	m.sessions[token] = session
 	return true
 }
 
-// DeleteSession removes a session
+// DeleteSession removes a session. Its token cannot be used again, not even
+// to register anew while it is still young enough for that.
 func (m *SessionManager) DeleteSession(token string) {
+	issued, young := m.issued(token)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.sessions, token)
+	if young {
+		m.revoked[sha256.Sum256([]byte(token))] = issued.ExpiresAt
+	}
 }
 
 // CleanupExpired iterates over all sessions and deletes any that have expired.
@@ -110,16 +226,11 @@ func (m *SessionManager) CleanupExpired() int {
 			count++
 		}
 	}
-	return count
-}
-
-// generateSessionToken creates a cryptographically random 32-byte hexadecimal session token.
-// Panics if the OS CSPRNG is unavailable — a broken entropy source is not a recoverable
-// condition and issuing a weak or duplicate token would be a silent security failure.
-func generateSessionToken() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		panic(fmt.Sprintf("crypto/rand unavailable: %v", err))
+	now := time.Now()
+	for h, until := range m.revoked {
+		if now.After(until) {
+			delete(m.revoked, h)
+		}
 	}
-	return hex.EncodeToString(b)
+	return count
 }

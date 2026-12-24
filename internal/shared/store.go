@@ -361,6 +361,12 @@ func (s *Store) settle() time.Duration {
 	return reconnectAfter * s.cfg.Interval
 }
 
+// maxUnknownRouters bounds the unknown routers a router counts when it
+// lowers its share: a router that starts, or loses the store, is one router;
+// two cover one of each at once. Agent reports are not authenticated as
+// coming from real routers, so this bounds what false reports can cost.
+const maxUnknownRouters = 2
+
 // trackRouters records the routers the store lists (peers) and compares
 // them with the routers the agents report.
 func (s *Store) trackRouters(peers []string) {
@@ -398,7 +404,7 @@ func (s *Store) trackRouters(peers []string) {
 		if !ok {
 			first = now
 			s.unknownSince[p] = now
-			log.Warnf("shared occupancy: agents report router %s, which the store does not list; the others keep to their share for %v", p, s.settle())
+			log.Warnf("shared occupancy: agents report router %q, which the store does not list; the others keep to their share for %v", p, s.settle())
 		}
 		if unknown == "" {
 			unknown = p
@@ -406,7 +412,7 @@ func (s *Store) trackRouters(peers []string) {
 		if now.Sub(first) < s.settle() {
 			counted++
 		} else if now.Sub(first) < s.settle()+s.cfg.Interval {
-			log.Warnf("shared occupancy: router %s is still unknown to the store after %v; check its store settings (address, password, --sync-site)", p, s.settle())
+			log.Warnf("shared occupancy: router %q is still unknown to the store after %v; check its store settings (address, password, --sync-site)", p, s.settle())
 		}
 	}
 	for p := range s.unknownSince {
@@ -415,7 +421,7 @@ func (s *Store) trackRouters(peers []string) {
 		}
 	}
 	s.unknownPeer.Store(&unknown)
-	s.unknownN.Store(int32(counted))
+	s.unknownN.Store(int32(min(counted, maxUnknownRouters)))
 	s.m.unknown.Set(float64(len(s.unknownSince)))
 }
 

@@ -9,6 +9,8 @@ package auth_test
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -121,11 +123,16 @@ func TestSessionManager_ExpiryAndCleanup(t *testing.T) {
 		t.Error("expired session must not validate")
 	}
 
-	// CleanupExpired on a fresh set counts the removals — the return count is
-	// what the periodic sweeper reports/metrics.
-	m2 := auth.NewSessionManager(-1 * time.Second)
-	m2.CreateSession("a", nil)
-	m2.CreateSession("b", nil)
+	// CleanupExpired counts the sessions it removes: the return count is
+	// what the periodic sweeper reports. Only a registered agent has a
+	// session (the manager keeps nothing before registration).
+	m2 := auth.NewSessionManager(50 * time.Millisecond)
+	for i, id := range []string{"a", "b"} {
+		if !m2.LinkPeerID(m2.CreateSession(id, nil), peer.ID(fmt.Sprintf("peer-%d", i))) {
+			t.Fatal("LinkPeerID failed")
+		}
+	}
+	time.Sleep(80 * time.Millisecond)
 	if n := m2.CleanupExpired(); n != 2 {
 		t.Errorf("CleanupExpired = %d, want 2", n)
 	}

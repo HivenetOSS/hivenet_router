@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"hivenet_router/internal/admission"
 	"hivenet_router/internal/api"
@@ -79,6 +81,26 @@ type agentRegistrationPayload struct {
 	// EngineVersion is the backend's version as the agent read it; empty
 	// when unknown (or an agent older than the field).
 	EngineVersion string `json:"engine_version,omitempty"`
+}
+
+// maxAgentControlBody bounds the body of /register, /heartbeat and
+// /routing-signals. They are read before the session is checked, so the
+// bound applies to any peer that reaches the libp2p port; a real one is a
+// few kilobytes.
+const maxAgentControlBody = 1 << 20
+
+// maxAgentIDLen bounds the deployment and replica IDs an agent registers
+// with: they label metrics, logs and registration events.
+const maxAgentIDLen = 256
+
+// validAgentID reports whether an agent-supplied deployment or replica ID
+// is usable: empty, or at most maxAgentIDLen bytes of valid UTF-8 without a
+// control character (which would start a log line of the agent's making).
+// Anything else an operator may have chosen, such as a space or a non-ASCII
+// letter, is accepted as before: the ID is the key an external scheduler
+// joins on, so it is never rewritten.
+func validAgentID(v string) bool {
+	return len(v) <= maxAgentIDLen && utf8.ValidString(v) && !strings.ContainsFunc(v, unicode.IsControl)
 }
 
 // boundedEngineVersion keeps an agent-reported engine version to what can
@@ -772,6 +794,7 @@ func (r *Router) Start() error {
 	// Create request processor now that httpHost is ready
 	r.processor = NewRequestProcessor(r.requestQueue, r.executor, r.httpHost, r.metrics, r.counters, r.cfg.MaxConcurrentForwards, r.rateLimiter,
 		WithCacheSalter(r.salter),
+		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes),
 		WithOnAgentRouted(func(model string) {
 			if r.demandFeed != nil {
 				r.demandFeed.MarkRouted(model)
@@ -1886,7 +1909,7 @@ func (r *Router) GetRoutingTable() []api.AgentView {
 // The path seen here is already stripped of the protocol prefix by SetHTTPHandler.
 func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	var payload agentRegistrationPayload
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxAgentControlBody)).Decode(&payload); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -1910,6 +1933,13 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	if payload.PeerID != "" && payload.PeerID != peerID.String() {
 		log.Warnf("handleAgentRegister: body peer_id %.16s does not match the connection peer %s", payload.PeerID, shortID(peerID))
 		http.Error(w, "peer ID does not match the connection", http.StatusForbidden)
+		return
+	}
+	if !validAgentID(payload.DeploymentID) || !validAgentID(payload.ReplicaID) {
+		// Said on the router too: the agent only sees a failed registration.
+		log.Warnf("handleAgentRegister: peer %s refused: deployment_id (%d bytes) or replica_id (%d bytes) is longer than %d bytes, not valid UTF-8, or has a control character",
+			shortID(peerID), len(payload.DeploymentID), len(payload.ReplicaID), maxAgentIDLen)
+		http.Error(w, fmt.Sprintf("deployment_id and replica_id must be at most %d bytes of UTF-8 without control characters", maxAgentIDLen), http.StatusBadRequest)
 		return
 	}
 
@@ -2027,7 +2057,7 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 // handleAgentHeartbeat updates LastSeen for the agent identified by session token.
 func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) {
 	payload := agentHeartbeatPayload{BackendHealthy: true} // absent field defaults healthy; see agent.go heartbeatPayload
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxAgentControlBody)).Decode(&payload); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -2284,7 +2314,7 @@ func (r *Router) peerConnected(id peer.ID) bool {
 // can still push metrics will not inadvertently reset its unhealthy timer.
 func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) {
 	var payload agentRoutingSignalPayload
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxAgentControlBody)).Decode(&payload); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -2313,7 +2343,14 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 		a.SetReportedPrefill(*payload.PendingPrefill)
 	}
 	if payload.Routers != nil {
-		a.SetRouterReport(payload.Routers)
+		routers, dropped := sanitizeRouterReport(payload.Routers)
+		if dropped > 0 && a.MarkRouterReportTrimmed() {
+			log.Warnf("agent %s (replica %q): routing signal listed %d routers that are not libp2p peer IDs, or more than the %d a site may have (the report is then ignored whole); logged once per registration",
+				session.PeerID, a.Metadata.ReplicaID, dropped, maxSiteRouters)
+		}
+		if routers != nil {
+			a.SetRouterReport(routers)
+		}
 	}
 
 	region := session.Metadata.Region
@@ -2617,8 +2654,38 @@ func (r *Router) setupShared() error {
 	return nil
 }
 
+// sanitizeRouterReport keeps the entries of an agent's router report whose
+// key is a libp2p peer ID, and returns how many it dropped. A report with
+// more than maxSiteRouters such entries is not trimmed but ignored whole
+// (nil): which entries a trim keeps would be arbitrary, and a live router
+// missing from a stored report reads as "the agent left it", which lets the
+// other routers take its credits back. Ignored, the agent simply has no
+// fresh report.
+func sanitizeRouterReport(in map[string]int64) (map[string]int64, int) {
+	out := make(map[string]int64, min(len(in), maxSiteRouters))
+	dropped := 0
+	for id, n := range in {
+		if _, err := peer.Decode(id); err != nil {
+			dropped++
+			continue
+		}
+		if len(out) == maxSiteRouters {
+			return nil, len(in)
+		}
+		out[id] = n
+	}
+	return out, dropped
+}
+
 // reportedRouters lists the routers the agents reported a connection to in
 // a report that is still fresh (see domain.Agent.ReportMaxAge).
+//
+// Agents cannot prove that a router they report exists, and on a router
+// whose agents share one secret nothing an agent declares about itself (its
+// pool included) can separate an honest report from a false one. So the
+// bound on false reports is not here: the store counts at most
+// maxUnknownRouters of them (shared.Store), and a report is limited to
+// peer IDs, maxSiteRouters at most (sanitizeRouterReport).
 func (r *Router) reportedRouters() []string {
 	seen := map[string]bool{}
 	var out []string

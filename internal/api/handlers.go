@@ -1601,6 +1601,9 @@ func (h *Handlers) writeModelList(c *gin.Context, applyAllowSet bool) {
 		return
 	}
 
+	if applyAllowSet {
+		agents = agentsOfPool(agents, requestPool(c))
+	}
 	models := buildModelMap(agents)
 	allowSet, unrestricted := h.allowedModels(c)
 
@@ -1661,6 +1664,9 @@ func (h *Handlers) writeModelDetail(c *gin.Context, applyAllowSet bool) {
 		return
 	}
 
+	if applyAllowSet {
+		agents = agentsOfPool(agents, requestPool(c))
+	}
 	models := buildModelMap(agents)
 	m, ok := models[modelID]
 	if !ok {
@@ -1694,6 +1700,22 @@ func (h *Handlers) writeModelDetail(c *gin.Context, applyAllowSet bool) {
 	}
 
 	c.JSON(http.StatusOK, m)
+}
+
+// agentsOfPool keeps the agents a key with this reservation can be routed
+// to: the agents reserved for it, or the shared agents for a key without
+// one, the same rule as routing. A client's model list then shows only its
+// own pool: another pool's replicas (their count, health and regions) stay
+// out of it, and the name, description and visibility the client sees come
+// from its own pool's agents. An agent is in the pool it declares.
+func agentsOfPool(agents []*domain.AgentRegistration, reservation string) []*domain.AgentRegistration {
+	out := make([]*domain.AgentRegistration, 0, len(agents))
+	for _, a := range agents {
+		if a.Metadata.ReservedFor == reservation {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // buildModelMap aggregates a flat agent list into a map keyed by model name.

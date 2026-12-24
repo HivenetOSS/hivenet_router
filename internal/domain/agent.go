@@ -76,12 +76,15 @@ type Agent struct {
 
 	// routers is the agent's last list of the routers it is connected to
 	// (libp2p peer ID → requests in flight for it), reported at routersAt.
-	routers      map[string]int64
-	routersAt    time.Time
-	reportedAt   time.Time
-	reportEvery  time.Duration // how often the agent reports; 0 = unknown
-	SessionToken string
-	mu           sync.RWMutex
+	routers   map[string]int64
+	routersAt time.Time
+	// routersTrimmed is set once a report of this agent was trimmed (see
+	// MarkRouterReportTrimmed), so the router warns once per agent.
+	routersTrimmed bool
+	reportedAt     time.Time
+	reportEvery    time.Duration // how often the agent reports; 0 = unknown
+	SessionToken   string
+	mu             sync.RWMutex
 }
 
 // NewAgent creates a new agent instance
@@ -151,6 +154,16 @@ func (a *Agent) SetRouterReport(routers map[string]int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.routers, a.routersAt = routers, time.Now()
+}
+
+// MarkRouterReportTrimmed records that a router report of this agent was
+// trimmed, and reports whether it is the first time for this agent.
+func (a *Agent) MarkRouterReportTrimmed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	first := !a.routersTrimmed
+	a.routersTrimmed = true
+	return first
 }
 
 // ConnectedTo reports whether the agent's report, if it is still fresh (see
