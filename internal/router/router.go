@@ -180,6 +180,10 @@ type Router struct {
 	// readyWaiting is what syncReadiness said at the last /ready probe ("" =
 	// nothing), readyAgentsMissing the agents missing then; both exported
 	// as metrics, registered once (readyMetrics).
+	// metricsTokenRead is when the /metrics token file was last read and
+	// found valid, metricsTokenFailed the reads that were not.
+	metricsTokenRead   atomic.Value // time.Time
+	metricsTokenFailed atomic.Uint64
 	readyWaiting       atomic.Pointer[string]
 	readyAgentsMissing atomic.Int64
 	readyMetrics       sync.Once
@@ -946,6 +950,23 @@ func (r *Router) Start() (err error) {
 	}
 	go r.publishTenantUsage(processorCtx)
 	go r.watchAdminTokens(processorCtx)
+	go r.watchMetricsToken(processorCtx)
+	r.metrics.RegisterCredentialFile("admin_tokens", func() metrics.CredentialFileSample {
+		p, ok := r.adminAuth.Load().(*auth.ScopedAdminProvider)
+		if !ok {
+			return metrics.CredentialFileSample{}
+		}
+		st := p.Status()
+		return metrics.CredentialFileSample{Loaded: true, Entries: st.Names, Digest: st.Digest, LastRead: st.LastRead, Failures: st.Failures}
+	})
+	r.metrics.RegisterCredentialFile("metrics_token", func() metrics.CredentialFileSample {
+		if r.cfg.MetricsBearerTokenFile == "" {
+			return metrics.CredentialFileSample{}
+		}
+		last, _ := r.metricsTokenRead.Load().(time.Time)
+		// No digest: this file holds the tokens themselves.
+		return metrics.CredentialFileSample{Loaded: true, Entries: r.metrics.MetricsTokens(), LastRead: last, Failures: r.metricsTokenFailed.Load()}
+	})
 	// A reservation an exit path forgot to release would hold its budget
 	// forever, with or without a shared store.
 	go r.reapLeakedReservations(processorCtx)
@@ -1406,6 +1427,7 @@ func (r *Router) newHTTPServer() *api.Server {
 		server.SetHTTPTLS(r.httpCerts)
 	}
 	server.SetClientTimeouts(r.cfg.ClientBodyTimeout, r.cfg.ClientWriteTimeout)
+	server.SetAdminStreamRecheckInterval(r.cfg.AdminStreamRecheck)
 	// Probes reach /health and /ready on the metrics port too, in plain
 	// HTTP, so the HTTP API port need not be open to them.
 	r.metrics.SetHealthHandler(server.HealthHandler())
@@ -1680,6 +1702,55 @@ func (r *Router) watchAdminTokens(ctx context.Context) {
 	}
 }
 
+// watchMetricsToken re-reads the /metrics token file every minute (the
+// interval of the admin tokens file), so the token can be changed without a
+// restart: the file lists the token in use and, during the change, the next
+// one. A file that cannot be read or is not valid is refused and the tokens
+// in use stay. Does nothing without the file.
+func (r *Router) watchMetricsToken(ctx context.Context) {
+	if r.cfg.MetricsBearerTokenFile == "" {
+		return
+	}
+	r.metricsTokenRead.Store(time.Now())
+	every := r.cfg.AdminTokensReload
+	if every <= 0 {
+		every = time.Minute
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.ReloadMetricsToken()
+		}
+	}
+}
+
+// ReloadMetricsToken re-reads the /metrics token file now (it is also
+// re-read every minute). No-op without the file.
+func (r *Router) ReloadMetricsToken() {
+	if r.cfg.MetricsBearerTokenFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(r.cfg.MetricsBearerTokenFile)
+	var tokens []string
+	if err == nil {
+		tokens, err = metrics.ParseMetricsTokens(string(raw))
+	}
+	if err == nil {
+		err = r.metrics.SetMetricsTokens(tokens)
+	}
+	if err != nil {
+		r.metricsTokenFailed.Add(1)
+		// The error names the file and what is wrong with it, never a token.
+		log.Errorf("/metrics token file: %v; keeping the %d token(s) in use", err, r.metrics.MetricsTokens())
+		return
+	}
+	r.metricsTokenRead.Store(time.Now())
+}
+
 // ReloadAdminTokens re-reads the admin tokens file now (it is also re-read
 // every minute). No-op without the file.
 func (r *Router) ReloadAdminTokens() {
@@ -1690,7 +1761,7 @@ func (r *Router) ReloadAdminTokens() {
 	changed, err := p.Reload()
 	switch {
 	case err != nil:
-		log.Errorf("admin tokens file: %v; keeping the %d tokens in use", err, p.Count())
+		log.Errorf("%v; keeping the %d tokens in use", strings.TrimPrefix(err.Error(), "auth: "), p.Count())
 	case changed:
 		log.Infof("admin tokens file reloaded: %d tokens", p.Count())
 	}

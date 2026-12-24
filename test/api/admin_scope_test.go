@@ -91,22 +91,35 @@ func TestAdminRoutes_EveryRouteHasAScope(t *testing.T) {
 	}
 }
 
-// adminCalls is one call per scope, with the scope it needs.
+// adminCalls is calls of every scope, with the scope each needs. readToo
+// marks the reads that show state and no secret: the read scope covers them
+// as well, so that a check does not take the token that can change things.
 var adminCalls = []struct {
 	method, path, scope string
+	readToo             bool
 }{
-	{http.MethodGet, "/admin/api-keys/version", auth.ScopeKeys},
-	{http.MethodPost, "/admin/api-keys/replace", auth.ScopeKeys},
-	{http.MethodDelete, "/admin/api-keys/k1", auth.ScopeKeys},
-	{http.MethodGet, "/admin/health", auth.ScopeRead},
-	{http.MethodGet, "/admin/routing-table", auth.ScopeRead},
-	{http.MethodGet, "/admin/models", auth.ScopeRead},
-	{http.MethodGet, "/admin/policy", auth.ScopePolicy},
-	{http.MethodPut, "/admin/policy/models/m", auth.ScopePolicy},
-	{http.MethodPost, "/admin/sibling-map", auth.ScopeMap},
-	{http.MethodGet, "/admin/demand-stream", auth.ScopeRelay},
-	{http.MethodGet, "/admin/storage", auth.ScopeOps},
-	{http.MethodPost, "/admin/metrics/reset", auth.ScopeOps},
+	{http.MethodGet, "/admin/api-keys/version", auth.ScopeKeys, true},
+	{http.MethodGet, "/admin/api-keys/owners", auth.ScopeKeys, true},
+	{http.MethodGet, "/admin/api-keys", auth.ScopeKeys, false},
+	{http.MethodGet, "/admin/api-keys/k1", auth.ScopeKeys, false},
+	{http.MethodPost, "/admin/api-keys/replace", auth.ScopeKeys, false},
+	{http.MethodPost, "/admin/api-keys/replace-owners", auth.ScopeKeys, false},
+	{http.MethodPost, "/admin/api-keys/owners", auth.ScopeKeys, false},
+	{http.MethodDelete, "/admin/api-keys/k1", auth.ScopeKeys, false},
+	{http.MethodGet, "/admin/health", auth.ScopeRead, false},
+	{http.MethodGet, "/admin/routing-table", auth.ScopeRead, false},
+	{http.MethodGet, "/admin/models", auth.ScopeRead, false},
+	{http.MethodGet, "/admin/policy", auth.ScopePolicy, true},
+	{http.MethodGet, "/admin/policy/models", auth.ScopePolicy, true},
+	{http.MethodGet, "/admin/policy/models/m", auth.ScopePolicy, true},
+	{http.MethodPut, "/admin/policy", auth.ScopePolicy, false},
+	{http.MethodPut, "/admin/policy/models/m", auth.ScopePolicy, false},
+	{http.MethodDelete, "/admin/policy/models/m", auth.ScopePolicy, false},
+	{http.MethodGet, "/admin/sibling-map", auth.ScopeMap, true},
+	{http.MethodPost, "/admin/sibling-map", auth.ScopeMap, false},
+	{http.MethodGet, "/admin/demand-stream", auth.ScopeRelay, false},
+	{http.MethodGet, "/admin/storage", auth.ScopeOps, false},
+	{http.MethodPost, "/admin/metrics/reset", auth.ScopeOps, false},
 }
 
 // TestAdminScope_EachTokenOnlyItsRoutes checks every scope against every
@@ -123,7 +136,7 @@ func TestAdminScope_EachTokenOnlyItsRoutes(t *testing.T) {
 		for _, call := range adminCalls {
 			allowed := false
 			for _, sc := range scopes {
-				allowed = allowed || sc == auth.ScopeAll || sc == call.scope
+				allowed = allowed || sc == auth.ScopeAll || sc == call.scope || (call.readToo && sc == auth.ScopeRead)
 			}
 			code := adminDo(s, call.method, call.path, tok)
 			switch {

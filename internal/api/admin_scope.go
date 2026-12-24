@@ -43,6 +43,21 @@ var adminRouteScopes = map[string]string{
 	"/admin/sibling-map":             auth.ScopeMap,
 }
 
+// adminReadRoutes are the reads the read scope covers besides its own routes:
+// GET requests that show what a router holds and no secret (versions, owner
+// names and key counts, policies, the sibling map). So a runbook check or a
+// dashboard does not need the token that can change what it looks at. The
+// list of the keys themselves (GET /admin/api-keys, /admin/api-keys/:id) is
+// not one of them.
+var adminReadRoutes = map[string]bool{
+	"/admin/api-keys/version":    true,
+	"/admin/api-keys/owners":     true,
+	"/admin/policy":              true,
+	"/admin/policy/models":       true,
+	"/admin/policy/models/*name": true,
+	"/admin/sibling-map":         true,
+}
+
 // AdminRouteScope returns the scope of an admin route (its gin route path),
 // and false when it has none.
 func AdminRouteScope(routePath string) (string, bool) {
@@ -73,7 +88,7 @@ func AdminScope() gin.HandlerFunc {
 			return
 		}
 		scopes, _ := v.([]string)
-		if scopesAllow(scopes, c.FullPath()) {
+		if scopesAllow(scopes, c.Request.Method, c.FullPath()) {
 			c.Next()
 			return
 		}
@@ -81,10 +96,22 @@ func AdminScope() gin.HandlerFunc {
 	}
 }
 
-// scopesAllow reports whether a token with scopes may call the admin route.
-func scopesAllow(scopes []string, route string) bool {
+// scopesAllow reports whether a token with scopes may call the admin route
+// with method: it has the route's scope, or every scope, or the read scope
+// for a GET of adminReadRoutes. A route with no scope is closed to every
+// token but one with every scope.
+func scopesAllow(scopes []string, method, route string) bool {
+	if slices.Contains(scopes, auth.ScopeAll) {
+		return true
+	}
 	need, known := adminRouteScopes[route]
-	return slices.Contains(scopes, auth.ScopeAll) || (known && slices.Contains(scopes, need))
+	if !known {
+		return false
+	}
+	if slices.Contains(scopes, need) {
+		return true
+	}
+	return method == http.MethodGet && adminReadRoutes[route] && slices.Contains(scopes, auth.ScopeRead)
 }
 
 // AdminStreamAllowed returns the re-check of a long-lived admin stream: the
@@ -102,6 +129,6 @@ func AdminStreamAllowed(adminAuth auth.Provider) func(r *http.Request) bool {
 		if res == nil || res.AdminScopes == nil {
 			return true
 		}
-		return scopesAllow(res.AdminScopes, r.URL.Path)
+		return scopesAllow(res.AdminScopes, r.Method, r.URL.Path)
 	}
 }

@@ -33,6 +33,7 @@ import (
 	"hivenet_router/internal/config"
 	"hivenet_router/internal/diskkv"
 	"hivenet_router/internal/logger"
+	"hivenet_router/internal/metrics"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/router"
 	"hivenet_router/internal/tracing"
@@ -250,6 +251,12 @@ func main() {
 			// Asked for a token: an empty file must not leave /metrics open.
 			log.Fatalf("--metrics-bearer-token-file %q is empty", *metricsBearerTokenFile)
 		}
+		cfg.MetricsBearerTokenFile = *metricsBearerTokenFile
+	}
+	if cfg.MetricsBearerToken != "" {
+		if _, err := metrics.ParseMetricsTokens(cfg.MetricsBearerToken); err != nil {
+			log.Fatalf("/metrics token (--metrics-bearer-token-file or HIVENET_ROUTER_METRICS_BEARER_TOKEN): %v", err)
+		}
 	}
 	if *cacheSaltSecretFile != "" {
 		data, err := os.ReadFile(*cacheSaltSecretFile)
@@ -273,10 +280,8 @@ func main() {
 	if len(cfg.TrustedProxies) == 0 {
 		log.Info("trusted proxies: none: the audit and access logs record the connection's address and ignore X-Forwarded-For; behind a proxy, list it in --trusted-proxies")
 	}
-	for _, p := range cfg.TrustedProxies {
-		if p == "0.0.0.0/0" || p == "::/0" {
-			log.Warnf("--trusted-proxies %s trusts every sender: any client can set the source IP of the audit and access logs; list only your proxies", p)
-		}
+	for _, p := range config.WideTrustedProxies(cfg.TrustedProxies) {
+		log.Warnf("--trusted-proxies %s trusts a very large range of senders: any client in it can set the source IP of the audit and access logs; list only your proxies", p)
 	}
 	cfg.SiteID = strings.TrimSpace(*siteID)
 	if *redirectSecretFile != "" {

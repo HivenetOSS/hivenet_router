@@ -52,7 +52,7 @@ Only a loopback address (`127.0.0.1`, `::1`, `localhost`) or a private IP (`10.0
 
 ### Require a bearer token
 
-Set a token with `--metrics-bearer-token-file` (a file holding the token) or `HIVENET_ROUTER_METRICS_BEARER_TOKEN`:
+Set a token with `--metrics-bearer-token-file` (a file holding the token, or two tokens on separate lines while [the token is being changed](/security/key-rotation#rotate-the-metrics-token); re-read every minute) or `HIVENET_ROUTER_METRICS_BEARER_TOKEN`:
 
 ```bash
 openssl rand -hex 32 > /etc/hivenet-router/metrics.token
@@ -614,6 +614,31 @@ Exported only with `--sync-store=valkey`. See [Run several routers](/deploy/mult
 | `hivenet_occupancy_credit_reclaims_total` | counter | Routers given up early because no agent was connected to them |
 | `hivenet_sync_unknown_routers` | gauge | Routers the agents report a connection to that the store does not list |
 | `hivenet_admission_reaped_total` | counter | Occupancy reservations released because they outlived any request (a leak caught; should stay `0`) |
+
+## Credential files
+
+The state of the credential files a router re-reads while it runs: the [admin tokens file](/use-the-api/admin-endpoints#scoped-admin-tokens) (`file="admin_tokens"`) and the `/metrics` token file (`file="metrics_token"`). Exported only for a file the router uses.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `hivenet_credential_file_entries{file}` | gauge | Credentials of the file in use: admin tokens by name, or `/metrics` tokens (`2` while one is being changed) |
+| `hivenet_credential_file_last_read_timestamp_seconds{file}` | gauge | Unix time of the last read that found the file valid, changed or not. It stops moving while the file cannot be read or is refused |
+| `hivenet_credential_file_read_failures_total{file}` | counter | Reads that failed or found the file not valid. The credentials in use stayed |
+| `hivenet_credential_file_info{file, digest}` | gauge | `1`, with the first 12 hex digits of the SHA-256 of the file in use. Only for the admin tokens file, which holds hashes and no secret |
+
+A router that could not re-read a file keeps the credentials it has, so a token removed from the file is still accepted there. These alerts show it:
+
+```yaml
+- alert: HivenetCredentialFileNotReread
+  expr: increase(hivenet_credential_file_read_failures_total[10m]) > 0 or time() - hivenet_credential_file_last_read_timestamp_seconds > 300
+  labels: {severity: warning}
+- alert: HivenetAdminTokensDiffer
+  expr: count(count by (digest) (hivenet_credential_file_info{file="admin_tokens"})) > 1
+  for: 5m
+  labels: {severity: warning}
+```
+
+The second one fires when the routers of a site do not hold the same admin tokens file for 5 minutes: one of them did not get the last change (on Kubernetes, a Secret mounted with `subPath` is never updated in a running container).
 
 ## Router load
 

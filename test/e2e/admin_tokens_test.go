@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -174,5 +175,142 @@ func TestTrustedProxies_AuditSourceIP(t *testing.T) {
 				t.Errorf("audit source_ip of the refused probe %v, want %s", got, c.want)
 			}
 		})
+	}
+}
+
+// TestAdminTokens_OpenFeedEndsWhenItsTokenIsRemoved: on a real router, a
+// registration feed opened with a token ends once the token leaves the admin
+// tokens file, and a feed opened with a token that stays goes on. It also
+// checks what the router shows of its file (metrics) and what the audit line
+// of an admin call says (who, and what).
+func TestAdminTokens_OpenFeedEndsWhenItsTokenIsRemoved(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	path := filepath.Join(t.TempDir(), "tokens.yaml")
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("tokens:\n" + tokenLine("watcher", "tok-watcher", "read") + tokenLine("watcher-2", "tok-watcher-2", "read") + tokenLine("keysync", "tok-keysync", "keys"))
+	cfg := routerConfig(t, routerOpts{Mutate: func(c *config.Config) {
+		c.AuthMode = "dynamic"
+		c.AdminTokensFile = path
+		c.AdminTokensReload = 200 * time.Millisecond
+		c.AdminStreamRecheck = 200 * time.Millisecond
+	}})
+	base, _, _ := launchRouter(t, cfg)
+	metricsURL := "http://127.0.0.1" + cfg.MetricsPort + "/metrics"
+
+	open := func(token string) <-chan struct{} {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, base+"/admin/registration-stream", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("registration feed with %s: %v %v", token, resp, err)
+		}
+		ended := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close() //nolint:errcheck
+			close(ended)
+		}()
+		return ended
+	}
+	removed, kept := open("tok-watcher"), open("tok-watcher-2")
+
+	// What the router shows of its file.
+	if got := metricLine(metricsURL, `hivenet_credential_file_entries{file="admin_tokens"} `); !strings.HasSuffix(got, " 3") {
+		t.Errorf("token count metric: %q, want 3", got)
+	}
+	before := metricLine(metricsURL, `hivenet_credential_file_info{digest="`)
+	if !strings.Contains(before, `file="admin_tokens"`) {
+		t.Fatalf("no digest of the admin tokens file in the metrics: %q", before)
+	}
+
+	// The audit line of an admin call: who (the token's name) and what.
+	_, id := adminGet(t, base, "/admin/api-keys/version", "tok-keysync", nil)
+	if line := auditLineOf(t, id); line["key_id"] != "admin-keysync" || line["method"] != "GET" || line["route"] != "/admin/api-keys/version" {
+		t.Errorf("audit line: key_id %v, method %v, route %v; want admin-keysync, GET, /admin/api-keys/version", line["key_id"], line["method"], line["route"])
+	}
+
+	write("tokens:\n" + tokenLine("watcher-2", "tok-watcher-2", "read") + tokenLine("keysync", "tok-keysync", "keys"))
+	select {
+	case <-removed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the feed of the removed token is still open")
+	}
+	select {
+	case <-kept:
+		t.Fatal("the feed of a token that is still in the file ended")
+	case <-time.After(time.Second):
+	}
+	if after := metricLine(metricsURL, `hivenet_credential_file_info{digest="`); after == before {
+		t.Errorf("the digest did not change with the file: %q", after)
+	}
+	if got := metricLine(metricsURL, `hivenet_credential_file_entries{file="admin_tokens"} `); !strings.HasSuffix(got, " 2") {
+		t.Errorf("token count metric after the change: %q, want 2", got)
+	}
+
+	// A file that is refused: counted, and the tokens in use stay.
+	write("tokens: []\n")
+	waitFor(t, 5*time.Second, "the refused read counted", func() bool {
+		got := metricLine(metricsURL, `hivenet_credential_file_read_failures_total{file="admin_tokens"} `)
+		return got != "" && !strings.HasSuffix(got, " 0")
+	})
+	if code, _ := adminGet(t, base, "/admin/routing-table", "tok-watcher-2", nil); code != http.StatusOK {
+		t.Errorf("a token in use after a refused file: %d, want 200", code)
+	}
+}
+
+// TestMetricsToken_ChangedWithoutAGap: the /metrics token is changed on a
+// running router with no scrape refused: the file lists the old and the new
+// token, then only the new one. A file emptied by mistake changes nothing.
+func TestMetricsToken_ChangedWithoutAGap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	t.Setenv("HIVENET_ROUTER_ALLOW_INSECURE_ADMIN", "true")
+	path := filepath.Join(t.TempDir(), "metrics-token")
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("old-metrics-token\n")
+	cfg := routerConfig(t, routerOpts{Mutate: func(c *config.Config) {
+		c.MetricsBearerToken = "old-metrics-token"
+		c.MetricsBearerTokenFile = path
+		c.AdminTokensReload = 200 * time.Millisecond
+	}})
+	launchRouter(t, cfg)
+	scrape := func(token string) int {
+		req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1"+cfg.MetricsPort+"/metrics", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0
+		}
+		resp.Body.Close() //nolint:errcheck
+		return resp.StatusCode
+	}
+	if scrape("old-metrics-token") != http.StatusOK || scrape("new-metrics-token") != http.StatusUnauthorized {
+		t.Fatal("at the start only the old token must be accepted")
+	}
+	write("old-metrics-token\nnew-metrics-token\n")
+	waitFor(t, 5*time.Second, "the new token accepted", func() bool { return scrape("new-metrics-token") == http.StatusOK })
+	if code := scrape("old-metrics-token"); code != http.StatusOK {
+		t.Fatalf("the old token during the change: %d, want 200 (no scrape refused)", code)
+	}
+	write("new-metrics-token\n")
+	waitFor(t, 5*time.Second, "the old token refused", func() bool { return scrape("old-metrics-token") == http.StatusUnauthorized })
+	write("")
+	time.Sleep(time.Second)
+	if scrape("new-metrics-token") != http.StatusOK || scrape("") != http.StatusUnauthorized {
+		t.Fatal("an emptied token file must change nothing: the token in use stays, and /metrics stays closed")
 	}
 }

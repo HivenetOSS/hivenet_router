@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/goccy/go-yaml"
 )
@@ -45,16 +46,21 @@ func AdminScopes() []string {
 //	tokens:
 //	  - name: keysync
 //	    sha256: <the 64 hex digits of the token's SHA-256>
+//	    sha256_next: <the same for the token that replaces it, during a rotation>
 //	    scopes: [keys]
 type AdminTokensFile struct {
 	Tokens []AdminTokenEntry `yaml:"tokens"`
 }
 
-// AdminTokenEntry is one admin token of the file.
+// AdminTokenEntry is one admin token of the file. SHA256Next is optional: the
+// token that replaces this one. While both are listed both are accepted,
+// under the same name and scopes, so a rotation does not change the name the
+// audit log and the alerts know.
 type AdminTokenEntry struct {
-	Name   string   `yaml:"name"`
-	SHA256 string   `yaml:"sha256"`
-	Scopes []string `yaml:"scopes"`
+	Name       string   `yaml:"name"`
+	SHA256     string   `yaml:"sha256"`
+	SHA256Next string   `yaml:"sha256_next"`
+	Scopes     []string `yaml:"scopes"`
 }
 
 type adminToken struct {
@@ -72,6 +78,35 @@ type ScopedAdminProvider struct {
 	mu     sync.Mutex // serializes Reload
 	last   []byte
 	tokens atomic.Pointer[map[string]adminToken] // SHA-256 hex → token
+	status atomic.Pointer[AdminTokensStatus]
+	failed atomic.Uint64
+}
+
+// AdminTokensStatus is what a router holds of its admin tokens file, for the
+// metrics: without it a file that one router of a site did not pick up (a
+// removed token that it still accepts) cannot be seen from outside.
+type AdminTokensStatus struct {
+	// Names is how many tokens (names) are in use.
+	Names int
+	// Digest is the first 12 hex digits of the SHA-256 of the file in use.
+	// The file holds no secret (hashes only). Routers that hold the same
+	// file show the same digest.
+	Digest string
+	// LastRead is when the file was last read and found valid (changed or
+	// not). It stops moving while the file cannot be read or is refused.
+	LastRead time.Time
+	// Failures counts the reads that failed or found a file that is not
+	// valid: the tokens in use then stayed.
+	Failures uint64
+}
+
+// Status returns what the provider holds of its file.
+func (p *ScopedAdminProvider) Status() AdminTokensStatus {
+	st := AdminTokensStatus{Failures: p.failed.Load()}
+	if s := p.status.Load(); s != nil {
+		st.Names, st.Digest, st.LastRead = s.Names, s.Digest, s.LastRead
+	}
+	return st
 }
 
 // NewScopedAdminProvider loads the admin tokens file at path.
@@ -91,38 +126,44 @@ func (p *ScopedAdminProvider) Reload() (bool, error) {
 	defer p.mu.Unlock()
 	raw, err := os.ReadFile(p.path)
 	if err != nil {
+		p.failed.Add(1)
 		return false, fmt.Errorf("auth: admin tokens file: %w", err)
 	}
 	if p.tokens.Load() != nil && bytes.Equal(raw, p.last) {
+		if s := p.status.Load(); s != nil {
+			p.status.Store(&AdminTokensStatus{Names: s.Names, Digest: s.Digest, LastRead: time.Now()})
+		}
 		return false, nil
 	}
-	tokens, err := parseAdminTokens(raw)
+	tokens, names, err := parseAdminTokens(raw)
 	if err != nil {
+		p.failed.Add(1)
 		return false, err
 	}
 	p.tokens.Store(&tokens)
 	p.last = raw
+	sum := sha256.Sum256(raw)
+	p.status.Store(&AdminTokensStatus{Names: names, Digest: hex.EncodeToString(sum[:6]), LastRead: time.Now()})
 	return true, nil
 }
 
-// Count returns how many tokens are in use.
-func (p *ScopedAdminProvider) Count() int {
-	if t := p.tokens.Load(); t != nil {
-		return len(*t)
-	}
-	return 0
-}
+// Count returns how many tokens (names) are in use.
+func (p *ScopedAdminProvider) Count() int { return p.Status().Names }
 
 // parseAdminTokens parses and checks an admin tokens file: at least one
-// token; each with a unique name (a safe identifier), a unique SHA-256 (64
-// lowercase hex digits) and at least one known scope.
-func parseAdminTokens(raw []byte) (map[string]adminToken, error) {
+// token; each with a unique name (a safe identifier), a SHA-256 (64
+// lowercase hex digits) listed once in the file, optionally the SHA-256 of
+// the token that replaces it, and at least one known scope. It returns the
+// tokens by SHA-256 and how many names there are. Its errors give the
+// position of what is wrong, and a name only once it was checked: never a
+// value as written, which may be a token put there in clear by mistake.
+func parseAdminTokens(raw []byte) (map[string]adminToken, int, error) {
 	var f AdminTokensFile
 	if err := yaml.UnmarshalWithOptions(raw, &f, yaml.Strict()); err != nil {
-		return nil, fmt.Errorf("auth: admin tokens file: %s", yamlErrorAt(err))
+		return nil, 0, fmt.Errorf("auth: admin tokens file: %s", yamlErrorAt(err))
 	}
 	if len(f.Tokens) == 0 {
-		return nil, errors.New("auth: admin tokens file: no token")
+		return nil, 0, errors.New("auth: admin tokens file: no token")
 	}
 	known := AdminScopes()
 	out := make(map[string]adminToken, len(f.Tokens))
@@ -130,34 +171,40 @@ func parseAdminTokens(raw []byte) (map[string]adminToken, error) {
 	for i, t := range f.Tokens {
 		label := fmt.Sprintf("admin tokens file: tokens[%d]", i)
 		if !validTokenName(t.Name) {
-			return nil, fmt.Errorf("auth: %s: name %q must be 1 to 64 letters, digits, '.', '_' or '-'", label, t.Name)
+			return nil, 0, fmt.Errorf("auth: %s: name must be 1 to 64 letters, digits, '.', '_' or '-'", label)
 		}
 		if names[t.Name] {
-			return nil, fmt.Errorf("auth: %s: name %q is used twice", label, t.Name)
+			return nil, 0, fmt.Errorf("auth: %s (%s): this name is used twice", label, t.Name)
 		}
 		names[t.Name] = true
-		if !isSHA256Hex(t.SHA256) {
-			return nil, fmt.Errorf("auth: %s (%s): sha256 must be the 64 lowercase hex digits of the token's SHA-256, never the token", label, t.Name)
-		}
-		if _, dup := out[t.SHA256]; dup {
-			return nil, fmt.Errorf("auth: %s (%s): the same token is listed twice", label, t.Name)
-		}
 		if len(t.Scopes) == 0 {
-			return nil, fmt.Errorf("auth: %s (%s): no scope", label, t.Name)
+			return nil, 0, fmt.Errorf("auth: %s (%s): no scope", label, t.Name)
 		}
 		scopes := make([]string, 0, len(t.Scopes))
-		for _, s := range t.Scopes {
+		for k, s := range t.Scopes {
 			if !slices.Contains(known, s) {
-				return nil, fmt.Errorf("auth: %s (%s): unknown scope %q (known: %s)", label, t.Name, s, strings.Join(known, ", "))
+				return nil, 0, fmt.Errorf("auth: %s (%s): scopes[%d] is not a known scope (known: %s)", label, t.Name, k, strings.Join(known, ", "))
 			}
 			if !slices.Contains(scopes, s) {
 				scopes = append(scopes, s)
 			}
 		}
 		sort.Strings(scopes)
-		out[t.SHA256] = adminToken{keyID: adminKeyIDPrefix + t.Name, scopes: scopes}
+		token := adminToken{keyID: adminKeyIDPrefix + t.Name, scopes: scopes}
+		for _, h := range []struct{ field, sum string }{{"sha256", t.SHA256}, {"sha256_next", t.SHA256Next}} {
+			if h.field == "sha256_next" && h.sum == "" {
+				continue // no rotation in progress
+			}
+			if !isSHA256Hex(h.sum) {
+				return nil, 0, fmt.Errorf("auth: %s (%s): %s must be the 64 lowercase hex digits of the token's SHA-256, never the token", label, t.Name, h.field)
+			}
+			if _, dup := out[h.sum]; dup {
+				return nil, 0, fmt.Errorf("auth: %s (%s): %s lists a token that is already in the file", label, t.Name, h.field)
+			}
+			out[h.sum] = token
+		}
 	}
-	return out, nil
+	return out, len(names), nil
 }
 
 // validTokenName reports whether name is 1 to 64 ASCII letters, digits, '.',

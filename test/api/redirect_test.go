@@ -1128,6 +1128,57 @@ func TestSiblingMapAdmin(t *testing.T) {
 	}
 }
 
+// TestSiblingMap_AVersionTooHighCanBeUndone: one push with a very high
+// version refuses every later map. Without a way back that lasts until the
+// router restarts; ?force=true is the way back, and only when it is asked
+// for. The refusal tells the version in use.
+func TestSiblingMap_AVersionTooHighCanBeUndone(t *testing.T) {
+	s := newSite(t, "a", nil, testKeys(t))
+	h := api.NewHandlers(nil, nil, nil, time.Second, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h.SetRedirect(s.rd)
+	e := gin.New()
+	e.POST("/admin/sibling-map", h.ReplaceSiblingMap)
+	send := func(query string, doc any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(doc)
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/admin/sibling-map"+query, bytes.NewReader(raw)))
+		return w
+	}
+	push := func(query string, version uint64) *httptest.ResponseRecorder { return send(query, fleetDoc(version)) }
+	const tooHigh = uint64(1<<63 - 1)
+	if w := push("", tooHigh); w.Code != http.StatusOK {
+		t.Fatalf("push of a very high version: %d %s", w.Code, w.Body)
+	}
+	w := push("", 12)
+	var refused map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &refused)
+	if w.Code != http.StatusConflict || refused["current_version"] != float64(tooHigh) {
+		t.Fatalf("the next push: %d %s, want 409 with the version in use", w.Code, w.Body)
+	}
+	for _, q := range []string{"?force=false", "?force=1", "?force"} {
+		if w := push(q, 12); w.Code != http.StatusConflict {
+			t.Fatalf("push with %s: %d, want 409 (only force=true lowers the version)", q, w.Code)
+		}
+	}
+	if w := push("?force=true", 12); w.Code != http.StatusOK || s.rd.Map.Version() != 12 {
+		t.Fatalf("forced push: %d %s, version %d; want 200 and version 12", w.Code, w.Body, s.rd.Map.Version())
+	}
+	// Back to normal: versions go up, a lower one is refused again.
+	if w := push("", 13); w.Code != http.StatusOK {
+		t.Fatalf("push after the way back: %d %s", w.Code, w.Body)
+	}
+	if w := push("", 12); w.Code != http.StatusConflict {
+		t.Fatalf("a lower version after the way back: %d, want 409", w.Code)
+	}
+	// A forced push is still checked as any other.
+	bad := fleetDoc(5)
+	bad.Sites[0].URL = "http://a.example.com"
+	rec := send("?force=true", bad)
+	if rec.Code != http.StatusBadRequest || s.rd.Map.Version() != 13 {
+		t.Fatalf("a forced push of an invalid map: %d, version %d; want 400 and the map unchanged", rec.Code, s.rd.Map.Version())
+	}
+}
+
 // TestAccessLog_RedactsToken: gin logs path?query; the token must not reach
 // the access log, other parameters stay readable.
 func TestAccessLog_RedactsToken(t *testing.T) {

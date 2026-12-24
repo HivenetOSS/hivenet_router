@@ -202,7 +202,16 @@ var countryCode = regexp.MustCompile(`^[A-Z]{2}$`)
 // Replace validates doc and swaps it in atomically. A lower version is
 // rejected with ErrStaleVersion; an equal version is a harmless replay.
 // Nothing changes when anything is invalid.
-func (m *Map) Replace(doc MapDoc) error {
+func (m *Map) Replace(doc MapDoc) error { return m.replace(doc, false) }
+
+// ReplaceForced is Replace for a map whose version may be lower than the
+// one in use. The version check exists for pushes that arrive out of order;
+// it also means that one push with a very high version (a writer's mistake,
+// or a stolen token) would refuse every later map until the router restarts.
+// This is the way back: an operator pushes the right map again, on purpose.
+func (m *Map) ReplaceForced(doc MapDoc) error { return m.replace(doc, true) }
+
+func (m *Map) replace(doc MapDoc, force bool) error {
 	if doc.Schema != Schema {
 		return fmt.Errorf("redirect: unsupported map schema %d (this router supports %d)", doc.Schema, Schema)
 	}
@@ -263,7 +272,7 @@ func (m *Map) Replace(doc MapDoc) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.set && *doc.Version < *m.doc.Version {
+	if m.set && *doc.Version < *m.doc.Version && !force {
 		return ErrStaleVersion
 	}
 	doc.Sites = clean

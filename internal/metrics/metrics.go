@@ -6,6 +6,8 @@ package metrics
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -34,6 +36,9 @@ var agentLabels = []string{"peer_id", "region", "engine", "model", "capacity", "
 type RouterMetrics struct {
 	// health answers /health and /ready on the metrics server (SetHealthHandler).
 	health atomic.Pointer[http.Handler]
+	// metricsTokens are the digests of the tokens /metrics accepts
+	// (SetMetricsTokens); nil leaves /metrics open.
+	metricsTokens atomic.Pointer[[][sha256.Size]byte]
 
 	reapOnce        sync.Once
 	admissionReaped prometheus.Counter
@@ -2453,21 +2458,154 @@ func (m *RouterMetrics) AdmissionReaped(n int) {
 // "Authorization: Bearer <token>". The header and the expected value are
 // compared as SHA-256 digests in constant time, so neither the content nor
 // the length of the token leaks through timing.
+//
+// token is what the operator configured: one token, or two on separate lines
+// while the token is being changed (ParseMetricsTokens). SetMetricsTokens
+// changes them later, without a restart; once a token is required it stays
+// required.
 func (m *RouterMetrics) MetricsHandler(token string) http.Handler {
 	h := promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
 	if token == "" {
 		return h
 	}
-	want := sha256.Sum256([]byte("Bearer " + token))
+	if tokens, err := ParseMetricsTokens(token); err == nil {
+		_ = m.SetMetricsTokens(tokens)
+	} else {
+		// Not a usable token list: nothing is accepted, rather than
+		// everything.
+		m.metricsTokens.Store(&[][sha256.Size]byte{})
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
-		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+		ok := 0
+		for _, want := range *m.metricsTokens.Load() {
+			ok |= subtle.ConstantTimeCompare(got[:], want[:]) // every token is compared: no early exit
+		}
+		if ok != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="metrics"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// maxMetricsTokens is how many /metrics tokens are accepted at once: the
+// one in use and, while it is being changed, the next.
+const maxMetricsTokens = 2
+
+// ParseMetricsTokens reads the /metrics tokens from the content of the token
+// file (or of the environment variable): one token per line, one or two
+// lines. Two are for a change of token with no gap: add the new one, move the
+// scraper, remove the old one.
+func ParseMetricsTokens(raw string) ([]string, error) {
+	var tokens []string
+	for _, line := range strings.Split(raw, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			tokens = append(tokens, t)
+		}
+	}
+	switch {
+	case len(tokens) == 0:
+		return nil, errors.New("no /metrics token: the token list is empty")
+	case len(tokens) > maxMetricsTokens:
+		return nil, fmt.Errorf("%d /metrics tokens: at most %d (the one in use and the next)", len(tokens), maxMetricsTokens)
+	case len(tokens) == 2 && tokens[0] == tokens[1]:
+		return nil, errors.New("the two /metrics tokens are the same")
+	}
+	return tokens, nil
+}
+
+// SetMetricsTokens sets the tokens /metrics accepts (one or two). It refuses
+// an empty list: a token file emptied by mistake must not open /metrics.
+func (m *RouterMetrics) SetMetricsTokens(tokens []string) error {
+	if len(tokens) == 0 || len(tokens) > maxMetricsTokens {
+		return fmt.Errorf("%d /metrics tokens, want 1 or %d", len(tokens), maxMetricsTokens)
+	}
+	digests := make([][sha256.Size]byte, 0, len(tokens))
+	for _, t := range tokens {
+		if t == "" {
+			return errors.New("an empty /metrics token")
+		}
+		digests = append(digests, sha256.Sum256([]byte("Bearer "+t)))
+	}
+	m.metricsTokens.Store(&digests)
+	return nil
+}
+
+// MetricsTokens returns how many tokens /metrics accepts now (0: open).
+func (m *RouterMetrics) MetricsTokens() int {
+	if d := m.metricsTokens.Load(); d != nil {
+		return len(*d)
+	}
+	return 0
+}
+
+// CredentialFileSample is what a router holds of a credential file it
+// re-reads while it runs (RegisterCredentialFile).
+type CredentialFileSample struct {
+	// Loaded is false when the router uses no such file: nothing is exported.
+	Loaded bool
+	// Entries is how many credentials of the file are in use.
+	Entries int
+	// Digest identifies the content in use, for a file that holds no secret
+	// (the admin tokens file holds hashes); "" exports no digest.
+	Digest string
+	// LastRead is when the file was last read and found valid.
+	LastRead time.Time
+	// Failures counts the reads that failed or found a file that is not
+	// valid; the credentials in use then stayed.
+	Failures uint64
+}
+
+// RegisterCredentialFile exports the state of a credential file the router
+// re-reads while it runs, under the given file name ("admin_tokens",
+// "metrics_token"): hivenet_credential_file_entries, _last_read_timestamp_seconds,
+// _read_failures_total and, with a digest, _info{digest}. Without them a
+// router that did not pick up a change (a removed token it still accepts)
+// says so only in its own log. Suggested alerts, per file:
+// increase(hivenet_credential_file_read_failures_total[10m]) > 0;
+// time() - hivenet_credential_file_last_read_timestamp_seconds > 300;
+// count(count by (digest) (hivenet_credential_file_info{file="admin_tokens"})) > 1
+// for 5m (the routers of a site do not hold the same file).
+func (m *RouterMetrics) RegisterCredentialFile(file string, sample func() CredentialFileSample) {
+	labels := prometheus.Labels{"file": file}
+	m.registry.MustRegister(&credentialFileCollector{
+		sample:   sample,
+		entries:  prometheus.NewDesc("hivenet_credential_file_entries", "Credentials in use from a credential file the router re-reads while it runs (admin_tokens: the admin tokens by name; metrics_token: the /metrics tokens).", nil, labels),
+		lastRead: prometheus.NewDesc("hivenet_credential_file_last_read_timestamp_seconds", "Unix time of the last read of the credential file that found it valid, changed or not. It stops moving while the file cannot be read or is refused.", nil, labels),
+		failures: prometheus.NewDesc("hivenet_credential_file_read_failures_total", "Reads of the credential file that failed or found it not valid: the credentials in use stayed.", nil, labels),
+		info:     prometheus.NewDesc("hivenet_credential_file_info", "1, with the first 12 hex digits of the SHA-256 of the credential file in use (only for a file that holds no secret). Routers that hold the same file show the same digest.", []string{"digest"}, labels),
+	})
+}
+
+type credentialFileCollector struct {
+	sample                            func() CredentialFileSample
+	entries, lastRead, failures, info *prometheus.Desc
+}
+
+func (c *credentialFileCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.entries
+	ch <- c.lastRead
+	ch <- c.failures
+	ch <- c.info
+}
+
+func (c *credentialFileCollector) Collect(ch chan<- prometheus.Metric) {
+	s := c.sample()
+	if !s.Loaded {
+		return
+	}
+	last := 0.0
+	if !s.LastRead.IsZero() {
+		last = float64(s.LastRead.UnixNano()) / 1e9
+	}
+	ch <- prometheus.MustNewConstMetric(c.entries, prometheus.GaugeValue, float64(s.Entries))
+	ch <- prometheus.MustNewConstMetric(c.lastRead, prometheus.GaugeValue, last)
+	ch <- prometheus.MustNewConstMetric(c.failures, prometheus.CounterValue, float64(s.Failures))
+	if s.Digest != "" {
+		ch <- prometheus.MustNewConstMetric(c.info, prometheus.GaugeValue, 1, s.Digest)
+	}
 }
 
 // IsPrivateBindAddr reports whether a listen address is reachable only from

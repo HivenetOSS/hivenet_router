@@ -224,3 +224,137 @@ func TestLoadAuthConfig_ParseErrorsNeverQuoteTheFile(t *testing.T) {
 		t.Fatalf("the error quotes the file: %v", err)
 	}
 }
+
+// TestAdminTokens_RotationKeepsTheName: during a rotation one name lists its
+// token and the one that replaces it. Both are accepted with the same name
+// and scopes, so the audit log and the alerts keep the name they know; once
+// the old one is dropped only the new one is.
+func TestAdminTokens_RotationKeepsTheName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tokens.yaml")
+	writeTokens(t, path, "tokens:\n"+
+		fmt.Sprintf("  - name: keysync\n    sha256: %s\n    sha256_next: %s\n    scopes: [keys]\n", sha("old-token"), sha("new-token"))+
+		tokenEntry("watcher", "watcher-token", "read"))
+	p, err := auth.NewScopedAdminProvider(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"old-token", "new-token"} {
+		res, err := adminCall(p, token)
+		if err != nil || res.KeyID != "admin-keysync" || !slices.Equal(res.AdminScopes, []string{"keys"}) {
+			t.Fatalf("%s: %+v, %v; want admin-keysync with scope keys", token, res, err)
+		}
+	}
+	if n := p.Count(); n != 2 {
+		t.Fatalf("Count = %d, want 2 names (a rotation in progress is one token)", n)
+	}
+
+	// The rotation ends: the new token becomes the only one.
+	writeTokens(t, path, "tokens:\n"+tokenEntry("keysync", "new-token", "keys")+tokenEntry("watcher", "watcher-token", "read"))
+	if changed, err := p.Reload(); err != nil || !changed {
+		t.Fatalf("Reload: %v, %v", changed, err)
+	}
+	if _, err := adminCall(p, "old-token"); !errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Fatalf("the replaced token after the rotation: %v, want refused", err)
+	}
+	if res, err := adminCall(p, "new-token"); err != nil || res.KeyID != "admin-keysync" {
+		t.Fatalf("the new token after the rotation: %+v, %v", res, err)
+	}
+
+	// A next token that is already in the file, under any name, is refused.
+	for name, body := range map[string]string{
+		"same as its own": fmt.Sprintf("tokens:\n  - name: a\n    sha256: %s\n    sha256_next: %s\n    scopes: [keys]\n", sha("x"), sha("x")),
+		"another name's":  "tokens:\n" + tokenEntry("a", "x", "keys") + fmt.Sprintf("  - name: b\n    sha256: %s\n    sha256_next: %s\n    scopes: [read]\n", sha("y"), sha("x")),
+		"not a hash":      fmt.Sprintf("tokens:\n  - name: a\n    sha256: %s\n    sha256_next: new-token-in-clear\n    scopes: [keys]\n", sha("x")),
+	} {
+		writeTokens(t, path, body)
+		if _, err := p.Reload(); err == nil {
+			t.Errorf("%s: accepted, want refused", name)
+		} else if strings.Contains(err.Error(), "new-token-in-clear") {
+			t.Errorf("%s: the error quotes the file: %v", name, err)
+		}
+	}
+	if res, err := adminCall(p, "new-token"); err != nil || res.KeyID != "admin-keysync" {
+		t.Fatalf("after refused files the tokens in use must stay: %+v, %v", res, err)
+	}
+}
+
+// TestAdminTokens_ValidationErrorsNeverQuoteTheFile: a value that is not
+// valid is named by its position, never written out: a token put in the
+// wrong field by mistake must not end in the log at every reload.
+func TestAdminTokens_ValidationErrorsNeverQuoteTheFile(t *testing.T) {
+	const secret = "sk-admin-token-written-in-the-wrong-field-0123456789abcdefghijklmnopqrstuvwxyz"
+	path := filepath.Join(t.TempDir(), "tokens.yaml")
+	for name, body := range map[string]string{
+		"name":  fmt.Sprintf("tokens:\n  - name: %s\n    sha256: %s\n    scopes: [keys]\n", secret, sha("x")),
+		"scope": fmt.Sprintf("tokens:\n  - name: a\n    sha256: %s\n    scopes: [%s]\n", sha("x"), secret),
+		"hash":  fmt.Sprintf("tokens:\n  - name: a\n    sha256: %s\n    scopes: [keys]\n", secret),
+	} {
+		writeTokens(t, path, body)
+		_, err := auth.NewScopedAdminProvider(path)
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+		} else if strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: the error quotes the value: %v", name, err)
+		} else if !strings.Contains(err.Error(), "tokens[0]") {
+			t.Errorf("%s: the error does not say where: %v", name, err)
+		}
+	}
+}
+
+// TestAdminTokens_Status: what a router holds of its file can be read: the
+// number of names, a digest that is the same for the same file, when it was
+// last read, and the reads that failed.
+func TestAdminTokens_Status(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tokens.yaml")
+	body := "tokens:\n" + tokenEntry("keysync", "k", "keys") + tokenEntry("watcher", "w", "read")
+	writeTokens(t, path, body)
+	p, err := auth.NewScopedAdminProvider(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := p.Status()
+	if first.Names != 2 || len(first.Digest) != 12 || first.LastRead.IsZero() || first.Failures != 0 {
+		t.Fatalf("status after the first load: %+v", first)
+	}
+	// Another router with the same file shows the same digest.
+	other := filepath.Join(dir, "copy.yaml")
+	writeTokens(t, other, body)
+	if q, err := auth.NewScopedAdminProvider(other); err != nil || q.Status().Digest != first.Digest {
+		t.Fatalf("the same file gives another digest: %v", err)
+	}
+
+	// An unchanged file: read again, nothing changes but the time.
+	if changed, err := p.Reload(); err != nil || changed {
+		t.Fatalf("Reload of an unchanged file: %v, %v", changed, err)
+	}
+	if st := p.Status(); st.Digest != first.Digest || st.LastRead.Before(first.LastRead) || st.Failures != 0 {
+		t.Fatalf("status after an unchanged read: %+v", st)
+	}
+
+	// A file that is refused, then one that is gone: counted, the tokens and
+	// the digest in use stay, and the time of the last good read stops.
+	good := p.Status().LastRead
+	writeTokens(t, path, "tokens: []\n")
+	if _, err := p.Reload(); err == nil {
+		t.Fatal("an empty token list was accepted")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Reload(); err == nil {
+		t.Fatal("a missing file was accepted")
+	}
+	if st := p.Status(); st.Failures != 2 || st.Digest != first.Digest || st.Names != 2 || !st.LastRead.Equal(good) {
+		t.Fatalf("status after two failed reads: %+v (last good read %v)", st, good)
+	}
+
+	// A changed file: another digest.
+	writeTokens(t, path, "tokens:\n"+tokenEntry("keysync", "k", "keys"))
+	if changed, err := p.Reload(); err != nil || !changed {
+		t.Fatalf("Reload: %v, %v", changed, err)
+	}
+	if st := p.Status(); st.Names != 1 || st.Digest == first.Digest {
+		t.Fatalf("status after a change: %+v", st)
+	}
+}

@@ -298,8 +298,17 @@ func (w *deadlineWriter) finish() {
 func (w *deadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // adminStreamRecheck is how often a long-lived admin stream re-checks its
-// caller's credential.
+// caller's credential, unless SetAdminStreamRecheckInterval changes it.
 const adminStreamRecheck = 25 * time.Second
+
+// SetAdminStreamRecheckInterval sets how often a long-lived admin stream
+// re-checks its caller's credential (0 or less keeps the default). Call
+// before the server starts.
+func (s *Server) SetAdminStreamRecheckInterval(every time.Duration) {
+	if s.handlers != nil && every > 0 {
+		s.handlers.recheck.every = every
+	}
+}
 
 // SetTrustedProxies sets the proxies (addresses or CIDRs) whose
 // X-Forwarded-For and X-Real-IP give the client's address, for the audit and
