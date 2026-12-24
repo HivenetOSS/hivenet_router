@@ -44,6 +44,9 @@ const (
 	// statusToErrorCode(), which cannot distinguish multiple domain codes that share
 	// the same HTTP status (e.g. five distinct codes all map to 503).
 	auditKeyErrorCode = "audit_error_code"
+	// auditShutdownCut is the error code of a request that the router's own
+	// shutdown ended (its connection was force-closed at the drain grace).
+	auditShutdownCut = "shutdown"
 	// auditKeyKind is the kind of inference a request asked for (kindChat,
 	// kindEmbedding, kindRerank): the billing unit differs by kind, and
 	// rating happens downstream.
@@ -310,10 +313,16 @@ func AuditMiddleware() gin.HandlerFunc {
 					errorCode = statusToErrorCode(status)
 				}
 			}
+			// A stream the router's shutdown cut had already sent its 200:
+			// the error code still says it did not end well.
+			shutdownCut := c.GetString(auditKeyErrorCode) == auditShutdownCut
+			if shutdownCut {
+				errorCode = auditShutdownCut
+			}
 
 			// Grafana uses this field for color-coding instead of keyword-scanning the JSON.
 			level := "info"
-			if status >= http.StatusBadRequest {
+			if status >= http.StatusBadRequest || shutdownCut {
 				level = "error"
 			}
 

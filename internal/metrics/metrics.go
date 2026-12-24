@@ -2059,9 +2059,13 @@ func (m *RouterMetrics) RegisterSemanticDecisionLog(dropped, writeErrors func() 
 
 // LoadSources are read at every scrape by RegisterLoad.
 type LoadSources struct {
-	// InFlight is how many inference requests the router serves, holds or
-	// streams now.
+	// InFlight is how many inference requests that passed the quota the
+	// router serves, holds or streams now.
 	InFlight func() int64
+	// Ready reports whether the router's /ready answers 200 now.
+	Ready func() bool
+	// SlotCeiling returns the ceiling on all forward slots, 0 when none.
+	SlotCeiling func() int
 	// Held is how many of them are held while their model wakes, each
 	// request counted on its own, as InFlight counts them.
 	Held func() int
@@ -2085,8 +2089,26 @@ func (m *RouterMetrics) RegisterLoad(src LoadSources) {
 	m.registry.MustRegister(
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "hivenet_requests_in_flight",
-			Help: "Inference requests this router is serving, holding while a model wakes, or streaming now. The router's load: an autoscaler averages it over the routers of a site.",
+			Help: "Inference requests this router is serving, holding while a model wakes, or streaming now, counted once they passed authentication, the read of their body and their quota. The router's load: an autoscaler averages it over the routers of a site.",
 		}, func() float64 { return float64(src.InFlight()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_ready",
+			Help: "1 while the router's /ready answers 200: not starting (keys, agents), not draining, its audit log and admin API up. Select on it to average the load over the routers that take traffic.",
+		}, func() float64 {
+			if src.Ready != nil && src.Ready() {
+				return 1
+			}
+			return 0
+		}),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "hivenet_forward_slots_ceiling",
+			Help: "The ceiling on all forward slots (--max-forwards), 0 when there is none. hivenet_forward_slots_in_use close to it for a while: the router is about to refuse requests.",
+		}, func() float64 {
+			if src.SlotCeiling == nil {
+				return 0
+			}
+			return float64(src.SlotCeiling())
+		}),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "hivenet_requests_held",
 			Help: "Of hivenet_requests_in_flight, the requests held while their model wakes, each counted on its own (0 when none is, or hold at zero is off). Subtract it to get the requests the router is working on.",

@@ -6,9 +6,12 @@ package e2e
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -104,7 +107,7 @@ func TestDrain_WaitsForTheStream(t *testing.T) {
 
 	drained := make(chan time.Duration, 1)
 	start := time.Now()
-	go func() { r.Drain(context.Background(), 30*time.Second); drained <- time.Since(start) }()
+	go func() { r.Drain(context.Background(), 0, 30*time.Second); drained <- time.Since(start) }()
 	// Not ready at once: /ready answers 503, or the listener is already
 	// closed (the drain stops accepting connections right after).
 	waitFor(t, 2*time.Second, "not ready after the drain started", func() bool { return readyCode(t, base) != http.StatusOK })
@@ -136,7 +139,7 @@ func TestDrain_ClosesAtTheGrace(t *testing.T) {
 	started, result := startStream(t, base)
 	<-started
 	start := time.Now()
-	r.Drain(context.Background(), 2*time.Second)
+	r.Drain(context.Background(), 0, 2*time.Second)
 	if d := time.Since(start); d < 2*time.Second || d > 6*time.Second {
 		t.Errorf("Drain returned after %v, want at the 2 s grace (plus the forced close)", d)
 	}
@@ -173,7 +176,7 @@ func TestDrain_NothingInProgress(t *testing.T) {
 	}()
 
 	start := time.Now()
-	r.Drain(context.Background(), time.Minute)
+	r.Drain(context.Background(), 0, time.Minute)
 	// Well under the 1 s idle close: the feed itself ends on drain.
 	if d := time.Since(start); d > 700*time.Millisecond {
 		t.Fatalf("Drain took %v with nothing in progress, want at once (the admin feed held it?)", d)
@@ -254,7 +257,7 @@ func TestDrain_HeldRequestServedIfTheModelWakes(t *testing.T) {
 	}
 
 	drained := make(chan struct{})
-	go func() { r.Drain(context.Background(), 30*time.Second); close(drained) }()
+	go func() { r.Drain(context.Background(), 0, 30*time.Second); close(drained) }()
 	time.Sleep(6 * time.Second) // past the old fixed 5 s
 	select {
 	case <-drained:
@@ -302,11 +305,163 @@ func TestDrain_SecondSignalStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(time.Second, cancel)
 	start := time.Now()
-	r.Drain(ctx, time.Minute)
+	r.Drain(ctx, 0, time.Minute)
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("Drain returned after %v, want about 1 s after the second signal", d)
 	}
 	if res := <-result; res.done {
 		t.Fatal("the stream ended normally: it should have been closed by the second signal")
 	}
+}
+
+// TestDrain_DelayKeepsServing: during the drain delay the router reports not
+// ready and still serves the requests that arrive, on new connections too:
+// a load balancer learns that the router is leaving a moment after the
+// router does. After the delay the listener is closed. A second signal (the
+// context) ends the delay at once.
+func TestDrain_DelayKeepsServing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	base, _, r := drainStack(t, 1, time.Millisecond)
+	fresh := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	chat := func() int {
+		body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, stubModel)
+		resp, err := fresh.Post(base+"/v1/chat/completions", "application/json", strings.NewReader(body))
+		if err != nil {
+			return 0
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close() //nolint:errcheck
+		return resp.StatusCode
+	}
+
+	const delay = 1500 * time.Millisecond
+	start := time.Now()
+	drained := make(chan time.Duration, 1)
+	go func() { r.Drain(context.Background(), delay, time.Minute); drained <- time.Since(start) }()
+	waitFor(t, time.Second, "not ready at once", func() bool { return readyCode(t, base) == http.StatusServiceUnavailable })
+	for i := 0; i < 3; i++ {
+		if code := chat(); code != http.StatusOK {
+			t.Fatalf("request %d during the drain delay (after %v): %d, want 200", i, time.Since(start).Round(time.Millisecond), code)
+		}
+	}
+	if d := time.Since(start); d > delay-200*time.Millisecond {
+		t.Fatalf("the requests of the delay took %v, the test cannot tell the delay from what follows", d)
+	}
+	select {
+	case d := <-drained:
+		if d < delay || d > delay+2*time.Second {
+			t.Fatalf("Drain took %v, want the %v delay, then at once (nothing in progress)", d, delay)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Drain did not return")
+	}
+	if code := chat(); code != 0 {
+		t.Fatalf("a request after the delay: %d, want the connection refused", code)
+	}
+}
+
+// TestDrain_SecondSignalEndsTheDelay: the context that stops the drain also
+// ends the delay.
+func TestDrain_SecondSignalEndsTheDelay(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	_, _, r := drainStack(t, 1, time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	start := time.Now()
+	r.Drain(ctx, time.Minute, time.Minute)
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("Drain took %v after its context ended during the delay, want at once", d)
+	}
+}
+
+// TestDrain_ClosesIdleConnections: with nothing in progress, connections a
+// client opened in advance and keeps idle do not hold the drain: the router
+// closes them about a second after the last inference request ended.
+func TestDrain_ClosesIdleConnections(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	base, _, r := drainStack(t, 1, time.Millisecond)
+	// Connections that sent nothing yet: the server does not count them as
+	// idle, so only the close of what is left ends them.
+	var conns []net.Conn
+	for i := 0; i < 4; i++ {
+		c, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+		t.Cleanup(func() { c.Close() }) //nolint:errcheck
+	}
+	time.Sleep(100 * time.Millisecond) // accepted
+
+	start := time.Now()
+	r.Drain(context.Background(), 0, time.Minute)
+	if d := time.Since(start); d < 500*time.Millisecond || d > 5*time.Second {
+		t.Fatalf("Drain took %v with only idle connections, want about 1 s (not at once, and not the grace)", d)
+	}
+	for i, c := range conns {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("connection %d is still open after the drain (read: %v)", i, err)
+		}
+	}
+}
+
+// TestDrain_CutAtTheGraceIsAudited: a request the drain cuts at the grace is
+// not logged as a success. A stream keeps the 200 it had sent, with the error
+// code "shutdown"; a request that had answered nothing is logged as 503.
+func TestDrain_CutAtTheGraceIsAudited(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	cut := func(t *testing.T, base string, r *router.Router, stream bool) map[string]any {
+		t.Helper()
+		before := auditLines(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			body := fmt.Sprintf(`{"model":%q,"stream":%v,"messages":[{"role":"user","content":"hi"}]}`, stubModel, stream)
+			resp, err := http.Post(base+"/v1/chat/completions", "application/json", strings.NewReader(body))
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close() //nolint:errcheck
+			}
+		}()
+		waitFor(t, 5*time.Second, "the request is in progress", func() bool { return r.InferenceInFlight() == 1 })
+		time.Sleep(300 * time.Millisecond)
+		r.Drain(context.Background(), 0, time.Second)
+		<-done
+		for id, rec := range auditLines(t) {
+			if _, old := before[id]; !old && rec["model"] == stubModel {
+				return rec
+			}
+		}
+		t.Fatal("no audit line for the request cut at the grace")
+		return nil
+	}
+
+	t.Run("stream", func(t *testing.T) {
+		base, _, r := drainStack(t, 40, 500*time.Millisecond) // about 20 s
+		rec := cut(t, base, r, true)
+		if rec["error_code"] != "shutdown" || rec["level"] != "error" || rec["status_code"] != float64(200) {
+			t.Fatalf("audit line of a stream cut at the grace: status %v, error_code %q, level %q; want 200, shutdown, error", rec["status_code"], rec["error_code"], rec["level"])
+		}
+	})
+	t.Run("no answer yet", func(t *testing.T) {
+		t.Setenv("HIVENET_ROUTER_ALLOW_INSECURE_ADMIN", "true")
+		backend := slowBackend(t, 20*time.Second)
+		cfg := routerConfig(t, routerOpts{Mutate: func(c *config.Config) { c.RequestTimeout = time.Minute }})
+		base, r, _ := launchRouter(t, cfg)
+		startAgent(t, cfg, backend.URL, filepath.Join(t.TempDir(), "agent.key"))
+		waitFor(t, 15*time.Second, "agent healthy", func() bool { return modelHealthy(base) })
+		rec := cut(t, base, r, false)
+		if rec["error_code"] != "shutdown" || rec["level"] != "error" || rec["status_code"] != float64(503) {
+			t.Fatalf("audit line of a request cut before its answer: status %v, error_code %q, level %q; want 503, shutdown, error", rec["status_code"], rec["error_code"], rec["level"])
+		}
+	})
 }
