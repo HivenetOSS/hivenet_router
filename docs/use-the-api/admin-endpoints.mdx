@@ -37,6 +37,7 @@ Use these endpoints to inspect agents, models, storage, and routing state; updat
 | `PUT` | `/admin/api-keys/{id}` | Add or update a dynamic key |
 | `DELETE` | `/admin/api-keys/{id}` | Revoke a dynamic key |
 | `POST` | `/admin/api-keys/replace` | Replace the dynamic key registry |
+| `POST` | `/admin/api-keys/replace-owners` | Replace the keys of many owners in one call (`--multi-tenant` only) |
 | `GET` | `/admin/api-keys/version` | Read the registry version and key count |
 | `GET` | `/admin/api-keys/owners` | Every owner's version and key count in one answer (`--multi-tenant` only) |
 | `POST` | `/admin/api-keys/owners` | Remove the keys of every owner not in the live owner list (`--multi-tenant` only) |
