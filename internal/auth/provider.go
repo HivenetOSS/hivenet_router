@@ -182,6 +182,12 @@ type AuthResult struct {
 	// Empty only in auth mode none.
 	KeyID string
 
+	// AdminScopes, for an admin token of an admin tokens file, lists the
+	// scopes the token may use (ScopeKeys, ScopeRead...); the admin routes
+	// outside them are refused. Nil for every other caller, including the
+	// admin keys of HIVENET_ROUTER_ADMIN_API_KEYS, which reach every route.
+	AdminScopes []string
+
 	// KeyPreview is the truncated key (e.g. "sk-...KJ4") stored in
 	// auth.yaml for human identification. Used in logs and audit entries — never
 	// used for any auth decision.

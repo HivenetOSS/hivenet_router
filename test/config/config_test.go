@@ -501,3 +501,26 @@ func TestBillingMode(t *testing.T) {
 		t.Fatal("unknown billing mode accepted")
 	}
 }
+
+// TestLoadFromEnv_AdminTokensAndProxies: the admin tokens file and the
+// trusted proxies from the environment; an invalid proxy refuses startup.
+func TestLoadFromEnv_AdminTokensAndProxies(t *testing.T) {
+	if c := config.LoadFromEnv(); c.AdminTokensFile != "" || len(c.TrustedProxies) != 0 {
+		t.Fatalf("defaults: tokens file %q, proxies %v; want none (no proxy trusted)", c.AdminTokensFile, c.TrustedProxies)
+	}
+	t.Setenv("HIVENET_ROUTER_ADMIN_TOKENS_FILE", "/etc/router/admin-tokens.yaml")
+	t.Setenv("HIVENET_ROUTER_TRUSTED_PROXIES", " 10.0.0.0/8, 192.168.1.4 ,")
+	c := config.LoadFromEnv()
+	if c.AdminTokensFile != "/etc/router/admin-tokens.yaml" || len(c.EnvErrors) != 0 {
+		t.Fatalf("tokens file %q, errors %v", c.AdminTokensFile, c.EnvErrors)
+	}
+	if len(c.TrustedProxies) != 2 || c.TrustedProxies[0] != "10.0.0.0/8" || c.TrustedProxies[1] != "192.168.1.4" {
+		t.Fatalf("proxies %v, want [10.0.0.0/8 192.168.1.4]", c.TrustedProxies)
+	}
+	for _, bad := range []string{"traefik", "10.0.0.0/33", "10.0.0.1,nope"} {
+		t.Setenv("HIVENET_ROUTER_TRUSTED_PROXIES", bad)
+		if c := config.LoadFromEnv(); len(c.EnvErrors) != 1 || len(c.TrustedProxies) != 0 {
+			t.Errorf("%q: errors %v, proxies %v; want one error and none trusted", bad, c.EnvErrors, c.TrustedProxies)
+		}
+	}
+}

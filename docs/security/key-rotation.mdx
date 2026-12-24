@@ -256,7 +256,35 @@ curl \
   Editing a systemd `EnvironmentFile`, Docker `.env` file, Kubernetes Secret, or shell configuration does not change that process environment. In normal deployments, restart or recreate the router after changing `HIVENET_ROUTER_ADMIN_API_KEYS`.
 </Note>
 
+With `--admin-tokens-file`, rotate without a restart instead: see [Rotate scoped admin tokens](#rotate-scoped-admin-tokens).
+
 Admin-key rotation requires restarting each affected router process. Queued and in-flight requests on a restarted router are not durably recovered. In a multi-router site, update and verify the administrator credentials on every router.
+
+## Rotate scoped admin tokens
+
+With an [admin tokens file](/use-the-api/admin-endpoints#scoped-admin-tokens) no restart is needed: the router re-reads the file every minute.
+
+1. Add the new token's hash to the token's entry as `sha256_next`. The name and the scopes stay, so the audit log and the alerts that know this name keep working.
+2. Wait a minute, and check that every router holds the new file: `hivenet_credential_file_info{file="admin_tokens"}` shows one digest for the whole site (see [Credential files](/observability/prometheus-metrics#credential-files)).
+3. Move the job to the new token.
+4. Set `sha256` to the new hash and remove `sha256_next`.
+5. A minute later, check the digest again, and that the old token returns `401`. A feed it still has open ends within 25 seconds.
+
+The minute counts from when the file changes on the router's disk. When something else delivers the file (a configuration manager, or an orchestrator such as a Kubernetes Secret mounted as a volume), add its own delay, and check that it updates a mounted file at all: a Kubernetes Secret mounted with `subPath`, for example, is never updated in a running container.
+
+The file needs at least one token, so the last one cannot be removed without a restart: add its replacement first.
+
+`SIGHUP` also re-reads the file at once, but together with `auth.yaml` and the routing policies: a mistake in any of them refuses the whole reload, and a router with `auth.yaml` keys and no shared counters starts its per-key limits again. Prefer the automatic re-read for tokens.
+
+## Rotate the `/metrics` token
+
+The file of `--metrics-bearer-token-file` may hold two tokens, one per line, and the router re-reads it every minute. So the token changes without a restart and with no scrape refused:
+
+1. Add the new token on a second line of the file.
+2. Wait a minute (`hivenet_credential_file_entries{file="metrics_token"}` is `2` on every router), then give the scraper the new token.
+3. Remove the old token from the file.
+
+A file that is empty, unreadable or holds more than two tokens is refused, with an error in the log, and the tokens in use stay: an emptied file never opens `/metrics`. A token set with `HIVENET_ROUTER_METRICS_BEARER_TOKEN` instead of the file is fixed until a restart.
 
 ## Rotate the agent JWT secret
 

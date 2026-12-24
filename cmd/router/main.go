@@ -33,6 +33,7 @@ import (
 	"hivenet_router/internal/config"
 	"hivenet_router/internal/diskkv"
 	"hivenet_router/internal/logger"
+	"hivenet_router/internal/metrics"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/router"
 	"hivenet_router/internal/tracing"
@@ -118,6 +119,8 @@ func main() {
 	sessionTTL := flag.Duration("session-ttl", cfg.SessionTTL, "Session token TTL (must be > 5m; env: HIVENET_ROUTER_SESSION_TTL)")
 	jwtSecretFile := flag.String("jwt-secret-file", "", "Path to file containing the HMAC-SHA256 secret (env: HIVENET_ROUTER_JWT_SECRET)")
 	authConfigFile := flag.String("auth-config-file", cfg.AuthConfigFile, "Path to auth.yaml (env: HIVENET_ROUTER_AUTH_CONFIG)")
+	adminTokensFile := flag.String("admin-tokens-file", cfg.AdminTokensFile, "Admin tokens file: each token's name, SHA-256 and scopes (keys, read, policy, map, relay, ops, all); re-read every minute; not with HIVENET_ROUTER_ADMIN_API_KEYS (env: HIVENET_ROUTER_ADMIN_TOKENS_FILE)")
+	trustedProxies := flag.String("trusted-proxies", strings.Join(cfg.TrustedProxies, ","), "Comma-separated proxies (IP addresses or CIDRs) whose X-Forwarded-For and X-Real-IP give the client's address in the audit and access logs; empty: no proxy is trusted (env: HIVENET_ROUTER_TRUSTED_PROXIES)")
 	siteID := flag.String("site-id", cfg.SiteID, "This router's site ID in the sibling map; enables cross-site redirect (env: HIVENET_ROUTER_SITE_ID)")
 	redirectSecretFile := flag.String("redirect-secret-file", "", "Path to file of redirect-token signing secrets, one id:secret per line; the first signs, every line verifies (env: HIVENET_ROUTER_REDIRECT_SECRETS, comma-separated)")
 	redirectTokenTTL := flag.Duration("redirect-token-ttl", cfg.RedirectTokenTTL, "How long a redirect token stays valid (env: HIVENET_ROUTER_REDIRECT_TOKEN_TTL)")
@@ -248,6 +251,12 @@ func main() {
 			// Asked for a token: an empty file must not leave /metrics open.
 			log.Fatalf("--metrics-bearer-token-file %q is empty", *metricsBearerTokenFile)
 		}
+		cfg.MetricsBearerTokenFile = *metricsBearerTokenFile
+	}
+	if cfg.MetricsBearerToken != "" {
+		if _, err := metrics.ParseMetricsTokens(cfg.MetricsBearerToken); err != nil {
+			log.Fatalf("/metrics token (--metrics-bearer-token-file or HIVENET_ROUTER_METRICS_BEARER_TOKEN): %v", err)
+		}
 	}
 	if *cacheSaltSecretFile != "" {
 		data, err := os.ReadFile(*cacheSaltSecretFile)
@@ -263,6 +272,17 @@ func main() {
 		log.Fatalf("%d invalid environment value(s) — refusing to start", len(cfg.EnvErrors))
 	}
 	cfg.AuthConfigFile = *authConfigFile
+	cfg.AdminTokensFile = strings.TrimSpace(*adminTokensFile)
+	cfg.TrustedProxies = config.SplitList(*trustedProxies)
+	if err := config.ValidateTrustedProxies(cfg.TrustedProxies); err != nil {
+		log.Fatalf("--trusted-proxies: %v", err)
+	}
+	if len(cfg.TrustedProxies) == 0 {
+		log.Info("trusted proxies: none: the audit and access logs record the connection's address and ignore X-Forwarded-For; behind a proxy, list it in --trusted-proxies")
+	}
+	for _, p := range config.WideTrustedProxies(cfg.TrustedProxies) {
+		log.Warnf("--trusted-proxies %s trusts a very large range of senders: any client in it can set the source IP of the audit and access logs; list only your proxies", p)
+	}
 	cfg.SiteID = strings.TrimSpace(*siteID)
 	if *redirectSecretFile != "" {
 		data, err := os.ReadFile(*redirectSecretFile)
@@ -482,9 +502,13 @@ func main() {
 	if cfg.AuthConfigFile != "" {
 		log.Infof("  Auth config file:    %s", cfg.AuthConfigFile)
 	} else {
-		log.Info("  Auth config file:    (not configured — both /v1/* and /admin/* default to mode: none)")
+		log.Info("  Auth config file:    (not configured — /v1/* defaults to mode: none)")
 	}
-	log.Info("  Admin API keys:      set via HIVENET_ROUTER_ADMIN_API_KEYS env var")
+	if cfg.AdminTokensFile != "" {
+		log.Infof("  Admin tokens file:   %s (scoped tokens, re-read every %v)", cfg.AdminTokensFile, cfg.AdminTokensReload)
+	} else {
+		log.Info("  Admin API keys:      set via HIVENET_ROUTER_ADMIN_API_KEYS env var (each reaches every admin route)")
+	}
 	log.Info("Cross-site redirect:")
 	if cfg.SiteID != "" {
 		log.Infof("  Site ID:             %s (token TTL %v; sibling map via POST /admin/sibling-map)", cfg.SiteID, cfg.RedirectTokenTTL)

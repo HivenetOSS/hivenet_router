@@ -441,6 +441,9 @@ func AuthMiddleware(provider auth.Provider) gin.HandlerFunc {
 		c.Set(ctxKeyScopeMax, result.ScopeMax)
 		c.Set(ctxKeyHomeCountry, result.HomeCountry)
 		c.Set(ctxKeyReservation, result.Reservation)
+		if result.AdminScopes != nil {
+			c.Set(ctxKeyAdminScopes, result.AdminScopes)
+		}
 		if result.ExternalFallback != nil {
 			c.Set(ctxKeyExternalFallback, result.ExternalFallback)
 		}

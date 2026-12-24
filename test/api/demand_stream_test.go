@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -213,5 +214,40 @@ func TestDemandStream_EndsOnDrain(t *testing.T) {
 	case <-ended:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the stream did not end once no request was left")
+	}
+}
+
+// TestDemandStream_EndsWhenTheTokenIsRevoked checks that a long-lived admin
+// stream re-checks its caller: once the credential is no longer valid (a
+// token removed from the admin tokens file), the stream ends.
+func TestDemandStream_EndsWhenTheTokenIsRevoked(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	feed := &fakeDemandFeed{changes: make(chan wake.DemandEntry)}
+	h := newDemandHandlers()
+	h.SetDemandFeed(feed)
+	var revoked atomic.Bool
+	h.SetAdminStreamRecheck(50*time.Millisecond, func(*http.Request) bool { return !revoked.Load() })
+	router := gin.New()
+	router.GET("/admin/demand-stream", h.DemandStream)
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/admin/demand-stream")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	ended := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		close(ended)
+	}()
+	select {
+	case <-ended:
+		t.Fatal("the stream ended while its token was valid")
+	case <-time.After(300 * time.Millisecond):
+	}
+	revoked.Store(true)
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stream did not end after its token was revoked")
 	}
 }

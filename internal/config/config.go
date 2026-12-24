@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"runtime"
 	"strconv"
@@ -293,6 +294,34 @@ type Config struct {
 	// Path to auth.yaml; if empty both /v1/* and /admin/* default to mode: none.
 	// Env: HIVENET_ROUTER_AUTH_CONFIG
 	AuthConfigFile string
+
+	// AdminTokensFile is the admin tokens file: each admin token's name,
+	// SHA-256 and scopes (keys, read, policy, map, relay, ops, all), so each
+	// job gets a token that reaches only its own admin routes. Re-read every
+	// minute. Cannot be used with HIVENET_ROUTER_ADMIN_API_KEYS, whose keys
+	// reach every route. Env: HIVENET_ROUTER_ADMIN_TOKENS_FILE.
+	// Flag: --admin-tokens-file.
+	AdminTokensFile string
+	// AdminTokensReload is how often the admin tokens file is re-read.
+	// Default 1m; no flag (tests shorten it).
+	AdminTokensReload time.Duration
+	// AdminStreamRecheck is how often a long-lived admin stream (the
+	// registration and demand feeds) re-checks its caller's token, so a
+	// token removed from the admin tokens file does not keep a stream it
+	// opened before. Default 25s; no flag (tests shorten it).
+	AdminStreamRecheck time.Duration
+	// MetricsBearerTokenFile is the file MetricsBearerToken was read from
+	// (--metrics-bearer-token-file). It holds the /metrics token, or two
+	// tokens on separate lines while the token is being changed, and is
+	// re-read every AdminTokensReload, so the token changes without a
+	// restart and with no scrape refused. Empty: the token is fixed.
+	MetricsBearerTokenFile string
+
+	// TrustedProxies lists the proxies (addresses or CIDRs) whose
+	// X-Forwarded-For and X-Real-IP give the client's address. Empty: no proxy
+	// is trusted, and the client's address is the connection's. Env:
+	// HIVENET_ROUTER_TRUSTED_PROXIES (comma-separated). Flag: --trusted-proxies.
+	TrustedProxies []string
 
 	// AuthMode overrides the auth mode when no auth.yaml is provided.
 	// Values: "none" (default), "api-key", "dynamic".
@@ -585,6 +614,8 @@ func DefaultConfig() *Config {
 		DrainDelay:                   3 * time.Second,
 		ClientBodyTimeout:            60 * time.Second,
 		ClientWriteTimeout:           60 * time.Second,
+		AdminTokensReload:            time.Minute,
+		AdminStreamRecheck:           25 * time.Second,
 
 		// Semantic decision log queue (the log itself is off unless a path is set).
 		SemanticDecisionLogBuffer: 4096,
@@ -813,6 +844,16 @@ func LoadFromEnv() *Config {
 	}
 	if v := os.Getenv("HIVENET_ROUTER_AUTH_CONFIG"); v != "" {
 		cfg.AuthConfigFile = v
+	}
+	if v := os.Getenv("HIVENET_ROUTER_ADMIN_TOKENS_FILE"); v != "" {
+		cfg.AdminTokensFile = v
+	}
+	if v := os.Getenv("HIVENET_ROUTER_TRUSTED_PROXIES"); v != "" {
+		if err := ValidateTrustedProxies(SplitList(v)); err != nil {
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("HIVENET_ROUTER_TRUSTED_PROXIES=%q: %w", v, err))
+		} else {
+			cfg.TrustedProxies = SplitList(v)
+		}
 	}
 	if v := os.Getenv("HIVENET_ROUTER_AUTH_MODE"); v != "" {
 		cfg.AuthMode = v
@@ -1209,3 +1250,55 @@ const (
 	BillingModeOff         = "off"
 	BillingModeCentralGate = "central-gate"
 )
+
+// SplitList splits a comma-separated value, trims each item and drops the
+// empty ones.
+func SplitList(v string) []string {
+	var out []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// ValidateTrustedProxies checks that every trusted proxy is an IP address or
+// a CIDR, written as IPv4 or as IPv6. An IPv4 address written inside IPv6
+// (::ffff:10.0.0.1) is refused: it would not match the proxy's connection,
+// which arrives as IPv4, and could match another sender.
+func ValidateTrustedProxies(proxies []string) error {
+	for _, p := range proxies {
+		addr, err := netip.ParseAddr(p)
+		if err != nil {
+			prefix, perr := netip.ParsePrefix(p)
+			if perr != nil {
+				return fmt.Errorf("trusted proxy %q is neither an IP address nor a CIDR", p)
+			}
+			addr = prefix.Addr()
+		}
+		if addr.Is4In6() {
+			return fmt.Errorf("trusted proxy %q is an IPv4 address written as IPv6: write it as IPv4 (%s)", p, addr.Unmap())
+		}
+	}
+	return nil
+}
+
+// WideTrustedProxies returns the trusted proxies that cover so many
+// addresses that they are no list of proxies: a prefix shorter than /8 for
+// IPv4, than /16 for IPv6 (0.0.0.0/0 and ::/0, however they are written, and
+// the halves that add up to them). Whoever can reach the router from such a
+// range can set the client address of the audit and access logs.
+func WideTrustedProxies(proxies []string) []string {
+	var wide []string
+	for _, p := range proxies {
+		prefix, err := netip.ParsePrefix(p)
+		if err != nil {
+			continue // a single address
+		}
+		if limit := map[bool]int{true: 8, false: 16}[prefix.Addr().Is4()]; prefix.Bits() < limit {
+			wide = append(wide, p)
+		}
+	}
+	return wide
+}

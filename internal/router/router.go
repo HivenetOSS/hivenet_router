@@ -180,6 +180,10 @@ type Router struct {
 	// readyWaiting is what syncReadiness said at the last /ready probe ("" =
 	// nothing), readyAgentsMissing the agents missing then; both exported
 	// as metrics, registered once (readyMetrics).
+	// metricsTokenRead is when the /metrics token file was last read and
+	// found valid, metricsTokenFailed the reads that were not.
+	metricsTokenRead   atomic.Value // time.Time
+	metricsTokenFailed atomic.Uint64
 	readyWaiting       atomic.Pointer[string]
 	readyAgentsMissing atomic.Int64
 	readyMetrics       sync.Once
@@ -945,6 +949,24 @@ func (r *Router) Start() (err error) {
 		go r.checkSaltFingerprints(processorCtx)
 	}
 	go r.publishTenantUsage(processorCtx)
+	go r.watchAdminTokens(processorCtx)
+	go r.watchMetricsToken(processorCtx)
+	r.metrics.RegisterCredentialFile("admin_tokens", func() metrics.CredentialFileSample {
+		p, ok := r.adminAuth.Load().(*auth.ScopedAdminProvider)
+		if !ok {
+			return metrics.CredentialFileSample{}
+		}
+		st := p.Status()
+		return metrics.CredentialFileSample{Loaded: true, Entries: st.Names, Digest: st.Digest, LastRead: st.LastRead, Failures: st.Failures}
+	})
+	r.metrics.RegisterCredentialFile("metrics_token", func() metrics.CredentialFileSample {
+		if r.cfg.MetricsBearerTokenFile == "" {
+			return metrics.CredentialFileSample{}
+		}
+		last, _ := r.metricsTokenRead.Load().(time.Time)
+		// No digest: this file holds the tokens themselves.
+		return metrics.CredentialFileSample{Loaded: true, Entries: r.metrics.MetricsTokens(), LastRead: last, Failures: r.metricsTokenFailed.Load()}
+	})
 	// A reservation an exit path forgot to release would hold its budget
 	// forever, with or without a shared store.
 	go r.reapLeakedReservations(processorCtx)
@@ -1394,6 +1416,10 @@ func (r *Router) newHTTPServer() *api.Server {
 		handlers.SetBilling(r.billing)
 	}
 	server := api.NewServer(handlers, r.cfg.HTTPPort, r.apiAuth, r.adminAuth, r.rateLimiter, r.metrics, r.agents.CountHealthyByModel, r.cfg.MaxRequestBytes)
+	// Checked at startup (config.ValidateTrustedProxies): cannot fail here.
+	if err := server.SetTrustedProxies(r.cfg.TrustedProxies); err != nil {
+		log.Errorf("trusted proxies: %v", err)
+	}
 	if r.cfg.AdminAddr != "" {
 		server.SetAdminListener(r.cfg.AdminAddr, r.adminCerts)
 	}
@@ -1401,6 +1427,7 @@ func (r *Router) newHTTPServer() *api.Server {
 		server.SetHTTPTLS(r.httpCerts)
 	}
 	server.SetClientTimeouts(r.cfg.ClientBodyTimeout, r.cfg.ClientWriteTimeout)
+	server.SetAdminStreamRecheckInterval(r.cfg.AdminStreamRecheck)
 	// Probes reach /health and /ready on the metrics port too, in plain
 	// HTTP, so the HTTP API port need not be open to them.
 	r.metrics.SetHealthHandler(server.HealthHandler())
@@ -1470,8 +1497,8 @@ func (r *Router) watchPolicyReload() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGHUP)
 	for range sigCh {
-		if r.cfg.PolicyFile == "" && r.cfg.PolicyModelDir == "" && r.cfg.AuthConfigFile == "" {
-			log.Info("SIGHUP received but neither --policy-file, --policy-model-dir, nor --auth-config-file is configured — ignoring")
+		if r.cfg.PolicyFile == "" && r.cfg.PolicyModelDir == "" && r.cfg.AuthConfigFile == "" && r.cfg.AdminTokensFile == "" {
+			log.Info("SIGHUP received but none of --policy-file, --policy-model-dir, --auth-config-file or --admin-tokens-file is configured — ignoring")
 			continue
 		}
 
@@ -1650,6 +1677,94 @@ func (r *Router) setTenantQuotaGauges(tenantID string, limits auth.QuotaLimits) 
 		r.metrics.TenantSetPerModelTPDLimit(tenantID, model, entry.TokensPerDay)
 	}
 	r.metrics.TenantInitCounters(tenantID)
+}
+
+// watchAdminTokens re-reads the admin tokens file every minute, so a token
+// can be added or removed (rotated) without a restart. An invalid file is
+// refused and the tokens in use stay. Does nothing without the file.
+func (r *Router) watchAdminTokens(ctx context.Context) {
+	if r.cfg.AdminTokensFile == "" {
+		return
+	}
+	every := r.cfg.AdminTokensReload
+	if every <= 0 {
+		every = time.Minute
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.ReloadAdminTokens()
+		}
+	}
+}
+
+// watchMetricsToken re-reads the /metrics token file every minute (the
+// interval of the admin tokens file), so the token can be changed without a
+// restart: the file lists the token in use and, during the change, the next
+// one. A file that cannot be read or is not valid is refused and the tokens
+// in use stay. Does nothing without the file.
+func (r *Router) watchMetricsToken(ctx context.Context) {
+	if r.cfg.MetricsBearerTokenFile == "" {
+		return
+	}
+	r.metricsTokenRead.Store(time.Now())
+	every := r.cfg.AdminTokensReload
+	if every <= 0 {
+		every = time.Minute
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.ReloadMetricsToken()
+		}
+	}
+}
+
+// ReloadMetricsToken re-reads the /metrics token file now (it is also
+// re-read every minute). No-op without the file.
+func (r *Router) ReloadMetricsToken() {
+	if r.cfg.MetricsBearerTokenFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(r.cfg.MetricsBearerTokenFile)
+	var tokens []string
+	if err == nil {
+		tokens, err = metrics.ParseMetricsTokens(string(raw))
+	}
+	if err == nil {
+		err = r.metrics.SetMetricsTokens(tokens)
+	}
+	if err != nil {
+		r.metricsTokenFailed.Add(1)
+		// The error names the file and what is wrong with it, never a token.
+		log.Errorf("/metrics token file: %v; keeping the %d token(s) in use", err, r.metrics.MetricsTokens())
+		return
+	}
+	r.metricsTokenRead.Store(time.Now())
+}
+
+// ReloadAdminTokens re-reads the admin tokens file now (it is also re-read
+// every minute). No-op without the file.
+func (r *Router) ReloadAdminTokens() {
+	p, ok := r.adminAuth.Load().(*auth.ScopedAdminProvider)
+	if !ok {
+		return
+	}
+	changed, err := p.Reload()
+	switch {
+	case err != nil:
+		log.Errorf("%v; keeping the %d tokens in use", strings.TrimPrefix(err.Error(), "auth: "), p.Count())
+	case changed:
+		log.Infof("admin tokens file reloaded: %d tokens", p.Count())
+	}
 }
 
 // reloadAuthProviders reloads auth providers from the configured auth config file.

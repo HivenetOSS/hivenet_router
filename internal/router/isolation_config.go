@@ -106,8 +106,9 @@ func ValidateIsolationProviders(cfg *config.Config, apiProv, adminProv auth.Prov
 
 // IsolationWarnings returns what a multi-tenant router allows but should not
 // run with: a Valkey reached over the network without TLS, which sends the
-// password and every tenant's counters in clear, and an admin API reached
-// over the network without TLS, which sends the admin token in clear.
+// password and every tenant's counters in clear; an admin API reached over
+// the network without TLS, which sends the admin token in clear; and admin
+// keys without scopes, each of which reaches every tenant's keys.
 // router.New logs them.
 func IsolationWarnings(cfg *config.Config) []string {
 	var out []string
@@ -116,6 +117,9 @@ func IsolationWarnings(cfg *config.Config) []string {
 	}
 	if w := adminTLSWarning(cfg); w != "" {
 		out = append(out, w)
+	}
+	if cfg.MultiTenant && cfg.AdminTokensFile == "" {
+		out = append(out, "--multi-tenant without --admin-tokens-file: every admin key reaches every admin route, so a key taken from a read-only job can change every customer's keys; give each job a scoped token")
 	}
 	return out
 }

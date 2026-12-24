@@ -101,6 +101,8 @@ The timestamp and values above are examples.
 | `tenant_id` | Authenticated key owner; `default` in no-auth mode; empty for failures before identity resolution |
 | `key_id` | Dynamic key-registry ID; `static-` plus 16 hex characters derived from the key hash for static `auth.yaml` keys; `admin-` plus 16 derived hex characters for admin keys; `anonymous` for no-auth traffic; empty for failures before identity resolution |
 | `model` | Top-level request model when the handler could read it |
+| `method` | The request's HTTP method: one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, or `OTHER` |
+| `route` | The route the request matched, as the router names it (`/v1/chat/completions`, `/admin/api-keys/:id`), never the path as sent; empty for a path the router does not serve. With `key_id` it tells what an admin token did: `GET /admin/api-keys/version` from `POST /admin/api-keys/replace` |
 | `status_code` | Final HTTP response status |
 | `latency_ms` | Time from request entry until the response completes |
 | `input_tokens` | Input-token count available to the request handler. For embeddings and reranking, the tokens the model read: a rerank counts the query once with every document |
@@ -108,7 +110,7 @@ The timestamp and values above are examples.
 | `cached_input_tokens` | The part of `input_tokens` the engine reported serving from its prefix cache: `usage.prompt_tokens_details.cached_tokens` (OpenAI shape) or `cache_read_input_tokens` (Anthropic shape), streamed or not. Never above `input_tokens`. `0` when the engine reported none. See [Cached input](#cached-input) |
 | `agent_id` | Selected agent peer ID or provider marker; empty when no dispatch occurred |
 | `error_code` | Hivenet Router domain error code; empty for successful responses |
-| `source_ip` | Client IP resolved by Gin |
+| `source_ip` | The client's address: the connection's, or the one a [trusted proxy](#source-ip-and-proxies) reports |
 | `alias` | Present only on [semantic alias](/routing/semantic-routing) requests: the alias the client named. `model` holds the resolved model, or the alias when resolution failed |
 | `semantic_route` | Present only on semantic alias requests: the route that chose the model; empty when resolution failed |
 | `ts` | Request start time in the `Europe/Rome` time zone, including the active UTC offset |
@@ -844,23 +846,23 @@ Use that value in Grafana Explore with the Tempo data source.
 
 ## Source IP and proxies
 
-The `source_ip` field comes from Gin’s client-IP resolution.
+By default `source_ip` is the address of the connection: the client's when it reaches the router directly, the proxy's when a proxy (a load balancer, an ingress) sits in front. `X-Forwarded-For` and `X-Real-IP` are ignored, so a client cannot put another address in the audit log.
 
-Its accuracy depends on:
+Behind a proxy, list it with `--trusted-proxies` (`HIVENET_ROUTER_TRUSTED_PROXIES`), as addresses or CIDRs, comma-separated:
 
-- whether the router is reached directly
-- which reverse proxies are trusted
-- whether forwarding headers are replaced or preserved
-- whether clients can send spoofed forwarding headers
+```bash
+--trusted-proxies 10.0.7.21,10.0.7.22
+```
 
-Do not treat `source_ip` as a verified user or tenant identity.
+List the addresses of the proxies themselves, not a network they share with other workloads. On Kubernetes that means the ingress pods' addresses, not the pod network (`10.42.0.0/16` with the k3s defaults): any pod of that network, a compromised one included, could then set `source_ip`. A prefix shorter than `/8` (IPv4) or `/16` (IPv6) is accepted with a warning at startup; an IPv4 address written as IPv6 (`::ffff:10.0.7.21`) is refused.
 
-When Hivenet Router sits behind a proxy:
+`source_ip` is then the client address that proxy reports in `X-Forwarded-For` (or `X-Real-IP`); the headers of any other sender are still ignored. Configure the proxy to set those headers itself, not to pass on the ones a client sent.
 
-- restrict direct access to the router
-- configure the proxy to replace untrusted forwarding headers
-- review Gin’s trusted-proxy behavior for your deployment
-- test the value recorded in the audit file
+<Note>
+  Before this flag, the router believed `X-Forwarded-For` from any sender. A deployment behind a proxy now records the proxy's address until the proxy is listed.
+</Note>
+
+Even so, do not treat `source_ip` as a verified user or tenant identity. Check the value recorded in the audit file once the proxy is configured.
 
 Use authenticated tenant and key information for authorization and accountability.
 

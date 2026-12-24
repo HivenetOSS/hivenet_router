@@ -123,6 +123,7 @@ Clients should therefore handle:
 | `model_forbidden` | `403` | `router` | The client key’s allowlist (`models`, `allowed_models` or `quota.per_model`) does not permit the model |
 | `scope_forbidden` | `403` | `router` | `X-Hivenet-Scope` (or a redirect token's scope) is wider than the client key's `scope_max` |
 | `routing_strategy_forbidden` | `403` | `router` | `X-Hivenet-Routing-Strategy` names a strategy the client key does not allow |
+| `admin_scope_forbidden` | `403` | `router` | An admin token of the admin tokens file called an admin route outside its scopes |
 | `model_not_found` | `404` | `router` | The model is not registered or is deliberately hidden from the caller |
 | `insufficient_credits` | `402` | `router` | The [billing service](/security/billing) says this account may not use inference now: no credits left, blocked, or this router's share during a billing outage is spent. Also the in-stream frame of a stream billing stopped |
 | `model_redirected` | `307` | `router` | Another site serves the model: repeat the request at the `Location` URL ([Cross-site redirect](/routing/cross-site-redirect)) |
@@ -334,6 +335,26 @@ The request’s `X-Hivenet-Scope` header, or the scope of the redirect token it 
 ```
 
 Do not retry with the same header. Remove it to use the key’s default, or ask for a scope inside `scope_max`. See [Scope](/routing/cross-site-redirect#scope).
+
+### `admin_scope_forbidden`
+
+```text
+HTTP 403
+```
+
+An admin token of the [admin tokens file](/use-the-api/admin-endpoints#scoped-admin-tokens) called an admin route outside its scopes, for example the `read` token on `/admin/api-keys`.
+
+```json
+{
+  "error": {
+    "code": "admin_scope_forbidden",
+    "message": "this admin token is not allowed on this route",
+    "source": "router"
+  }
+}
+```
+
+Use the token of the job that owns the route, or give the token the route's scope in the file.
 
 ### `routing_strategy_forbidden`
 

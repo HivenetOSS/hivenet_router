@@ -253,6 +253,9 @@ type Handlers struct {
 	demandFeed DemandFeed
 	// drain is the server's shutdown state (StartDrain).
 	drain drainState
+	// recheck re-checks the caller of a long-lived admin stream
+	// (SetAdminStreamRecheck).
+	recheck adminRecheck
 
 	// admission enforces the per-model KV-occupancy admit budget before a request
 	// is queued. Nil disables the gate (e.g. tests, or when no policy declares a

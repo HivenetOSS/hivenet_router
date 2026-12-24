@@ -42,7 +42,7 @@ Use these endpoints to inspect agents, models, storage, and routing state; updat
 | `GET` | `/admin/api-keys/owners` | Every owner's version and key count in one answer (`--multi-tenant` only) |
 | `POST` | `/admin/api-keys/owners` | Remove the keys of every owner not in the live owner list (`--multi-tenant` only) |
 | `GET` | `/admin/sibling-map` | Read this router’s site ID and the sibling map (cross-site redirect only; see [Cross-site redirect](/routing/cross-site-redirect)) |
-| `POST` | `/admin/sibling-map` | Replace the sibling map: `409` for a lower version, `400` for an invalid map or a site URL outside `--redirect-allowed-domains` (cross-site redirect only) |
+| `POST` | `/admin/sibling-map` | Replace the sibling map: `409` for a lower version (with `current_version`; `?force=true` accepts it, see [Cross-site redirect](/routing/cross-site-redirect)), `400` for an invalid map or a site URL outside `--redirect-allowed-domains` (cross-site redirect only) |
 
 The dynamic key endpoints return HTTP `501` unless the router is using dynamic API authentication.
 
@@ -98,6 +98,60 @@ export HIVENET_ROUTER_ALLOW_INSECURE_ADMIN=true
 ```
 
 That override makes `/admin/*` publicly accessible to any client that can reach the router. Use it only in an isolated development environment.
+
+### Scoped admin tokens
+
+Every key of `HIVENET_ROUTER_ADMIN_API_KEYS` reaches every admin route. On a router that serves several clients, give each job its own token instead, limited to the routes it needs, with `--admin-tokens-file` (`HIVENET_ROUTER_ADMIN_TOKENS_FILE`). A token taken from a read-only job then cannot change any client's keys.
+
+The file lists each token's name, the SHA-256 of the token (never the token itself) and its scopes:
+
+```yaml
+tokens:
+  - name: keysync
+    sha256: 20d238fbe0bbeebeebd53317fa04b6ac5639700547b59de0102514edbce20a75
+    scopes: [keys]
+  - name: watcher
+    sha256: f3121b53164b4f8b92d99d003532b6bb9dbd1e6cdc943203e08f6d61586bc643
+    scopes: [read, relay]
+```
+
+Generate each token at random, and write only its SHA-256 in the file:
+
+```bash
+TOKEN=$(openssl rand -hex 32)          # give this to the job
+printf '%s' "$TOKEN" | sha256sum       # write this in the file
+```
+
+The values above are examples: never reuse them. A SHA-256 does not protect a short or guessable token, so always use a random one.
+
+| Scope | Admin routes |
+| --- | --- |
+| `keys` | `/admin/api-keys` and everything under it |
+| `read` | `/admin/health`, `/admin/routing-table`, `/admin/registration-stream`, `/admin/models`. Also the reads that show what a router holds and no secret: `GET /admin/api-keys/version`, `GET /admin/api-keys/owners`, `GET /admin/policy` and everything under it, `GET /admin/sibling-map`. So a runbook check or a dashboard does not need the token that can change what it looks at. The keys themselves (`GET /admin/api-keys`, `GET /admin/api-keys/{id}`) need `keys` |
+| `policy` | `/admin/policy` and everything under it |
+| `map` | `/admin/sibling-map` |
+| `relay` | `/admin/demand-stream` |
+| `ops` | `/admin/storage`, `/admin/metrics/reset` |
+| `all` | Every admin route |
+
+A route outside a token's scopes answers `403 admin_scope_forbidden`. A new admin route is refused to every scoped token until it is given a scope. The audit log records the token's name as `key_id` (`admin-keysync`), never the token, with the `method` and the `route` of the call, so a read can be told from a write.
+
+A token entry may list a second hash, `sha256_next`: the token that replaces it. While both are listed both are accepted, under the same name and scopes, so [a rotation](/security/key-rotation#rotate-scoped-admin-tokens) does not change the name the audit log and your alerts know:
+
+```yaml
+tokens:
+  - name: keysync
+    sha256: 20d238fbe0bbeebeebd53317fa04b6ac5639700547b59de0102514edbce20a75
+    sha256_next: 5b1c4d0e3f1a2b6c7d8e9f00112233445566778899aabbccddeeff0011223344
+    scopes: [keys]
+```
+
+- Names are 1 to 64 letters, digits, `.`, `_` or `-`, and each token is listed once in the whole file. An invalid file stops startup. An error names the entry by its position (`tokens[2]`) and, once checked, by its name; it never quotes a value as written, which could be a token put in the wrong field.
+- What a router holds of the file is in its metrics ([Credential files](/observability/prometheus-metrics#credential-files)): the number of tokens, when the file was last read, the reads that failed, and a digest of the file in use. Routers that hold the same file show the same digest, so one alert tells when a router did not pick up a change, for example a removed token it still accepts.
+- The router re-reads the file every minute, so a token can be added or removed without a restart (see [Rotate scoped admin tokens](/security/key-rotation#rotate-scoped-admin-tokens)). A file that is invalid, missing or unreadable at that point is refused, with an error in the log (its kind, line and column, never the file's content), and the tokens in use stay: deleting the file revokes nothing. Write a new version to a temporary file and rename it over the old one, so the router never reads a half-written file.
+- A token removed from the file, or no longer holding the scope of a feed it opened (`read` for the registration feed, `relay` for the demand feed), loses that feed: open feeds check their token and its scope again every 25 seconds and end.
+- `HIVENET_ROUTER_ADMIN_API_KEYS` cannot be set with the file: its keys reach every route and would undo the scopes, so the router refuses to start. Move them to the file, with scope `all` for a job that needs every route. `admin.mode: none` in `auth.yaml` is refused with the file too.
+- With `--multi-tenant` and no file, the router warns at startup.
 
 ### Dynamic mode
 

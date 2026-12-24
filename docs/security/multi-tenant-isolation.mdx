@@ -57,6 +57,8 @@ The router starts but logs a warning when a Valkey address is neither loopback n
 
 It also logs a warning when the admin API is served without TLS on an address that is not loopback: on the HTTP API port, or on an `--admin-addr` without `--admin-tls-cert-file` and `--admin-tls-key-file`. One admin key reaches every tenant's keys, so serve the admin API on its own listener over HTTPS (see [Admin listener](/reference/configuration-reference#admin-listener)).
 
+It also logs a warning without `--admin-tokens-file`: each key of `HIVENET_ROUTER_ADMIN_API_KEYS` then reaches every admin route, so a key taken from a read-only job could change every tenant's keys. Give each job its own [scoped admin token](/use-the-api/admin-endpoints#scoped-admin-tokens) instead.
+
 A `SIGHUP` reload of `auth.yaml` that would turn API or admin authentication off is rejected, and the previous keys stay in force.
 
 ### Opt out of prefix-cache isolation

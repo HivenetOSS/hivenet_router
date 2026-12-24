@@ -394,13 +394,25 @@ func (h *Handlers) ReplaceSiblingMap(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("sibling map does not list this router's site %q", h.redirect.Self)})
 		return
 	}
-	if err := h.redirect.Map.Replace(doc); err != nil {
-		status := http.StatusBadRequest
+	// ?force=true accepts a version lower than the one in use: the way back
+	// after a push with a version that is too high, which would otherwise
+	// refuse every later map until the router restarts.
+	force := c.Query("force") == "true"
+	before := h.redirect.Map.Version()
+	replace := h.redirect.Map.Replace
+	if force {
+		replace = h.redirect.Map.ReplaceForced
+	}
+	if err := replace(doc); err != nil {
 		if errors.Is(err, redirect.ErrStaleVersion) {
-			status = http.StatusConflict
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "current_version": before})
+			return
 		}
-		c.JSON(status, gin.H{"error": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	if force && doc.Version != nil && *doc.Version < before {
+		log.Warnf("sibling map version lowered from %d to %d by a forced push (POST /admin/sibling-map?force=true, caller %q)", before, *doc.Version, c.GetString("key_id"))
 	}
 	log.Infof("sibling map replaced via POST /admin/sibling-map (version %d, %d sites, %d placements)",
 		*doc.Version, len(doc.Sites), len(doc.Placements))

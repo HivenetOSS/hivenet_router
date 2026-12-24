@@ -182,7 +182,7 @@ curl -X POST https://site-fr-1.example.com/admin/sibling-map \
 | Field | Rule |
 | --- | --- |
 | `schema` | Required, `3`. Any other schema is rejected with `400`, including the older `2` (which named sites `policlouds`). A field the schema does not define is also rejected with `400` |
-| `version` | Required, an unsigned integer. A push with a lower version is rejected with `409`; an equal version is accepted as a replay |
+| `version` | Required, an unsigned integer. A push with a lower version is rejected with `409`, which gives the version in use as `current_version`; an equal version is accepted as a replay. `POST /admin/sibling-map?force=true` accepts a lower version: it is the way back after a push with a version that was too high, which would otherwise refuse every later map until the router restarts. A forced push that lowers the version is logged as a warning with the caller's name. The map delivery never sets it: alert on `409` from the delivery, and use `force` by hand |
 | `region` | Required. The map’s region |
 | `generated_at` | Optional. When the map writer built the map |
 | `sites[].id` | Required, unique. The site’s `--site-id`. The map must list the site of the router it is pushed to, or the push is rejected with `400` |

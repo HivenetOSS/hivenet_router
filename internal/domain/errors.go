@@ -39,6 +39,9 @@ const (
 	// ErrCodeScopeForbidden: the request asked for a scope (X-Hivenet-Scope)
 	// wider than its API key's scope_max.
 	ErrCodeScopeForbidden ErrorCode = "scope_forbidden"
+	// ErrCodeAdminScopeForbidden: an admin token of the admin tokens file
+	// called an admin route outside its scopes.
+	ErrCodeAdminScopeForbidden ErrorCode = "admin_scope_forbidden"
 	// ErrCodeInsufficientCredits: the billing service (internal/billing)
 	// says the user may not use inference now: no credits left, blocked, or
 	// this router's outage share spent. Also the code of a stream billing cut.
@@ -116,7 +119,7 @@ func HTTPStatusFor(code ErrorCode) int {
 		return http.StatusTemporaryRedirect
 	case ErrCodeUnauthorized:
 		return http.StatusUnauthorized
-	case ErrCodeModelForbidden, ErrCodeRoutingStrategyForbidden, ErrCodeScopeForbidden:
+	case ErrCodeModelForbidden, ErrCodeRoutingStrategyForbidden, ErrCodeScopeForbidden, ErrCodeAdminScopeForbidden:
 		return http.StatusForbidden
 	case ErrCodeRequestInvalid, ErrCodeContextLengthExceeded, ErrCodeInvalidParameter,
 		ErrCodeInputTooLong:

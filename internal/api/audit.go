@@ -341,6 +341,11 @@ func AuditMiddleware() gin.HandlerFunc {
 				zap.String("tenant_id", strDefault(tenantID, "")),
 				zap.String("key_id", strDefault(keyID, "")),
 				zap.String("model", strDefault(model, "")),
+				// What was called, not only by whom: the route as the router
+				// knows it (its pattern, "" for a path it does not serve), never
+				// the path as sent, and the method among the known ones.
+				zap.String("method", metricMethod(c.Request.Method)),
+				zap.String("route", c.FullPath()),
 				zap.Int("status_code", status),
 				zap.Int64("latency_ms", latencyMs),
 				zap.Int64("input_tokens", int64Default(inTok, 0)),

@@ -276,7 +276,8 @@ func LoadAuthConfig(path string) (*AuthConfig, error) {
 	}
 	var cfg AuthConfig
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("auth: parse config %q: %w", path, err)
+		// Kind and position only: the error is logged, and the file is about keys.
+		return nil, fmt.Errorf("auth: parse config %q: %s", path, yamlErrorAt(err))
 	}
 	return &cfg, nil
 }
@@ -373,7 +374,19 @@ func ProvidersFromConfig(cfg *config.Config) (Provider, Provider, *DynamicKeyPro
 	}
 
 	// Build admin provider (/admin/* endpoints).
-	adminProvider, err := buildAdminProvider(authCfg.Admin.Mode, dynProv != nil)
+	var err error
+	if cfg.AdminTokensFile != "" {
+		switch authCfg.Admin.Mode {
+		case "", AuthModeNone, AuthModeAPIKey:
+		default:
+			return nil, nil, nil, fmt.Errorf("auth: unknown admin auth mode %q — supported: none, api-key", authCfg.Admin.Mode)
+		}
+		// Without auth.yaml the admin mode is the default none, not a choice.
+		explicitNone := cfg.AuthConfigFile != "" && authCfg.Admin.Mode == AuthModeNone
+		adminProvider, err = buildScopedAdminProvider(cfg.AdminTokensFile, explicitNone)
+	} else {
+		adminProvider, err = buildAdminProvider(authCfg.Admin.Mode, dynProv != nil)
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -417,6 +430,26 @@ func buildAdminProvider(mode AuthMode, hasDynamicAPI bool) (Provider, error) {
 	default:
 		return nil, fmt.Errorf("auth: unknown admin auth mode %q — supported: none, api-key", mode)
 	}
+}
+
+// buildScopedAdminProvider creates the admin provider of an admin tokens
+// file. It refuses HIVENET_ROUTER_ADMIN_API_KEYS alongside the file: those
+// keys reach every admin route, so one forgotten next to the scoped tokens
+// would undo them. It also refuses admin.mode none in auth.yaml, which asks
+// for no admin authentication at all.
+func buildScopedAdminProvider(path string, adminModeNone bool) (Provider, error) {
+	if strings.TrimSpace(os.Getenv("HIVENET_ROUTER_ADMIN_API_KEYS")) != "" {
+		return nil, fmt.Errorf("auth: HIVENET_ROUTER_ADMIN_API_KEYS is set together with the admin tokens file %s: its keys reach every admin route and would undo the scoped tokens; move them to the file (with scope all if a job needs every route) and unset it", path)
+	}
+	if adminModeNone {
+		return nil, fmt.Errorf("auth: admin.mode none in auth.yaml contradicts the admin tokens file %s: remove one of them", path)
+	}
+	p, err := NewScopedAdminProvider(path)
+	if err != nil {
+		return nil, err
+	}
+	log.Infof("Auth: admin tokens from %s (%d token(s), each limited to its scopes)", path, p.Count())
+	return p, nil
 }
 
 // insecureAdminAllowed reports whether the operator explicitly opted into
