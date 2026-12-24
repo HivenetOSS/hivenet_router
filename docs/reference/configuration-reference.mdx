@@ -515,9 +515,9 @@ Two things a client could keep a request open with for as long as it liked are b
 | Setting | Default | Bounds |
 | --- | --- | --- |
 | `HIVENET_ROUTER_CLIENT_BODY_TIMEOUT` | `60s` | How long the whole request body of an inference request may take to arrive. After it the request gets `408 request_timeout` and its connection is closed |
-| `HIVENET_ROUTER_CLIENT_WRITE_TIMEOUT` | `60s` | How long one write of an answer to the client may take. A stream may last as long as it produces output the client reads; a client that stops reading has its answer ended, streamed or not |
+| `HIVENET_ROUTER_CLIENT_WRITE_TIMEOUT` | `60s` | How long the writes of an answer may wait for the client to take them. A stream may last as long as it produces output the client reads; a client that stops reading, or that takes a few bytes now and then, has its answer ended once its writes have waited this long in a row, streamed or not. The count starts again whenever the client catches up |
 
-Only the slow client pays. Without them such a request stayed in flight for ever: it held every drain to its full grace, and a client with a valid key could raise the load an autoscaler reads at will. `0` removes a bound. Raise the body timeout for clients that upload large bodies over slow links (the default needs about 1.4 Mbit/s for a body of the maximum size).
+Both apply on the HTTP API port, with or without a separate admin listener (`--admin-addr`). Only the slow client pays. Without them such a request stayed in flight for ever: it held every drain to its full grace, and a client with a valid key could raise the load an autoscaler reads at will. `0` removes a bound. Raise the body timeout for clients that upload large bodies over slow links (the default needs about 1.4 Mbit/s for a body of the maximum size).
 
 `hivenet_draining` is `1` during the drain, and `hivenet_requests_in_flight` shows what is left (see [Router load](/observability/prometheus-metrics#router-load)).
 
@@ -763,7 +763,7 @@ These settings do not have equivalent router command-line flags.
 | `HIVENET_ROUTER_ADMIT_FROM_ENGINE_KV` | `true` | When a policy sets no `admit_budget_tokens`, take the occupancy budget from the KV-cache size the engines report (vLLM, SGLang); `false` applies the budget only when the policy sets it |
 | `HIVENET_ROUTER_FORWARD_SLOT_WAIT` | `5s` | How long a request above its pool's share waits for one of the `--max-concurrent` forward slots before it gets `429 concurrency_limit_exceeded` with `Retry-After: 1`. `0` waits until the request's deadline. See [Concurrent forwards](#concurrent-forwards) |
 | `HIVENET_ROUTER_CLIENT_BODY_TIMEOUT` | `60s` | How long the whole body of an inference request may take to arrive before the request gets `408` and its connection is closed. `0` removes the bound. See [Slow clients](#slow-clients) |
-| `HIVENET_ROUTER_CLIENT_WRITE_TIMEOUT` | `60s` | How long one write of an answer to a client may take before the answer is ended. `0` removes the bound. See [Slow clients](#slow-clients) |
+| `HIVENET_ROUTER_CLIENT_WRITE_TIMEOUT` | `60s` | How long the writes of an answer may wait for a client that does not read before the answer is ended. `0` removes the bound. See [Slow clients](#slow-clients) |
 | `HIVENET_ROUTER_DEFAULT_MAX_INFLIGHT_PER_REPLICA` | `8` | Requests in flight per healthy replica for a model with no occupancy bound (no `admit_budget_tokens`, no `max_inflight`, no engine KV-cache size) served by agents; a model served only by a provider is not limited. `0` disables it |
 | `HIVENET_ROUTER_RPM_BURST_SECONDS` | `0` | RPM bucket burst window in seconds; `0` keeps a full minute of burst capacity, valid range `[0, 60)` |
 | `HIVENET_ROUTER_ALLOW_INSECURE_ADMIN` | `false` | Set to `true` to permit unauthenticated `/admin/*` endpoints when administrator mode is `none`; development and testing only |

@@ -182,10 +182,11 @@ func (s *Server) SetClientTimeouts(body, write time.Duration) {
 	s.clientWriteTimeout.Store(int64(max(write, 0)))
 }
 
-// clientWriteDeadline gives every write of a response on the HTTP API port
-// clientWriteTimeout to go through. The deadline is set when the request
-// starts, moved before each write and flush, and set once more when the
-// handler returns, for the server's final flush.
+// clientWriteDeadline ends, on the HTTP API port, the answer of a client that
+// keeps it waiting for clientWriteTimeout (see deadlineWriter). The deadline
+// is set when the request starts, before each write and flush with what is
+// left of the wait, and once more when the handler returns, for the server's
+// final flush.
 func (s *Server) clientWriteDeadline(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d := time.Duration(s.clientWriteTimeout.Load())
@@ -194,40 +195,102 @@ func (s *Server) clientWriteDeadline(next http.Handler) http.Handler {
 			return
 		}
 		dw := &deadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w), d: d}
-		dw.arm(true)
-		defer dw.arm(true)
+		_ = dw.rc.SetWriteDeadline(time.Now().Add(d))
+		defer dw.finish()
 		next.ServeHTTP(dw, r)
 	})
 }
 
-// deadlineWriter moves the connection's write deadline before each write.
+// errClientNotReading is what a write gets once the client has kept the
+// answer waiting for the whole write timeout.
+var errClientNotReading = errors.New("the client is not reading its answer")
+
+// deadlineWriter ends the answer of a client that does not read it.
+//
+// It adds up the time writes spend waiting for the client's connection to
+// take them. A write the connection takes at once shows the client has
+// caught up and starts the count again. Once writes have waited d in a row,
+// the answer is over: that write and every later one fail at once, so the
+// handler returns and the connection is closed.
+//
+// One write blocked for d is the simple case. Counting the wait of several
+// writes also ends a client that takes a few bytes now and then: its buffers
+// go on absorbing a little, each write gets through within d, and with a
+// deadline per write the request would stay open, and keep a router from
+// stopping, for as long as that client liked.
 type deadlineWriter struct {
 	http.ResponseWriter
-	rc   *http.ResponseController
-	d    time.Duration
-	last time.Time
+	rc *http.ResponseController
+	d  time.Duration
+
+	mu     sync.Mutex
+	waited time.Duration // time writes spent waiting since the client last kept up
+	dead   bool
 }
 
-// arm moves the write deadline to d from now. Unless forced it does so at
-// most once a second: a stream writes many small chunks, and the deadline
-// does not need that precision.
-func (w *deadlineWriter) arm(force bool) {
-	if now := time.Now(); force || now.Sub(w.last) >= time.Second {
-		w.last = now
-		_ = w.rc.SetWriteDeadline(now.Add(w.d))
+// slowWrite is the least a write takes to count as waiting for the client.
+func (w *deadlineWriter) slowWrite() time.Duration { return min(time.Second, w.d/4) }
+
+// begin gives the next write what is left of the wait, or reports that the
+// answer is over.
+func (w *deadlineWriter) begin() (time.Time, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.dead {
+		return time.Time{}, false
+	}
+	now := time.Now()
+	_ = w.rc.SetWriteDeadline(now.Add(w.d - w.waited))
+	return now, true
+}
+
+// end counts what a write took.
+func (w *deadlineWriter) end(start time.Time, err error) {
+	took := time.Since(start)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch {
+	case err != nil:
+		w.dead = true
+	case took >= w.slowWrite():
+		if w.waited += took; w.waited >= w.d {
+			w.dead = true
+		}
+	default:
+		w.waited = 0
+	}
+	if w.dead {
+		// Whatever is still written to this connection fails at once.
+		_ = w.rc.SetWriteDeadline(time.Now())
 	}
 }
 
 func (w *deadlineWriter) Write(p []byte) (int, error) {
-	w.arm(false)
-	return w.ResponseWriter.Write(p)
+	start, ok := w.begin()
+	if !ok {
+		return 0, errClientNotReading
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.end(start, err)
+	return n, err
 }
 
 // Flush implements http.Flusher, which streamed responses need.
 func (w *deadlineWriter) Flush() {
-	w.arm(false)
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+	start, ok := w.begin()
+	if !ok {
+		return
+	}
+	w.end(start, w.rc.Flush())
+}
+
+// finish leaves the server the write timeout to send the end of an answer
+// that was read; for one that was not, nothing more is waited for.
+func (w *deadlineWriter) finish() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.dead {
+		_ = w.rc.SetWriteDeadline(time.Now().Add(w.d))
 	}
 }
 
@@ -703,7 +766,10 @@ func (c *limitConn) Close() error {
 // minimum) and re-reads the certificate every CertReloadInterval. Call it
 // before Listen or Start.
 func (s *Server) SetAdminListener(addr string, certs *CertReloader) {
-	s.httpServer.Handler = unreadBodyCloser(s.onlyPaths(false))
+	// The HTTP API port keeps the write timeout of its clients' answers:
+	// without it here, a router with an admin listener would never end the
+	// answer of a client that does not read.
+	s.httpServer.Handler = unreadBodyCloser(s.clientWriteDeadline(s.onlyPaths(false)))
 	s.adminServer = &http.Server{
 		Addr:                         addr,
 		Handler:                      unreadBodyCloser(s.onlyPaths(true)),

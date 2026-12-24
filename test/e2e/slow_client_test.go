@@ -105,6 +105,18 @@ func TestSlowClient_BodyNotSentInTimeIsEnded(t *testing.T) {
 // timeout, for a stream and for a single large body: the request leaves the
 // in-flight count instead of staying there for ever.
 func TestSlowClient_AnswerNotReadIsEnded(t *testing.T) {
+	answerNotReadIsEnded(t, nil)
+}
+
+// The same on a router with a separate admin listener, as a pool of routers
+// runs: that listener rebuilds the handler of the HTTP API port, and the
+// write timeout must still be part of it.
+func TestSlowClient_AnswerNotReadIsEnded_WithAdminListener(t *testing.T) {
+	answerNotReadIsEnded(t, func(c *config.Config) { c.AdminAddr = fmt.Sprintf("127.0.0.1:%d", freePort(t)) })
+}
+
+func answerNotReadIsEnded(t *testing.T, more func(*config.Config)) {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping e2e stack in -short mode")
 	}
@@ -113,6 +125,9 @@ func TestSlowClient_AnswerNotReadIsEnded(t *testing.T) {
 	cfg := routerConfig(t, routerOpts{Mutate: func(c *config.Config) {
 		c.ClientWriteTimeout = time.Second
 		c.RequestTimeout = time.Minute
+		if more != nil {
+			more(c)
+		}
 	}})
 	base, r, _ := launchRouter(t, cfg)
 	startAgent(t, cfg, backend.URL, filepath.Join(t.TempDir(), "agent.key"))
