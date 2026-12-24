@@ -126,6 +126,15 @@ func (h *Handlers) WakeHold() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		// A dedicated request whose key names its own provider account is
+		// not held: dedicated replicas do not scale to zero, so an empty
+		// pool means they are down, and the client set the provider up for
+		// exactly that. The processor sends it there at once, as it did
+		// before dedicated requests were held.
+		if requestPool(c) != "" && requestExternalFallback(c) != nil {
+			c.Next()
+			return
+		}
 		if budget == 0 {
 			budget = h.wakeCfg.Budget
 		}

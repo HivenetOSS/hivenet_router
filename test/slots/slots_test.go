@@ -110,7 +110,13 @@ func TestShare(t *testing.T) {
 		admitted                                 bool
 		want                                     int
 	}{
-		{"no replica", 0, 37, 0, 0, 8, true, 0},
+		// No healthy replica: what one replica would take, so a request about
+		// to fail, or going to the client's own provider, does not wait
+		// behind the other pools. Never unbounded.
+		{"no replica: one replica's max_inflight", 0, 37, 0, 0, 8, true, 37},
+		{"no replica: one replica's default", 0, 0, 0, 0, 8, true, 8},
+		{"no replica: a token budget does not lift it", 0, 0, 400000, 900000, 8, true, 8},
+		{"no replica, default disabled", 0, 0, 0, 0, 0, true, 0},
 		{"max_inflight", 2, 37, 0, 0, 8, true, 74},
 		{"max_inflight wins over a budget", 2, 37, 400000, 900000, 8, true, 74},
 		{"policy token budget", 2, 0, 400000, 0, 8, true, slots.Unbounded},
@@ -410,5 +416,119 @@ func TestSlots_OverRequestGetsNoFreeSlot(t *testing.T) {
 	r2()
 	if total, _, _ := s.InUse("a"); total != 0 || s.Waiting() != 0 {
 		t.Fatalf("in use %d, waiting %d; want 0 and 0", total, s.Waiting())
+	}
+}
+
+// At the ceiling on all slots a new request is refused at once, whatever its
+// pool and its share, and it takes no place in the queue; a slot that frees
+// lets the next one in.
+func TestSlots_CeilingRefusesAtOnce(t *testing.T) {
+	sh := &shares{m: map[string]int{"a": 10, "b": 10, "c": 10}}
+	s := slots.New(1, sh.get).WithCeiling(4)
+	take(t, s, "a")
+	take(t, s, "a")
+	releaseB := take(t, s, "b")
+	take(t, s, "b") // 4 held: the ceiling
+
+	for _, pool := range []string{"c", "a"} {
+		ticket := s.Join(pool)
+		if !ticket.Full() {
+			t.Fatalf("pool %s joined at the ceiling without being refused", pool)
+		}
+		start := time.Now()
+		if release, ok := ticket.Wait(context.Background(), far); ok {
+			release()
+			t.Fatalf("pool %s got a slot above the ceiling", pool)
+		}
+		if d := time.Since(start); d > 50*time.Millisecond {
+			t.Fatalf("pool %s waited %v at the ceiling, want a refusal at once", pool, d)
+		}
+	}
+	if n := s.Waiting(); n != 0 {
+		t.Fatalf("%d requests wait after refusals at the ceiling, want 0", n)
+	}
+	if total, _, _ := s.InUse(""); total != 4 {
+		t.Fatalf("total = %d, want 4", total)
+	}
+
+	releaseB()
+	if s.Join("c").Full() {
+		t.Fatal("refused with a slot free under the ceiling")
+	}
+}
+
+// One pool holds at most half of the ceiling within its share, however large
+// the share is: alone it cannot bring the router to the ceiling, and the
+// other pools keep their room.
+func TestSlots_OnePoolTakesAtMostHalfTheCeiling(t *testing.T) {
+	sh := &shares{m: map[string]int{"big": slots.Unbounded, "small": 2}}
+	s := slots.New(1, sh.get).WithCeiling(8)
+	for i := 0; i < 4; i++ {
+		take(t, s, "big") // half of the ceiling, within its share
+	}
+	take(t, s, "big")    // one more, from the overflow (the limit of 1)
+	blocked(t, s, "big") // no more: it waits, it is not refused
+	if total, over, held := s.InUse("big"); total != 5 || over != 1 || held != 5 {
+		t.Fatalf("total %d, overflow %d, big %d; want 5, 1, 5", total, over, held)
+	}
+	take(t, s, "small")
+	take(t, s, "small")
+	if s.Join("small").Full() {
+		t.Fatal("the other pool is refused while the router is under its ceiling")
+	}
+}
+
+// Without a ceiling nothing is refused: the shares alone bound the slots.
+func TestSlots_NoCeilingByDefault(t *testing.T) {
+	sh := &shares{m: map[string]int{"a": 1000}}
+	s := slots.New(1, sh.get)
+	for i := 0; i < 1000; i++ {
+		if s.Join("a").Full() {
+			t.Fatalf("refused at %d without a ceiling", i)
+		}
+	}
+}
+
+// When several slots of a pool's share free up together, every waiter of the
+// pool that now fits is served at once: a waiter that takes a slot passes the
+// turn to the pool's next one, which does not wait for its next recheck.
+func TestSlots_SlotsFreedTogetherServeEveryWaiter(t *testing.T) {
+	sh := &shares{m: map[string]int{"p": 10}}
+	s := slots.New(1, sh.get)
+	defer take(t, s, "x")() // the overflow is full
+	var held []func()
+	for i := 0; i < 10; i++ {
+		held = append(held, take(t, s, "p"))
+	}
+	const n = 10
+	var tickets []*slots.Ticket
+	for i := 0; i < n; i++ {
+		tickets = append(tickets, s.Join("p")) // above the share: they wait
+	}
+	waits := make(chan time.Duration, n)
+	var start atomic.Int64
+	for _, tk := range tickets {
+		go func() {
+			if _, ok := tk.Wait(context.Background(), far); !ok {
+				waits <- -1
+				return
+			}
+			waits <- time.Duration(time.Now().UnixNano() - start.Load())
+		}()
+	}
+	time.Sleep(200 * time.Millisecond) // all parked
+	start.Store(time.Now().UnixNano())
+	for _, release := range held { // 10 slots of the share freed in the same instant
+		release()
+	}
+	for i := 0; i < n; i++ {
+		select {
+		case d := <-waits:
+			if d < 0 || d > 300*time.Millisecond {
+				t.Fatalf("a waiter got its slot after %v with slots of its share free, want at once", d)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("a waiter never got its slot")
+		}
 	}
 }

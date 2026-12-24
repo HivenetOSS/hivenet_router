@@ -102,6 +102,10 @@ A client that disconnects while held is recorded with status `499` in the audit 
 
 Each held request keeps its request body in memory, so `--wake-hold-max-total` bounds that memory. A request beyond any limit gets `503 model_waking` at once and is not counted in the pending demand.
 
+The total is not shared between clients: a client that holds requests for many models at zero at once can use all of it (10 models at 100 each), and another client's request for a model at zero is then refused without being held, so it does not wake its model. A router that serves many clients needs a bound on how many models one client may wake at once, below the total divided by `--wake-hold-max`.
+
+A request for a client's [dedicated replicas](/routing/dedicated-replicas) is not held when its API key names the client's own provider account (`external_fallback`): dedicated replicas do not scale to zero, so an empty pool means they are down, and the request goes to the provider at once.
+
 The fair share only limits owners that already hold requests. An owner that arrives first may take every slot while it is alone; an owner that arrives later then gets a slot only when one frees up (a held request is released, expires or its client leaves), and from then on the share applies. Requests with no API key (no authentication) and admin keys each count as one owner.
 
 The fair share moves with the owners that hold requests. With `--wake-hold-max 100`, one owner alone may hold 100; when a second owner arrives, each may hold 50; with four, 25 each. A request already held is never dropped when another owner arrives: an owner above its new share is refused new holds until it is back within it. Several API keys of one owner share one owner share, so an owner cannot take a model's holds with many keys.

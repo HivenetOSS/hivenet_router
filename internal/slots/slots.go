@@ -13,8 +13,16 @@
 // a slot at once, whatever the other pools use. The global limit bounds only
 // the slots taken above the shares (the overflow): a request above its
 // pool's share takes a slot while the overflow is under the limit, and waits
-// otherwise, in arrival order. A pool with no share (no healthy replica, a
-// request served by an external provider) uses the overflow only.
+// otherwise, in arrival order. A pool with no healthy replica keeps the
+// share of one replica: its requests are about to fail, or go to the
+// client's own provider, and must not wait behind the other pools for that.
+//
+// The shares add up, so the slots also have a ceiling on all of them
+// together (WithCeiling): it protects the router process, whose memory grows
+// with every request in flight. At the ceiling a new request is refused at
+// once (Ticket.Full), whatever its pool, and nothing waits for it. So that
+// one pool cannot bring the router there alone, a pool holds at most half of
+// the ceiling within its share, however large the share is.
 //
 // The share follows the replicas: it is read at every attempt, and a waiting
 // request rechecks it every second, so replicas that join raise it and
@@ -23,6 +31,7 @@
 package slots
 
 import (
+	"container/list"
 	"context"
 	"math"
 	"strings"
@@ -63,11 +72,15 @@ func SplitExempt(key string) (pool string, exempt bool) {
 //     fallback (0 when it is disabled). Requests the budget did not bound
 //     (Exempt) get this too.
 //
-// A pool with no healthy replica has no share (0).
+// A pool with no healthy replica has the share of one replica, never
+// Unbounded: nothing of it reaches an agent, and what goes to the client's
+// own provider is bounded here alone.
 func Share(replicas, maxInflight, admitBudgetTokens, kvTokens, defaultPerReplica int, admitted bool) int {
 	switch {
+	case replicas <= 0 && maxInflight > 0:
+		return maxInflight
 	case replicas <= 0:
-		return 0
+		return max(defaultPerReplica, 0)
 	case maxInflight > 0:
 		return maxInflight * replicas
 	case admitted && (admitBudgetTokens > 0 || kvTokens > 0):
@@ -83,13 +96,19 @@ const recheck = time.Second
 
 // Slots is safe for concurrent use.
 type Slots struct {
-	limit int
-	share func(pool string) int
+	limit   int
+	ceiling int // on all slots together; 0 = none
+	share   func(pool string) int
 
 	mu       sync.Mutex
+	total    int              // slots held, all pools
 	overflow int              // slots held above a share, all pools
 	pools    map[string]*held // pool → slots it holds
-	waiters  []*waiter        // requests waiting, in arrival order
+	// The requests waiting, in arrival order: all of them, and by pool.
+	// Each waiter is in both, so the first of all and the first of a pool
+	// are found, and a waiter is removed, without walking the queue.
+	waiters *list.List
+	byPool  map[string]*list.List
 }
 
 type held struct {
@@ -100,6 +119,9 @@ type held struct {
 type waiter struct {
 	pool string
 	wake chan struct{} // buffered 1: a wake is never lost and never blocks
+	// Its places in the queue of all waiters and in its pool's; nil once
+	// it has left them.
+	all, inPool *list.Element
 }
 
 // New returns Slots with the global limit on the overflow (> 0) and share,
@@ -110,8 +132,18 @@ func New(limit int, share func(pool string) int) *Slots {
 	if share == nil {
 		share = func(string) int { return 0 }
 	}
-	return &Slots{limit: limit, share: share, pools: make(map[string]*held)}
+	return &Slots{limit: limit, share: share, pools: make(map[string]*held), waiters: list.New(), byPool: make(map[string]*list.List)}
 }
+
+// WithCeiling sets the ceiling on all slots together (0 or less: none) and
+// returns s. Call it before the slots are used.
+func (s *Slots) WithCeiling(n int) *Slots {
+	s.ceiling = max(n, 0)
+	return s
+}
+
+// Ceiling returns the ceiling on all slots together, 0 when there is none.
+func (s *Slots) Ceiling() int { return s.ceiling }
 
 // Ticket is a request's place at the slots, taken in arrival order by Join.
 type Ticket struct {
@@ -119,7 +151,14 @@ type Ticket struct {
 	pool string
 	me   *waiter // nil once a slot is held, or when it never waited
 	held bool
+	full bool
 }
+
+// Full reports that the slots were at their ceiling when the request joined:
+// it has no slot and no place in the queue, and Wait returns false at once.
+// The caller refuses the request so that the client retries, on another
+// router when there is one.
+func (t *Ticket) Full() bool { return t.full }
 
 // Join takes the request's place at the slots without waiting: a slot at
 // once when its pool is within its share, or when no one waits and the
@@ -130,12 +169,22 @@ func (s *Slots) Join(pool string) *Ticket {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := &Ticket{s: s, pool: pool}
+	if s.ceiling > 0 && s.total >= s.ceiling {
+		t.full = true
+		return t
+	}
 	if s.take(pool, share, nil) {
 		t.held = true
 		return t
 	}
 	t.me = &waiter{pool: pool, wake: make(chan struct{}, 1)}
-	s.waiters = append(s.waiters, t.me)
+	t.me.all = s.waiters.PushBack(t.me)
+	q := s.byPool[pool]
+	if q == nil {
+		q = list.New()
+		s.byPool[pool] = q
+	}
+	t.me.inPool = q.PushBack(t.me)
 	return t
 }
 
@@ -153,6 +202,9 @@ func (s *Slots) Acquire(ctx context.Context, deadline time.Time, pool string) (r
 // once per ticket.
 func (t *Ticket) Wait(ctx context.Context, deadline time.Time) (release func(), ok bool) {
 	s := t.s
+	if t.full {
+		return nil, false
+	}
 	over := func() bool { return ctx.Err() != nil || !time.Now().Before(deadline) }
 	if t.held {
 		if over() {
@@ -181,6 +233,11 @@ func (t *Ticket) Wait(ctx context.Context, deadline time.Time) (release func(), 
 		s.mu.Lock()
 		if s.take(t.pool, share, t.me) {
 			s.remove(t.me)
+			// Pass the turn: slots of the share freed together signal the
+			// pool's first waiter once each, and until it has run it is
+			// still the first. The next one rechecks, and sleeps again
+			// when there is no room for it.
+			s.wakeFirst(t.pool)
 			s.mu.Unlock()
 			var once sync.Once
 			return func() { once.Do(func() { s.release(t.pool) }) }, true
@@ -204,19 +261,28 @@ func (t *Ticket) Wait(ctx context.Context, deadline time.Time) (release func(), 
 // place in the queue (nil when it has not waited): above the share, only the
 // first waiter, or a caller when no one waits, may take an overflow slot.
 func (s *Slots) take(pool string, share int, me *waiter) bool {
+	if s.ceiling > 0 {
+		if s.total >= s.ceiling {
+			return false
+		}
+		// One pool never holds more than half of the ceiling within its
+		// share: the rest is for the other pools.
+		share = min(share, max(s.ceiling/2, 1))
+	}
 	h := s.pools[pool]
 	if h == nil {
 		h = &held{}
 	}
 	switch {
 	case h.n-h.overflow < share:
-	case s.overflow < s.limit && (len(s.waiters) == 0 || s.waiters[0] == me):
+	case s.overflow < s.limit && (s.waiters.Len() == 0 || (me != nil && s.waiters.Front() == me.all)):
 		h.overflow++
 		s.overflow++
 	default:
 		return false
 	}
 	h.n++
+	s.total++
 	s.pools[pool] = h
 	return true
 }
@@ -229,6 +295,7 @@ func (s *Slots) release(pool string) {
 		return
 	}
 	h.n--
+	s.total--
 	// A pool's slots are alike: whichever of its requests ends, it gives back
 	// an overflow slot first, if it holds one.
 	if h.overflow > 0 {
@@ -238,6 +305,11 @@ func (s *Slots) release(pool string) {
 	} else {
 		// A slot within the share: the pool's first waiter may now be within it.
 		s.wakeFirst(pool)
+		if s.ceiling > 0 && s.total == s.ceiling-1 {
+			// The slots were at their ceiling: the first waiter may have
+			// been stopped by that alone.
+			s.wakeFirst("")
+		}
 	}
 	if h.n == 0 {
 		delete(s.pools, pool)
@@ -247,14 +319,16 @@ func (s *Slots) release(pool string) {
 // wakeFirst wakes the first waiter, or the first of pool when pool is not "".
 // Called with s.mu held.
 func (s *Slots) wakeFirst(pool string) {
-	for _, w := range s.waiters {
-		if pool == "" || w.pool == pool {
-			select {
-			case w.wake <- struct{}{}:
-			default:
-			}
-			return
-		}
+	q := s.waiters
+	if pool != "" {
+		q = s.byPool[pool]
+	}
+	if q == nil || q.Len() == 0 {
+		return
+	}
+	select {
+	case q.Front().Value.(*waiter).wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -268,17 +342,20 @@ func (s *Slots) giveUp(w *waiter) {
 // remove takes w out of the queue, with s.mu held. When w was first and an
 // overflow slot is free, the next waiter gets its turn.
 func (s *Slots) remove(w *waiter) {
-	if w == nil {
+	if w == nil || w.all == nil {
 		return
 	}
-	for i, x := range s.waiters {
-		if x == w {
-			s.waiters = append(s.waiters[:i], s.waiters[i+1:]...)
-			if i == 0 && s.overflow < s.limit {
-				s.wakeFirst("")
-			}
-			return
+	first := s.waiters.Front() == w.all
+	s.waiters.Remove(w.all)
+	if q := s.byPool[w.pool]; q != nil {
+		q.Remove(w.inPool)
+		if q.Len() == 0 {
+			delete(s.byPool, w.pool)
 		}
+	}
+	w.all, w.inPool = nil, nil
+	if first && s.overflow < s.limit {
+		s.wakeFirst("")
 	}
 }
 
@@ -287,18 +364,15 @@ func (s *Slots) remove(w *waiter) {
 func (s *Slots) InUse(pool string) (total, overflow, held int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, h := range s.pools {
-		total += h.n
-	}
 	if h := s.pools[pool]; h != nil {
 		held = h.n
 	}
-	return total, s.overflow, held
+	return s.total, s.overflow, held
 }
 
 // Waiting returns how many requests wait for a slot.
 func (s *Slots) Waiting() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.waiters)
+	return s.waiters.Len()
 }

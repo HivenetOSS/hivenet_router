@@ -476,6 +476,12 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := validateReadiness(cfg, keyRegistry); err != nil {
 		return nil, err
 	}
+	if cfg.MaxConcurrentForwards <= 0 {
+		return nil, fmt.Errorf("--max-concurrent must be > 0, got %d", cfg.MaxConcurrentForwards)
+	}
+	if cfg.MaxForwards < 0 || (cfg.MaxForwards != 0 && cfg.MaxForwards < cfg.MaxConcurrentForwards) {
+		return nil, fmt.Errorf("--max-forwards must be 0 (no ceiling) or at least --max-concurrent (%d), got %d", cfg.MaxConcurrentForwards, cfg.MaxForwards)
+	}
 	applyKeyVersioning(cfg, keyRegistry) // before the key store is loaded
 	salter, err := newCacheSalter(cfg)
 	if err != nil {
@@ -888,6 +894,8 @@ func (r *Router) Start() (err error) {
 		WithCacheSalter(r.salter),
 		WithMaxResponseBytes(r.cfg.MaxAgentResponseBytes),
 		WithForwardShare(r.forwardShare),
+		WithForwardCeiling(r.cfg.MaxForwards),
+		WithForwardSlotWait(r.cfg.ForwardSlotWait),
 		WithOnAgentRouted(func(poolKey string) {
 			if r.demandFeed != nil {
 				r.demandFeed.MarkRouted(poolKey)
@@ -1700,16 +1708,14 @@ func newWakeHolder(cfg *config.Config, rd *redirect.Redirector, agents *AgentReg
 // its token budget (the policy's admit_budget_tokens or the KV-cache size
 // the pool's engines report) for the requests that went through it, else
 // the router's default per replica. key is a pool key, or slots.Exempt of
-// one for the requests the admission gate did not bound. 0 when the pool
-// has no healthy replica: its requests (a provider fallback, a request about
-// to fail) use the global limit only.
+// one for the requests the admission gate did not bound. A pool with no
+// healthy replica keeps the share of one replica: its requests (about to
+// fail, or going to the client's own provider) do not wait behind the other
+// pools.
 func (r *Router) forwardShare(key string) int {
 	poolKey, exempt := slots.SplitExempt(key)
 	model, pool := domain.SplitPoolKey(poolKey)
 	replicas := r.agents.CountHealthyInPool(model, pool)
-	if replicas == 0 {
-		return 0
-	}
 	var maxInflight, budget int
 	if r.executor != nil {
 		if pol := r.executor.EffectivePolicy(model); pol != nil {
@@ -1717,7 +1723,7 @@ func (r *Router) forwardShare(key string) int {
 		}
 	}
 	kv := 0
-	if maxInflight == 0 && budget == 0 {
+	if replicas > 0 && maxInflight == 0 && budget == 0 {
 		kv = r.EngineKVCapacityForPool(model, pool)
 	}
 	return slots.Share(replicas, maxInflight, budget, kv, r.cfg.DefaultMaxInflightPerReplica, !exempt)

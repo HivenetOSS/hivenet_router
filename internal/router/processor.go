@@ -93,8 +93,10 @@ type RequestProcessor struct {
 	counters         *metrics.UniversalCounterStore
 	// slots caps the forwards in flight, per pool and in total (see package
 	// slots); forwardShare sizes each pool's share (WithForwardShare).
-	slots        *slots.Slots
-	forwardShare func(poolKey string) int
+	slots           *slots.Slots
+	forwardShare    func(poolKey string) int
+	forwardCeiling  int
+	forwardSlotWait time.Duration
 	// providerBaseURLs overrides provider endpoints by name (see
 	// WithProviderBaseURLs); nil = the providers' public APIs.
 	providerBaseURLs map[string]string
@@ -161,7 +163,7 @@ func NewRequestProcessor(
 	for _, opt := range opts {
 		opt(p)
 	}
-	p.slots = slots.New(maxConcurrent, p.forwardShare)
+	p.slots = slots.New(maxConcurrent, p.forwardShare).WithCeiling(p.forwardCeiling)
 	// Guarantee a non-nil closer: with a nil httpHost and no WithPeerCloser override
 	// (tests / misconfiguration), fall back to a no-op so eviction never panics.
 	if p.peers == nil {
@@ -244,6 +246,24 @@ func (p *RequestProcessor) tooLargeError() error {
 	return &responseTooLargeError{domain.NewRouterError(domain.ErrCodeBackendError,
 		fmt.Sprintf("Agent response larger than %d bytes", p.responseLimit()), domain.SourceRouter)}
 }
+
+// WithForwardCeiling sets the ceiling on all forwards in flight, the pools'
+// shares included (config.MaxForwards); 0 or less means none.
+func WithForwardCeiling(n int) ProcessorOption {
+	return func(p *RequestProcessor) { p.forwardCeiling = n }
+}
+
+// WithForwardSlotWait bounds how long a request above its pool's share
+// waits for a forward slot (config.ForwardSlotWait); 0 or less waits until
+// the request's deadline.
+func WithForwardSlotWait(d time.Duration) ProcessorOption {
+	return func(p *RequestProcessor) { p.forwardSlotWait = d }
+}
+
+// forwardRetryAfter is the Retry-After, in seconds, of a request refused at
+// the forward slots (the ceiling, or no slot within the wait): requests in
+// flight end all the time, and a retry may land on another router.
+const forwardRetryAfter = 1
 
 // WithForwardShare sets each pool's share of the forward slots: the forwards
 // a pool (domain.PoolKey) may have in flight whatever the other pools use.
@@ -428,17 +448,51 @@ func (p *RequestProcessor) Start(ctx context.Context) {
 				key = slots.Exempt(key)
 			}
 			ticket := p.slots.Join(key)
+			if ticket.Full() {
+				// The router is at its ceiling of forwards in flight:
+				// refused at once, so that nothing queues behind it and
+				// the client retries, on another router when there is one.
+				p.metrics.ForwardRefused("ceiling")
+				p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
+				re := domain.NewRouterError(domain.ErrCodeNoCapacity, "The router is at its limit of requests in progress; retry", domain.SourceRouter)
+				re.RetryAfter = forwardRetryAfter
+				pending.Error <- re
+				continue
+			}
+			// Above its pool's share a request waits for a slot a short
+			// time only, counted from here, then is told to retry: a queue
+			// that lasted until the request timeout kept the client
+			// waiting for an error and grew without bound. A request
+			// released by a wake keeps its place until its deadline: the
+			// hold limits bound those, and refusing them right after the
+			// wait would turn a wake into a burst of errors.
+			slotDeadline, shortWait := pending.Deadline, false
+			if p.forwardSlotWait > 0 && (pending.Ctx == nil || !policy.ReleasedFromHold(pending.Ctx)) {
+				if d := time.Now().Add(p.forwardSlotWait); d.Before(slotDeadline) {
+					slotDeadline, shortWait = d, true
+				}
+			}
 			go func() {
 				ctx := pending.Ctx
 				if ctx == nil {
 					ctx = context.Background()
 				}
-				release, ok := ticket.Wait(ctx, pending.Deadline)
+				release, ok := ticket.Wait(ctx, slotDeadline)
 				if !ok {
-					if ctx.Err() != nil {
+					// The handler's own deadline ends the context too: only
+					// a context that ended before the deadline is a client
+					// that left (clientGoneOf). A timeout is still counted.
+					if clientGoneOf(pending) {
 						return // the client left: no one reads the answer
 					}
 					p.metrics.TenantRequestFailed(pending.TenantID, pending.KeyID, pending.DeploymentID, pending.Request.Model)
+					if shortWait && time.Now().Before(pending.Deadline) {
+						p.metrics.ForwardRefused("no_slot")
+						re := domain.NewRouterError(domain.ErrCodeConcurrencyLimit, "No forward slot is free for this request; retry", domain.SourceRouter)
+						re.RetryAfter = forwardRetryAfter
+						pending.Error <- re
+						return
+					}
 					pending.Error <- domain.NewRouterError(domain.ErrCodeRequestTimeout, "Request timed out waiting for a forward slot", domain.SourceRouter)
 					return
 				}

@@ -103,7 +103,8 @@ func main() {
 	httpTLSCertFile := flag.String("http-tls-cert-file", cfg.HTTPTLSCertFile, "PEM certificate for HTTPS on --http-port, with --http-tls-key-file; re-read every minute, so a renewed certificate needs no restart. /health and /ready are also served on --metrics-port, in plain HTTP, for probes (env: HIVENET_ROUTER_HTTP_TLS_CERT_FILE)")
 	httpTLSKeyFile := flag.String("http-tls-key-file", cfg.HTTPTLSKeyFile, "PEM private key for HTTPS on --http-port, with --http-tls-cert-file (env: HIVENET_ROUTER_HTTP_TLS_KEY_FILE)")
 	metricsBearerTokenFile := flag.String("metrics-bearer-token-file", "", "Path to file containing a bearer token that /metrics requires (env: HIVENET_ROUTER_METRICS_BEARER_TOKEN); the series name every tenant and key")
-	maxConcurrentForwards := flag.Int("max-concurrent", cfg.MaxConcurrentForwards, "Max forwards to agents in flight above the pools' own shares (a pool may always forward what its replicas take at once: max_inflight × its healthy replicas); requests above their pool's share wait for this limit in arrival order")
+	maxConcurrentForwards := flag.Int("max-concurrent", cfg.MaxConcurrentForwards, "Max forwards to agents in flight above the pools' own shares (a pool may always forward what its replicas take at once: max_inflight × its healthy replicas); requests above their pool's share wait for this limit in arrival order, for at most HIVENET_ROUTER_FORWARD_SLOT_WAIT (5s), then get 429")
+	maxForwards := flag.Int("max-forwards", cfg.MaxForwards, "Ceiling on all forwards to agents in flight, the pools' shares included: at the ceiling a new request gets 503 no_capacity with Retry-After at once, and one pool holds at most half of it within its share. Size it to the router's memory: about 135 KiB per request in flight plus its body. 0 = no ceiling; otherwise at least --max-concurrent (env: HIVENET_ROUTER_MAX_FORWARDS)")
 	policyFile := flag.String("policy-file", cfg.PolicyFile, "Path to routing policy YAML file (optional; omit to use built-in default)")
 	policyModelDir := flag.String("policy-model-dir", cfg.PolicyModelDir, "Path to directory of per-model policy YAML files (optional; env: HIVENET_ROUTER_POLICY_MODEL_DIR)")
 	semanticPinMax := flag.Int("semantic-pin-max", cfg.SemanticPinMax, "Max semantic task pins held in memory; LRU-evicted beyond (env: HIVENET_ROUTER_SEMANTIC_PIN_MAX)")
@@ -277,6 +278,10 @@ func main() {
 	if *maxConcurrentForwards <= 0 {
 		log.Fatalf("--max-concurrent must be > 0, got %d", *maxConcurrentForwards)
 	}
+	if *maxForwards != 0 && *maxForwards < *maxConcurrentForwards {
+		log.Fatalf("--max-forwards must be 0 (no ceiling) or at least --max-concurrent (%d), got %d", *maxConcurrentForwards, *maxForwards)
+	}
+	cfg.MaxForwards = *maxForwards
 	switch {
 	case *wakeHoldBudget <= 0:
 		log.Fatalf("--wake-hold-budget must be > 0, got %v", *wakeHoldBudget)
@@ -393,6 +398,7 @@ func main() {
 	log.Info("Queue & Timeouts:")
 	log.Infof("  Queue size:          %d", cfg.QueueSize)
 	log.Infof("  Max concurrent fwd:  %d", cfg.MaxConcurrentForwards)
+	log.Infof("  Max forwards:        %d (0 = no ceiling)", cfg.MaxForwards)
 	log.Infof("  Request timeout:     %v", cfg.RequestTimeout)
 	log.Info("Health & Heartbeat:")
 	log.Infof("  Health check freq:   %v", cfg.HealthCheckInterval)

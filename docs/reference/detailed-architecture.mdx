@@ -860,7 +860,8 @@ Hivenet Router has several independent limits.
 | --- | --: | --- |
 | HTTP enqueue wait | `5s` | Prevents handlers from blocking indefinitely on a full queue |
 | Global request queue | `100` | Bounds pending processor work |
-| Concurrent forwards | `50` | Bounds router forwarding goroutines |
+| Forwards above the pools' shares (`--max-concurrent`) | `50` | Bounds the forwards of requests above their pool's share, or with no share |
+| All forwards (`--max-forwards`) | `4000` | Bounds the requests in flight, and with them the router's memory |
 | Occupancy wait queue (`--admission-queue-depth`) | Follows `--queue-depth`, normally `30` per model | Bounds requests waiting at admission for room in the occupancy budget |
 | Declared-capacity wait queue (`--queue-depth`) | `30` per model | Bounds routing-stage waiters for embedded or test agents with positive declared capacity |
 | Occupancy budget (B2) | Engine KV capacity × `0.90` for vLLM and SGLang; `8` requests in flight per replica otherwise | Bounds work per model |

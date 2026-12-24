@@ -711,7 +711,8 @@ Retry-After: 1
 This response is used when either:
 
 - the request would exceed the model's token-weighted occupancy budget or `max_inflight` limit and capacity did not become available while it waited: up to half the request timeout in the per-model wait queue (`--queue-depth`), or up to `HIVENET_ROUTER_ADMIT_PARK_TIMEOUT` when that queue is full or disabled; or
-- aggregate healthy-pool engine pressure breached a configured `shed_if` threshold before queueing.
+- aggregate healthy-pool engine pressure breached a configured `shed_if` threshold before queueing; or
+- the request was above its pool's share of the [forward slots](/reference/configuration-reference#concurrent-forwards) and none of the `--max-concurrent` slots freed up within `HIVENET_ROUTER_FORWARD_SLOT_WAIT` (default `5s`). The message is `No forward slot is free for this request; retry`. This concerns endpoints the occupancy budget does not cover (embeddings, rerank, `count_tokens`) and requests sent to the client's own provider.
 
 ```json
 {
@@ -788,6 +789,7 @@ Healthy, filter-compatible agents exist, but none could take the request. This h
 
 - every eligible agent has reached its declared capacity. Only agents with a declared capacity, such as in embedded or test setups, have one; routers ignore the agent's `--capacity` flag.
 - the forward hit a libp2p resource limit on the agent connection. The router treats the agent as busy and retries on another agent; `no_capacity` is returned when no other agent takes the request.
+- the router is at its ceiling of forwards in flight ([`--max-forwards`](/reference/configuration-reference#concurrent-forwards)). The request is refused at once, with `Retry-After: 1` and the message `The router is at its limit of requests in progress; retry`. Retry it: requests in flight end all the time, and behind a load balancer the retry may reach another router.
 
 ```json
 {

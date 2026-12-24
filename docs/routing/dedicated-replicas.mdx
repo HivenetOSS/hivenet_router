@@ -50,7 +50,7 @@ A pool is the replicas of a model that serve the same clients: the shared replic
 | Keys | No `reservation` | `reservation: acme` |
 | [Occupancy budget](/routing/admission-control#b2-pool-occupancy) and `max_inflight` | Scaled by the pool's healthy replicas | Scaled by the pool's healthy replicas |
 | Front-door shed (`shed_if`) | The pool's engine pressure | The pool's engine pressure |
-| [Forward slots](/reference/configuration-reference#concurrent-forwards) | A share of `max_inflight` × the pool's healthy replicas, never taken by another pool | The same, for the reservation's replicas |
+| [Forward slots](/reference/configuration-reference#concurrent-forwards) | A share of `max_inflight` × the pool's healthy replicas, never taken by another pool | The same, for the reservation's replicas. With no healthy replica, the share of one, so a request about to fail, or going to the client's own provider, does not wait behind other clients |
 | Per-key serverless caps (`max_occupancy_share`, ITPM, OTPM) | As the policy's `mode` says | Never: the reservation is the entitlement |
 | [Cross-site redirect](/routing/cross-site-redirect) | Yes | Never: the replicas are the client's own |
 | [Hold at zero](/routing/hold-at-zero) | Yes | Yes, for the pool's own replicas |

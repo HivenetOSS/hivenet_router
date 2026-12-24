@@ -30,6 +30,10 @@ func WithReleasedFromHold(ctx context.Context, onSlot func()) context.Context {
 	return context.WithValue(ctx, releasedFromHoldKey{}, &onSlot)
 }
 
+// ReleasedFromHold reports whether ctx is the context of a request released
+// by a wake (WithReleasedFromHold).
+func ReleasedFromHold(ctx context.Context) bool { return releasedFromHold(ctx) }
+
 func releasedFromHold(ctx context.Context) bool {
 	_, ok := ctx.Value(releasedFromHoldKey{}).(*func())
 	return ok

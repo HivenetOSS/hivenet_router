@@ -1593,6 +1593,9 @@ func writeErrorResponse(c *gin.Context, pending *domain.PendingRequest, err erro
 	if re.Code == domain.ErrCodeTokenLimitExceeded {
 		c.Header(headerRateLimitRemainingTokens, "0")
 	}
+	if re.RetryAfter > 0 {
+		c.Header("Retry-After", strconv.Itoa(re.RetryAfter))
+	}
 	c.Set(auditKeyErrorCode, string(re.Code))
 	setRootSpanError(c, re)
 	c.JSON(domain.HTTPStatusFor(re.Code), domain.RouterErrorResponse{Error: re})

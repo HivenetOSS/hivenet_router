@@ -104,16 +104,16 @@ func (f *Feed) SetClock(now func() time.Time) { f.now = now }
 // on every routed request, so it only takes a lock and compares a time; the
 // recorded time moves (and an event is sent) only when at least
 // RoutedGranularity passed since the previous mark. A nil Feed does nothing.
-func (f *Feed) MarkRouted(model string) {
+func (f *Feed) MarkRouted(poolKey string) {
 	if f == nil {
 		return
 	}
 	now := f.now().UTC()
 	f.routedMu.Lock()
-	prev, ok := f.routed[model]
+	prev, ok := f.routed[poolKey]
 	moved := !ok || now.Sub(prev) >= RoutedGranularity
 	if moved {
-		f.routed[model] = now
+		f.routed[poolKey] = now
 	}
 	f.routedMu.Unlock()
 	if moved {
@@ -121,10 +121,10 @@ func (f *Feed) MarkRouted(model string) {
 	}
 }
 
-func (f *Feed) lastRouted(model string) time.Time {
+func (f *Feed) lastRouted(poolKey string) time.Time {
 	f.routedMu.Lock()
 	defer f.routedMu.Unlock()
-	return f.routed[model]
+	return f.routed[poolKey]
 }
 
 // Notify asks the feed to recheck the demand now. It never blocks. A nil

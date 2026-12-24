@@ -240,6 +240,10 @@ type RouterMetrics struct {
 	// model_waking at once) or gone (the client left).
 	// Labels: model, outcome.
 	wakeHolds *prometheus.CounterVec
+	// forwardRefused counts the requests refused at the forward slots, by
+	// reason: the router was at its ceiling of forwards in flight
+	// (--max-forwards), or no slot freed up within the wait.
+	forwardRefused *prometheus.CounterVec
 
 	// wakeHoldSeconds is how long requests released by a wake were held:
 	// the wake time as clients see it. Expired and abandoned holds are not
@@ -626,6 +630,10 @@ func NewRouterMetrics() *RouterMetrics {
 			},
 			[]string{"reason"},
 		),
+		forwardRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hivenet_forward_refused_total",
+			Help: "Requests refused at the forward slots, by reason: ceiling (503 no_capacity: the router was at its ceiling of forwards in flight, --max-forwards) or no_slot (429 concurrency_limit_exceeded: a request above its pool's share found no free slot within the wait). A ceiling count that grows means this router needs more memory and a higher ceiling, or the site needs more routers.",
+		}, []string{"reason"}),
 		wakeHolds: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "hivenet_wake_holds_total",
@@ -1116,6 +1124,7 @@ func NewRouterMetrics() *RouterMetrics {
 		m.routingStrategies,
 		m.redirectRejections,
 		m.wakeHolds,
+		m.forwardRefused,
 		m.wakeHoldSeconds,
 		m.admissionOccupancyTokens,
 		m.admissionBudgetTokens,
@@ -1496,6 +1505,15 @@ func (m *RouterMetrics) WakeHoldDone(model, pool, outcome string, held time.Dura
 	if outcome == "woken" {
 		m.wakeHoldSeconds.With(prometheus.Labels{"model": model, "pool": pool}).Observe(held.Seconds())
 	}
+}
+
+// ForwardRefused counts a request refused at the forward slots
+// (hivenet_forward_refused_total): reason is "ceiling" or "no_slot".
+func (m *RouterMetrics) ForwardRefused(reason string) {
+	if m == nil {
+		return
+	}
+	m.forwardRefused.WithLabelValues(reason).Inc()
 }
 
 // RegisterPendingDemand publishes hivenet_pending_demand{model, pool}:
