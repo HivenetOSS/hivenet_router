@@ -305,7 +305,7 @@ The requested model is not in the key's allowlist: its `models` / `allowed_model
 {
   "error": {
     "code": "model_forbidden",
-    "message": "your API key does not have access to model: restricted-model",
+    "message": "your API key does not have access to this model",
     "source": "router"
   }
 }
@@ -347,7 +347,7 @@ The request’s `X-Hivenet-Routing-Strategy` header names a strategy that is not
 {
   "error": {
     "code": "routing_strategy_forbidden",
-    "message": "routing strategy \"least-loaded\" is not allowed for this API key (allowed: prefix-aware)",
+    "message": "the requested routing strategy is not allowed for this API key (allowed: prefix-aware)",
     "source": "router"
   }
 }

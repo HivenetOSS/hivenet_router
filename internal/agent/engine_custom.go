@@ -49,5 +49,5 @@ func (e *CustomEngine) DiscoverModels(_ context.Context, _ string, _ *http.Clien
 }
 
 func (e *CustomEngine) ForwardChat(ctx context.Context, baseURL string, httpClient *http.Client, model string, req domain.ChatRequest, options ...EngineOption) ([]byte, http.Header, error) {
-	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes, e.Name(), options...)
+	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes.Bytes(), e.Name(), options...)
 }

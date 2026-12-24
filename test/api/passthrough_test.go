@@ -227,7 +227,7 @@ func TestPassthrough_ChargesMultimodalFloor(t *testing.T) {
 		if lim.chargedInput != 4+10 || pending.HeldInputTokens != 4 {
 			t.Errorf("held %d with a prompt estimate of %d, want 14 and the floored 4", lim.chargedInput, pending.HeldInputTokens)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("multimodal request was not enqueued")
 	}
@@ -263,7 +263,7 @@ func TestPassthrough_EnqueuesAllowlistedRequest(t *testing.T) {
 			t.Errorf("expected model qwen, got %q", pending.Request.Model)
 		}
 		// Unblock the waiting handler with a minimal response.
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("allowlisted in-budget request was not enqueued")
 	}
@@ -340,7 +340,7 @@ func TestPassthrough_AllowsCountTokens(t *testing.T) {
 		if pending.Path != "/v1/messages/count_tokens" {
 			t.Errorf("expected forward path /v1/messages/count_tokens, got %q", pending.Path)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"input_tokens":7}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"input_tokens":7}`))}
 	case <-time.After(time.Second):
 		t.Fatal("count_tokens request was not enqueued (should be allowlisted)")
 	}

@@ -40,7 +40,7 @@ func TestB2_OffWithoutPolicyOrEngineCapacity(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case p := <-q:
-		p.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		p.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(2 * time.Second):
 		t.Fatal("request was not queued although no budget applies")
 	}
@@ -96,8 +96,8 @@ func TestEngineKVBudgetCanBeTurnedOff(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	(<-q).Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
-	(<-q).Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+	(<-q).Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
+	(<-q).Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	<-done
 }
 
@@ -131,7 +131,7 @@ func TestDefaultMaxInflightNeedsAgents(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	(<-q).Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
-	(<-q).Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+	(<-q).Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
+	(<-q).Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	<-done
 }

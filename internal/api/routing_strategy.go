@@ -60,7 +60,7 @@ func (h *Handlers) RoutingStrategy() gin.HandlerFunc {
 					list = strings.Join(allowed, ", ")
 				}
 				abortWithRouterError(c, http.StatusForbidden, domain.ErrCodeRoutingStrategyForbidden,
-					fmt.Sprintf("routing strategy %q is not allowed for this API key (allowed: %s)", requested, list),
+					fmt.Sprintf("the requested routing strategy is not allowed for this API key (allowed: %s)", list),
 					domain.SourceRouter)
 				return
 			}

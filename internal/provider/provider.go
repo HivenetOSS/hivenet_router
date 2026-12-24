@@ -59,7 +59,7 @@ type Config struct {
 type HTTPError struct {
 	Provider string
 	Status   int
-	Body     string
+	Body     domain.Text // customer content: the provider may echo the prompt
 }
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("%s: HTTP %d", e.Provider, e.Status) }
@@ -67,7 +67,7 @@ func (e *HTTPError) Error() string { return fmt.Sprintf("%s: HTTP %d", e.Provide
 // ClientMessage is the error with the provider's own explanation, for the
 // client only.
 func (e *HTTPError) ClientMessage() string {
-	return fmt.Sprintf("%s: HTTP %d: %s", e.Provider, e.Status, e.Body)
+	return fmt.Sprintf("%s: HTTP %d: %s", e.Provider, e.Status, e.Body.Reveal())
 }
 
 // clientFor returns cfg.HTTPClient, or a new client with timeout.

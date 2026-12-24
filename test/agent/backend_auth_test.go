@@ -192,7 +192,7 @@ func TestBackendKey_Engines(t *testing.T) {
 		{&agent.LlamaCPPEngine{}, "/health", "/v1/models"},
 		{&agent.OllamaEngine{}, "/api/tags", "/api/tags"},
 	}
-	chat := domain.ChatRequest{RawBytes: []byte(`{"model":"org/model-a","messages":[{"role":"user","content":"hi"}]}`)}
+	chat := domain.ChatRequest{RawBytes: domain.NewContent([]byte(`{"model":"org/model-a","messages":[{"role":"user","content":"hi"}]}`))}
 	for _, tc := range engines {
 		t.Run(tc.engine.Name(), func(t *testing.T) {
 			ctx := context.Background()

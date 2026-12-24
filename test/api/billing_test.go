@@ -203,7 +203,7 @@ func TestPassthrough_BillingRecordsUsage(t *testing.T) {
 		}
 		id = pending.ID
 		pending.Response <- &domain.ChatResponse{
-			RawBytes:    []byte(`{"ok":true}`),
+			RawBytes:    domain.NewContent([]byte(`{"ok":true}`)),
 			ProcessedBy: "agent-1",
 			Usage:       domain.Usage{PromptTokens: 11, CompletionTokens: 22, TotalTokens: 33},
 		}
@@ -241,7 +241,7 @@ func TestPassthrough_BillingOffByDefault(t *testing.T) {
 		if pending.Usage != nil {
 			t.Fatal("billing meter set with billing off")
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{}`))}
 	case <-time.After(2 * time.Second):
 		t.Fatal("request not queued")
 	}
@@ -270,7 +270,7 @@ func TestPassthrough_BillingReservedNeverCallsService(t *testing.T) {
 		if pending.Usage != nil {
 			t.Fatal("reserved request carries a billing meter")
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{}`), ProcessedBy: "agent-1",
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{}`)), ProcessedBy: "agent-1",
 			Usage: domain.Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2}}
 	case <-time.After(2 * time.Second):
 		t.Fatal("reserved request not queued")
@@ -345,7 +345,7 @@ func TestBillingAdmit_ProviderAnswerNotBilled(t *testing.T) {
 	select {
 	case pending := <-q:
 		id = pending.ID
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`),
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`)),
 			ProcessedBy: domain.BYOKProcessedByPrefix + "openai",
 			Usage:       domain.Usage{PromptTokens: 5, CompletionTokens: 7, TotalTokens: 12}}
 	case <-time.After(2 * time.Second):

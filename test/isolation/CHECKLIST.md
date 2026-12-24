@@ -6,7 +6,7 @@ This is the checklist from `hivenet_ai_infra` doc 18 (Isolation and Security Mod
 Each line names the test that proves it. Run them all with:
 
 ```bash
-go test ./test/... -run 'TestIsolation|TestChecklist' -count=1
+go test ./test/... -run 'TestIsolation|TestChecklist|TestContentGuard' -count=1
 ```
 
 `TestChecklist_LinesHaveTests` (in this directory) keeps this file honest:
@@ -78,7 +78,7 @@ go test ./test/... -run 'TestIsolation|TestChecklist' -count=1
 | # | Line | Status | Tests |
 |---|---|---|---|
 | 4.1 | Every authenticated `/v1` audit and decision-log line carries the caller's `tenant_id` and a non-empty `key_id`. | done | `TestIsolation_LogsAttributable`, `TestIsolation_DecisionLogAttributable` |
-| 4.2 | No log contains a prompt, response, backend error body, credential, salt secret or salt (doc-18 G7, as a regression test), on successful requests and on backend errors (4xx, 5xx, retried or not). | done | `TestIsolation_LogsContentFree`, `TestIsolation_BackendErrorsContentFree`, `TestDecodeAgentError` |
+| 4.2 | No log contains a prompt, response, backend error body, credential, salt secret or salt (doc-18 G7, as a regression test), on successful requests and on backend errors (4xx, 5xx, retried or not, before or during a stream, on a held request), nor a value from a request that does not decode. | done | `TestIsolation_LogsContentFree`, `TestIsolation_BackendErrorsContentFree`, `TestIsolation_HeldErrorFramesContentFree`, `TestIsolation_DecodeErrorsContentFree`, `TestIsolation_RouterMessagesEchoNothing`, `TestDecodeAgentError` |
 | 4.3 | The audit log file and the decision log are readable by their owner only (0600). | done | `TestIsolation_AuditFileMode`, `TestDecisionLog_FileMode` |
 | 4.4 | A request moves only its own tenant's `hivenet_tenant_*` series, labelled with its own key ID. Tenant usage counts every key; the limit gauges sum the tenant's keys. | done | `TestIsolation_TenantMetricsAttribution`, `TestInMemoryLimiter_TenantUsageSumsKeysAndModels`, `TestTenants_AggregatesKeyLimits` |
 | 4.5 | `/metrics` can require a bearer token and bind one interface (doc-18 G3). | done | `TestMetricsHandler_BearerToken`, `TestIsPrivateBindAddr` |
@@ -121,7 +121,7 @@ go test ./test/... -run 'TestIsolation|TestChecklist' -count=1
 | 7.3 | G4: TLS for `/v1` in-process. | out of scope | none: TLS terminates in front of the router |
 | 7.4 | G5: one collision-free request ID end to end, a distinct one on each retry. | done | `TestRequestID_GeneratedIsV7`, `TestRequestID_RouterAlwaysMints`, `TestRequestID_PendingRequestUsesMiddlewareID`, `TestRetrySendsItsOwnRequestID` |
 | 7.5 | G6: per-agent credentials; agent-reported metadata verified. | out of scope | none: agents run only on operator infrastructure; per-agent credentials are tracked separately |
-| 7.6 | G7: a type that makes body logging impossible. | planned (#109) | none yet: 4.2 and 4.8 are the regression tests until #109 lands |
+| 7.6 | G7: a type that makes body logging impossible. | done | `TestContentGuard`, `TestContentGuard_PrintfLogsOnly`, `TestContentGuard_LogArgs`, `TestContentGuard_Fixture` |
 | 7.7 | vLLM ②: GPU memory residue between successive tenants. | platform | none: GPU reset at hand-off (doc 16) |
 
 ## 8. Isolation between the routers of a site

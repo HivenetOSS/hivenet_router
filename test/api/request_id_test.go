@@ -183,7 +183,7 @@ func TestRequestID_PendingRequestUsesMiddlewareID(t *testing.T) {
 				// The backend echoes its own X-Request-ID, as vLLM does with
 				// --enable-request-id-headers.
 				resp := &domain.ChatResponse{
-					RawBytes:    []byte(`{"ok":true}`),
+					RawBytes:    domain.NewContent([]byte(`{"ok":true}`)),
 					HttpHeaders: http.Header{"X-Request-Id": {"backend-echo"}},
 				}
 				if strings.Contains(tc.body, `"stream":true`) {
@@ -228,7 +228,7 @@ func TestRequestID_FallbackWithoutMiddleware(t *testing.T) {
 		if got := c.GetString("request_id"); got != pending.ID {
 			t.Errorf("context request_id = %q, want the generated %q (audit reads it)", got, pending.ID)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
@@ -250,7 +250,7 @@ func TestRequestID_UpstreamEchoOfOurID(t *testing.T) {
 	go func() { h.Embeddings(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`), HttpHeaders: http.Header{"X-Request-Id": {id}}}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`)), HttpHeaders: http.Header{"X-Request-Id": {id}}}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
@@ -288,7 +288,7 @@ func TestRequestID_UpstreamClientIDNotAppended(t *testing.T) {
 	go func() { h.Embeddings(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`), HttpHeaders: http.Header{"X-Client-Request-Id": {"upstream-own"}}}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`)), HttpHeaders: http.Header{"X-Client-Request-Id": {"upstream-own"}}}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}

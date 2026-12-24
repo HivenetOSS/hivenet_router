@@ -81,7 +81,7 @@ func (e *OllamaEngine) ForwardChat(ctx context.Context, baseURL string, httpClie
 	if req.HttpHeaders != nil && req.HttpHeaders.Get("Authorization") == "" {
 		req.HttpHeaders.Set("Authorization", "Bearer ollama")
 	}
-	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes, e.Name(), options...)
+	return forwardOpenAIChatCompletion(ctx, baseURL, httpClient, model, req.RawBytes.Bytes(), e.Name(), options...)
 }
 
 // Warm loads the model: Ollama starts with no model in memory and loads it

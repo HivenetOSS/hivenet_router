@@ -91,7 +91,7 @@ func TestB1_InputAtTolerance_Passes(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("a prompt at the tolerance must pass B1 and be enqueued")
 	}
@@ -173,7 +173,7 @@ func TestB1_ImagesAtCap_Passes(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("an at-cap image count must pass B1 and be enqueued")
 	}
@@ -198,7 +198,7 @@ func TestB1_ImageOnlyUnderCaps_Passes(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("a textless image request within images_max must pass B1")
 	}
@@ -224,10 +224,10 @@ func TestB1_NoMaxTokens_BodyUnchanged(t *testing.T) {
 			t.Errorf("B1 must not inject an output cap; got max_tokens=%d max_completion_tokens=%d",
 				pending.Request.MaxTokens, pending.Request.MaxCompletionTokens)
 		}
-		if bytes.Contains(pending.Request.RawBytes, []byte("max_tokens")) {
-			t.Errorf("forwarded body must not contain a max_tokens key, got %s", pending.Request.RawBytes)
+		if bytes.Contains(pending.Request.RawBytes.Bytes(), []byte("max_tokens")) {
+			t.Errorf("forwarded body must not contain a max_tokens key, got %s", pending.Request.RawBytes.Bytes())
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
@@ -252,7 +252,7 @@ func TestB1_LargeDeclaredMaxTokens_Passes(t *testing.T) {
 		if pending.Request.MaxTokens != 200_000 {
 			t.Errorf("declared max_tokens must be forwarded unchanged, got %d", pending.Request.MaxTokens)
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("a large declared max_tokens must still pass B1")
 	}
@@ -275,10 +275,10 @@ func TestB1_NoOutputClamp_Forwarded(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		if !bytes.Equal(pending.Request.RawBytes, body) {
-			t.Errorf("forwarded body must be verbatim; sent %s got %s", body, pending.Request.RawBytes)
+		if !bytes.Equal(pending.Request.RawBytes.Bytes(), body) {
+			t.Errorf("forwarded body must be verbatim; sent %s got %s", body, pending.Request.RawBytes.Bytes())
 		}
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("request was not enqueued")
 	}
@@ -299,7 +299,7 @@ func TestB1_UnsetCaps_NoOp(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("with no caps set, a large request must still pass")
 	}
@@ -335,7 +335,7 @@ func TestB1_PerModelPolicyCap(t *testing.T) {
 	go func() { h.Passthrough(c2); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("an unclaimed model must fall back to the uncapped global policy")
 	}
@@ -360,7 +360,7 @@ func TestB1_EstimateOverCapWithinTolerance_Forwarded(t *testing.T) {
 	go func() { h.Passthrough(c); close(done) }()
 	select {
 	case pending := <-q:
-		pending.Response <- &domain.ChatResponse{RawBytes: []byte(`{"ok":true}`)}
+		pending.Response <- &domain.ChatResponse{RawBytes: domain.NewContent([]byte(`{"ok":true}`))}
 	case <-time.After(time.Second):
 		t.Fatal("an estimate of 139,009 against a 131,072 cap must be forwarded, not rejected")
 	}
