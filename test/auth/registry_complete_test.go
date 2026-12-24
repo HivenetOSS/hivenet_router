@@ -318,10 +318,11 @@ func TestOwnerReport_Refused(t *testing.T) {
 			t.Fatalf("%s: refused = %v, want %v", when, got, refused)
 		}
 	}
+	syncOwners(t, p, "rev_00000001", "org-a")
 	p.ReplaceRefused("org-b")
 	p.ReplaceRefused("org-gone")
 	want("refused", "[org-b org-gone]")
-	ownerList(t, p, "org-b")
+	ownerList(t, p, "org-a", "org-b")
 	want("listed", "[org-b]")
 	wantComplete(t, p, true, "org-b refused")
 	syncOwners(t, p, "rev_00000001", "org-b")
@@ -552,4 +553,194 @@ func TestComplete_DiscardedStore(t *testing.T) {
 		f, _ = reopen(t, f, dir, nil, perOwner, auth.KeyStoreLoadOptions{})
 		wantComplete(t, f, false, fmt.Sprintf("empty store, perOwner=%v", perOwner))
 	}
+}
+
+// A registry in which no owner of the list could be loaded is not complete:
+// when every owner is refused the sync itself is at fault, and a router in
+// that state would answer 401 to all of its traffic. One owner that loads is
+// enough for the refused ones not to be waited for.
+func TestComplete_NotThroughRefusalsAlone(t *testing.T) {
+	p := perOwnerProvider()
+	ownerList(t, p, "org-a", "org-b", "org-c")
+	for _, o := range []string{"org-a", "org-b", "org-c"} {
+		p.ReplaceRefused(o)
+	}
+	rep := p.OwnerReport()
+	if rep.Complete || len(rep.Pending) != 0 || len(rep.Refused) != 3 {
+		t.Fatalf("every owner refused: complete=%v pending=%v refused=%v; want not complete", rep.Complete, rep.Pending, rep.Refused)
+	}
+	syncOwners(t, p, "rev_00000001", "org-b")
+	wantComplete(t, p, true, "one owner loaded, the two others refused")
+}
+
+// An owner whose replace is refused for a reason another push may cure (a
+// stale version, a key registered to another owner) is waited for, but not
+// for ever: after the wait it is released, so it does not keep the router out
+// of service for every owner. That is not stored: after a restart it is
+// waited for again. An applied replace settles it for good.
+func TestComplete_CurableRefusalIsWaitedForABoundedTime(t *testing.T) {
+	dir := t.TempDir()
+	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	opts := auth.KeyStoreLoadOptions{}
+	p := newPerOwnerPersistent(t, dir, clock)
+	ownerList(t, p, "org-a", "org-b")
+	syncOwners(t, p, "rev_00000001", "org-a")
+	wantComplete(t, p, false, "org-b is missing")
+
+	if got := p.ReleaseOverdue(5 * time.Minute); len(got) != 0 {
+		t.Fatalf("released %v: an owner that was never refused is waited for without limit", got)
+	}
+	clock.Add(time.Hour)
+	if got := p.ReleaseOverdue(5 * time.Minute); len(got) != 0 || p.Complete() {
+		t.Fatalf("released %v after an hour without any refusal", got)
+	}
+	p.ReplaceDeferred("org-b") // its replace came, and was refused as stale
+	clock.Add(4 * time.Minute)
+	p.ReplaceDeferred("org-b") // a retry does not restart the clock
+	if got := p.ReleaseOverdue(5 * time.Minute); len(got) != 0 || p.Complete() {
+		t.Fatalf("released %v after 4 minutes", got)
+	}
+	if got := p.ReleaseOverdue(0); len(got) != 0 {
+		t.Fatalf("released %v with no limit configured", got)
+	}
+	clock.Add(time.Minute)
+	if got := p.ReleaseOverdue(5 * time.Minute); fmt.Sprint(got) != "[org-b]" {
+		t.Fatalf("released %v after 5 minutes, want [org-b]", got)
+	}
+	rep := p.OwnerReport()
+	if !rep.Complete || len(rep.Pending) != 0 || fmt.Sprint(rep.Released) != "[org-b]" {
+		t.Fatalf("after the release: %+v", rep)
+	}
+
+	// Not stored as complete: a restart waits for org-b again.
+	if err := p.StampKeyStore(); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := reopen(t, p, dir, clock, true, opts)
+	wantComplete(t, f, false, "restart after a release")
+
+	// An applied replace settles it, and that is stored.
+	ownerList(t, f, "org-a", "org-b")
+	syncOwners(t, f, "rev_00000002", "org-a", "org-b")
+	wantComplete(t, f, true, "org-b replaced")
+	if rel := f.OwnerReport().Released; len(rel) != 0 {
+		t.Fatalf("released = %v after its replace", rel)
+	}
+	g, _ := reopen(t, f, dir, clock, true, opts)
+	wantComplete(t, g, true, "restart after org-b's replace")
+}
+
+// A release alone does not complete a registry in which no owner loaded.
+func TestComplete_ReleaseNeedsOneOwnerLoaded(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	p := perOwnerProvider()
+	p.SetClock(clock.Now)
+	ownerList(t, p, "org-a", "org-b")
+	p.ReplaceDeferred("org-a")
+	p.ReplaceDeferred("org-b")
+	clock.Add(10 * time.Minute)
+	if got := p.ReleaseOverdue(5 * time.Minute); len(got) != 2 {
+		t.Fatalf("released %v, want both", got)
+	}
+	wantComplete(t, p, false, "every owner released, none loaded")
+}
+
+// After a restart that lost one owner's keys, only that owner is waited for,
+// and the owners the router does not know: the owners restored whole from a
+// complete registry are not replaced again first.
+func TestComplete_OnlyOwnersThatLostKeysAreWaitedFor(t *testing.T) {
+	dir := t.TempDir()
+	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	opts := auth.KeyStoreLoadOptions{MaxAge: time.Hour}
+	p := newPerOwnerPersistent(t, dir, clock)
+	owners := []string{"org-a", "org-b", "org-c", "org-d"}
+	syncOwners(t, p, "rev_00000001", owners...)
+	ownerList(t, p, owners...)
+	wantComplete(t, p, true, "synced")
+	// org-b is not replaced for 70 minutes: it is stale at the restart.
+	clock.Add(50 * time.Minute)
+	syncOwners(t, p, "rev_00000002", "org-a", "org-c", "org-d")
+	clock.Add(20 * time.Minute)
+
+	f, rep := reopen(t, p, dir, clock, true, opts)
+	if rep.StaleOwners["org-b"] != 1 || rep.IntactOwners != 3 {
+		t.Fatalf("report = %+v, want org-b stale and three owners intact", rep)
+	}
+	wantComplete(t, f, false, "org-b lost its key")
+	ownerList(t, f, append(owners, "org-new")...)
+	if pending := fmt.Sprint(f.OwnerReport().Pending); pending != "[org-b org-new]" {
+		t.Fatalf("pending = %s, want only the owner that lost its key and the unknown one", pending)
+	}
+	syncOwners(t, f, "rev_00000003", "org-b")
+	wantComplete(t, f, false, "org-new is still missing")
+	syncOwners(t, f, "rev_00000001", "org-new")
+	wantComplete(t, f, true, "the two owners concerned were replaced")
+}
+
+// A registry stored as complete is taken as complete at a restart only if
+// its store was written recently: a router stamps it while it runs, so an old
+// stamp means it was stopped meanwhile. Its keys are restored, but it is not
+// complete, and no owner is taken as restored whole, until every owner is
+// replaced again; a key revoked while it was stopped is then gone before the
+// router is complete.
+func TestComplete_OldStoreIsNotCompleteAtOnce(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	opts := auth.KeyStoreLoadOptions{MaxAge: 24 * time.Hour, CompleteMaxAge: 10 * time.Minute}
+	build := func(t *testing.T) (*auth.DynamicKeyProvider, string, *fakeClock) {
+		dir := t.TempDir()
+		clock := &fakeClock{t: start}
+		p := newPerOwnerPersistent(t, dir, clock)
+		syncOwners(t, p, "rev_00000001", "org-a", "org-b")
+		ownerList(t, p, "org-a", "org-b")
+		wantComplete(t, p, true, "synced")
+		return p, dir, clock
+	}
+	t.Run("restarted at once", func(t *testing.T) {
+		p, dir, clock := build(t)
+		clock.Add(9 * time.Minute)
+		f, rep := reopen(t, p, dir, clock, true, opts)
+		if rep.CompleteTooOld {
+			t.Fatalf("report = %+v", rep)
+		}
+		wantComplete(t, f, true, "a store written 9 minutes ago")
+	})
+	t.Run("stamped while running, then restarted", func(t *testing.T) {
+		p, dir, clock := build(t)
+		clock.Add(3 * time.Hour) // running all along, stamping
+		if err := p.StampKeyStore(); err != nil {
+			t.Fatal(err)
+		}
+		clock.Add(time.Minute)
+		f, _ := reopen(t, p, dir, clock, true, opts)
+		wantComplete(t, f, true, "a router that ran until a minute ago")
+	})
+	t.Run("stopped for hours", func(t *testing.T) {
+		p, dir, clock := build(t)
+		clock.Add(23 * time.Hour) // scaled down, and back up on its old volume
+		f, rep := reopen(t, p, dir, clock, true, opts)
+		if !rep.CompleteTooOld || rep.IntactOwners != 0 || rep.Restored != 2 {
+			t.Fatalf("report = %+v, want the keys restored but the registry too old to be complete", rep)
+		}
+		wantComplete(t, f, false, "a store written 23 hours ago")
+		ownerList(t, f, "org-a", "org-b")
+		if pending := fmt.Sprint(f.OwnerReport().Pending); pending != "[org-a org-b]" {
+			t.Fatalf("pending = %s, want every owner", pending)
+		}
+		// key-sync replaces org-a without the key revoked meanwhile.
+		if err := f.ReplaceOwner("rev_00000002", "org-a", nil); err != nil {
+			t.Fatal(err)
+		}
+		wantComplete(t, f, false, "org-b not replaced yet")
+		syncOwners(t, f, "rev_00000002", "org-b")
+		wantComplete(t, f, true, "every owner replaced")
+		if authenticates(f, "k-org-a") {
+			t.Fatal("the key revoked while the router was stopped still authenticates when the router is complete")
+		}
+	})
+	t.Run("no limit", func(t *testing.T) {
+		p, dir, clock := build(t)
+		clock.Add(23 * time.Hour)
+		f, _ := reopen(t, p, dir, clock, true, auth.KeyStoreLoadOptions{MaxAge: 24 * time.Hour})
+		wantComplete(t, f, true, "without CompleteMaxAge, as before")
+	})
 }

@@ -1428,6 +1428,7 @@ func (a *Agent) authenticate(routerAddr string, peerID peer.ID) (*pb.AuthRespons
 		return nil, fmt.Errorf("derive gRPC TLS credentials: %w", err)
 	}
 
+	rpcClient.SetConnectTimeout(a.cfg.RouterConnectTimeout)
 	client, err := rpcClient.NewClient(routerAddr, expectedKey)
 	if err != nil {
 		return nil, err

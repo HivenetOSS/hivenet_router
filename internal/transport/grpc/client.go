@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -24,7 +25,29 @@ import (
 // and the agent may still resolve the old one, where nothing answers: with
 // gRPC's default (20 s) it would stay without that router for as long. The
 // next attempt resolves the name again.
-const connectTimeout = 3 * time.Second
+const defaultConnectTimeout = 3 * time.Second
+
+// connectTimeout is the limit in force, in nanoseconds (SetConnectTimeout).
+var connectTimeout atomic.Int64
+
+// SetConnectTimeout changes how long one connection attempt to a router may
+// take (the default is 3 s). An agent that reaches its routers over a slow
+// link, where TCP and TLS set-up take longer, would never connect with a
+// limit below that. A value of 0 or less restores the default. Call it
+// before the first connection.
+func SetConnectTimeout(d time.Duration) {
+	if d <= 0 {
+		d = defaultConnectTimeout
+	}
+	connectTimeout.Store(int64(d))
+}
+
+func currentConnectTimeout() time.Duration {
+	if d := connectTimeout.Load(); d > 0 {
+		return time.Duration(d)
+	}
+	return defaultConnectTimeout
+}
 
 // Client wraps a gRPC connection to the router's AuthService
 type Client struct {
@@ -68,7 +91,7 @@ func NewClient(addr string, expectedServerKey ed25519.PublicKey) (*Client, error
 
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)),
-		grpc.WithConnectParams(grpc.ConnectParams{Backoff: backoff.DefaultConfig, MinConnectTimeout: connectTimeout}),
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: backoff.DefaultConfig, MinConnectTimeout: currentConnectTimeout()}),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC client: %w", err)

@@ -35,6 +35,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	logging "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -78,6 +79,7 @@ func main() {
 	tagsStr := flag.String("tags", strings.Join(cfg.Tags, ","), "Comma-separated tags")
 	httpTimeout := flag.Duration("http-timeout", cfg.HTTPTimeout, "HTTP timeout for backend requests. For an inference request that carries the router's deadline it is the longest the response body may stay silent once its headers arrive (the router's deadline bounds the rest); other requests, and routers that send no deadline, use it as a total timeout")
 	streamWriteTimeout := flag.Duration("stream-write-timeout", cfg.StreamWriteIdleTimeout, "Rolling per-chunk deadline for writing a streaming response back to the router; bounds how long a stalled write may block before the stream is released (0 disables)")
+	routerConnectTimeout := flag.Duration("router-connect-timeout", envDuration("HIVENET_AGENT_ROUTER_CONNECT_TIMEOUT", cfg.RouterConnectTimeout), "Limit for one connection attempt to a router, TLS handshake included; raise it when the routers are reached over a slow link (env: HIVENET_AGENT_ROUTER_CONNECT_TIMEOUT)")
 	identityPath := flag.String("identity-path", cfg.IdentityPath, "Path to the persistent libp2p private key file (stable peer ID across restarts)")
 	p2pListenPort := flag.Int("p2p-listen-port", cfg.P2PListenPort, "Local libp2p port, bound to 127.0.0.1 only (0 = random). The agent needs no inbound port: it dials the router.")
 	hardwareSampleInterval := flag.Duration("hardware-sample-interval", cfg.HardwareSampleInterval, "How often the background hardware sampler collects GPU/CPU/memory metrics")
@@ -125,6 +127,7 @@ func main() {
 	cfg.RouterP2PAddr = *routerP2P
 	cfg.HTTPTimeout = *httpTimeout
 	cfg.StreamWriteIdleTimeout = *streamWriteTimeout
+	cfg.RouterConnectTimeout = *routerConnectTimeout
 	cfg.IdentityPath = *identityPath
 	cfg.P2PListenPort = *p2pListenPort
 	cfg.HardwareSampleInterval = *hardwareSampleInterval
@@ -271,4 +274,13 @@ func main() {
 		log.Errorf("Agent error: %v", err)
 		os.Exit(1)
 	}
+}
+
+// envDuration is the duration in the environment variable name, or def when
+// the variable is unset or is not a positive duration (such as "5s").
+func envDuration(name string, def time.Duration) time.Duration {
+	if d, err := time.ParseDuration(os.Getenv(name)); err == nil && d > 0 {
+		return d
+	}
+	return def
 }

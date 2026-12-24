@@ -89,6 +89,9 @@ func main() {
 	multiTenant := flag.Bool("multi-tenant", cfg.MultiTenant, "Harden for serving several customers: require model allowlists, isolate the prefix cache per tenant (opt out only with an explicit --cache-salt=false), hide agent identity; refuse auth mode none, insecure admin, a /metrics without a token on anything but a loopback or private address, no --sync-store=valkey with a password (however many routers), and an audit log it cannot open (env: HIVENET_ROUTER_MULTI_TENANT)")
 	hideAgentIdentity := flag.Bool("hide-agent-identity", cfg.HideAgentIdentity, "Leave agent peer IDs, organization, machine, version and last-seen time out of GET /v1/models/:model (the admin view keeps them), and pass on only the backend response headers that describe the body (env: HIVENET_ROUTER_HIDE_AGENT_IDENTITY)")
 	readyWhenSynced := flag.Bool("ready-when-synced", cfg.ReadyWhenSynced, "Report ready on /ready only once the router holds every API key the upstream key-sync service manages and, with --site-id, the sibling map, and, with --sync-store=valkey, the agents of the other routers are connected to it too (for at most 30 s); needs API auth mode dynamic, and a key-sync that reaches routers that are not ready (env: HIVENET_ROUTER_READY_WHEN_SYNCED)")
+	readyAgentWait := flag.Duration("ready-agent-wait", cfg.ReadyAgentWait, "With --ready-when-synced and --sync-store=valkey: how long after its start the router waits for the agents the other routers serve (env: HIVENET_ROUTER_READY_AGENT_WAIT)")
+	readyKeysMaxWait := flag.Duration("ready-keys-max-wait", cfg.ReadyKeysMaxWait, "With --ready-when-synced: how long the router goes on waiting for one owner's API keys after their replace was first refused as stale or for a key registered to another owner; after it the router serves without that owner's keys. 0 = no limit (env: HIVENET_ROUTER_READY_KEYS_MAX_WAIT)")
+	readyMaxSnapshotAge := flag.Duration("ready-max-snapshot-age", cfg.ReadyMaxSnapshotAge, "With --ready-when-synced: a restored key store written longer ago than this (its router was stopped meanwhile) is not taken as complete: the router waits for the key-sync service to replace every owner. 0 = no limit, otherwise at least 2m (env: HIVENET_ROUTER_READY_MAX_SNAPSHOT_AGE)")
 	requireModelAllowlist := flag.Bool("require-model-allowlist", cfg.RequireModelAllowlist, "Refuse every model to a key that has no model allowlist (models / allowed_models / quota.per_model), instead of allowing all; for shared multi-tenant routers (env: HIVENET_ROUTER_REQUIRE_MODEL_ALLOWLIST)")
 	resetKeyStore := flag.Bool("reset-key-store", cfg.ResetKeyStore, "Wipe the persisted dynamic API key registry (--key-store-path) on startup (use to recover from an unreadable snapshot; requires --key-store=badger). One-shot: remove it afterwards — a restart with it still set wipes the registry again")
 	diskDBTTLDays := flag.Int("disk-db-ttl", cfg.DiskDBTTLDays, "TTL for diskDB entries in days (0 = no expiry)")
@@ -164,6 +167,9 @@ func main() {
 	cfg.KeyStoreMaxAge = *keyStoreMaxAge
 	cfg.ResetKeyStore = *resetKeyStore
 	cfg.ReadyWhenSynced = *readyWhenSynced
+	cfg.ReadyAgentWait = *readyAgentWait
+	cfg.ReadyKeysMaxWait = *readyKeysMaxWait
+	cfg.ReadyMaxSnapshotAge = *readyMaxSnapshotAge
 	cfg.RequireModelAllowlist = *requireModelAllowlist
 	cfg.CacheSalt = *cacheSalt
 	flag.Visit(func(f *flag.Flag) {

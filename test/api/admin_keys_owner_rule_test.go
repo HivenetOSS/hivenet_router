@@ -8,12 +8,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"hivenet_router/internal/api"
 	"hivenet_router/internal/auth"
@@ -72,6 +74,9 @@ func (a *ownerAPI) del(id, query string) *httptest.ResponseRecorder {
 }
 
 func (a *ownerAPI) replace(query, version string, keys ...any) *httptest.ResponseRecorder {
+	if keys == nil {
+		keys = []any{} // "keys" is required; [] removes every key
+	}
 	return a.call((*api.Handlers).ReplaceAPIKeys, http.MethodPost, "/admin/api-keys/replace"+query, "", map[string]any{"version": version, "keys": keys})
 }
 
@@ -308,7 +313,7 @@ func TestAdminKeys_ListOwners(t *testing.T) {
 			t.Fatalf("%s: %d %s, want %s", when, code, got, body)
 		}
 	}
-	want("empty", `{"complete":false,"count":0,"owners":[],"pending_owners":[],"refused_owners":[]}`)
+	want("empty", `{"complete":false,"count":0,"owner_list_received":false,"owners":[],"pending_owners":[],"refused_owners":[],"released_owners":[]}`)
 	if w := a.put("b1", "org-b", "", "rev_00000007"); w.Code != http.StatusOK {
 		t.Fatal(w.Body)
 	}
@@ -319,7 +324,27 @@ func TestAdminKeys_ListOwners(t *testing.T) {
 		t.Fatal(out)
 	}
 	owners := `"owners":[{"owner":"org-a","version":"rev_00000003","count":2,"confirmed":true},{"owner":"org-b","version":"rev_00000007","count":1,"confirmed":false}]`
-	want("pending", `{"complete":false,"count":2,`+owners+`,"pending_owners":["org-b","org-c"],"refused_owners":[]}`)
+	want("pending", `{"complete":false,"count":2,"owner_list_received":true,`+owners+`,"pending_owners":["org-b","org-c"],"refused_owners":[],"released_owners":[]}`)
+
+	// The answer has an ETag: asked again with it, an unchanged answer is
+	// 304 without a body; after a change it is 200 with another ETag.
+	conditional := func(etag string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/admin/api-keys/owners", nil)
+		if etag != "" {
+			c.Request.Header.Set("If-None-Match", etag)
+		}
+		a.h.ListAPIKeyOwners(c)
+		return w
+	}
+	etag := conditional("").Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("no ETag on the owner list")
+	}
+	if w := conditional(etag); w.Code != http.StatusNotModified || w.Body.Len() != 0 || w.Header().Get("ETag") != etag {
+		t.Fatalf("unchanged list asked with its ETag: %d, %d bytes", w.Code, w.Body.Len())
+	}
 
 	// org-b's set is stale: refused, and still waited for. org-c's is invalid:
 	// refused, and no longer waited for.
@@ -329,7 +354,10 @@ func TestAdminKeys_ListOwners(t *testing.T) {
 	if w := a.replace("?owner=org-c", "rev_00000001", ownerEntry("c1", "org-c"), ownerEntry("c1", "org-c")); w.Code != http.StatusBadRequest {
 		t.Fatalf("a duplicate id: %d", w.Code)
 	}
-	want("org-c refused", `{"complete":false,"count":2,`+owners+`,"pending_owners":["org-b"],"refused_owners":["org-c"]}`)
+	want("org-c refused", `{"complete":false,"count":2,"owner_list_received":true,`+owners+`,"pending_owners":["org-b"],"refused_owners":["org-c"],"released_owners":[]}`)
+	if w := conditional(etag); w.Code != http.StatusOK || w.Header().Get("ETag") == etag {
+		t.Fatalf("changed list asked with the old ETag: %d, same ETag %v", w.Code, w.Header().Get("ETag") == etag)
+	}
 	if w := a.replace("?owner=org-b", "rev_00000008"); w.Code != http.StatusOK {
 		t.Fatal(w.Body)
 	}
@@ -357,6 +385,9 @@ func TestAdminKeys_WhichRefusalsAreNotWaitedFor(t *testing.T) {
 		return e
 	}
 	body := func(version string, keys ...any) string {
+		if keys == nil {
+			keys = []any{} // "keys" is required; [] removes every key
+		}
 		b, _ := json.Marshal(map[string]any{"version": version, "keys": keys})
 		return string(b)
 	}
@@ -365,14 +396,15 @@ func TestAdminKeys_WhichRefusalsAreNotWaitedFor(t *testing.T) {
 		cut      bool
 		code     int
 		complete bool
+		curable  bool // waited for, then released after the wait
 	}{
 		"invalid hash":            {body: body("rev_00000005", entry("key_hash", "x")), code: 400, complete: true},
 		"wrong JSON type":         {body: body("rev_00000005", entry("allowed_models", "m")), code: 400, complete: true},
 		"malformed JSON":          {body: `{"version":"rev_00000005","keys":[}`, code: 400, complete: true},
 		"no version":              {body: body(""), code: 400, complete: true},
 		"too large":               {body: `{"version":"` + strings.Repeat("v", 16<<20) + `"}`, code: 400, complete: true},
-		"key of another owner":    {body: body("rev_00000005", map[string]any{"id": "b1", "key_hash": tokenHash("tok-b1"), "owner": "org-a", "name": "n", "enabled": true}), code: 409, complete: true},
-		"stale version":           {body: body("rev_00000001"), code: 409},
+		"key of another owner":    {body: body("rev_00000005", map[string]any{"id": "b1", "key_hash": tokenHash("tok-b1"), "owner": "org-a", "name": "n", "enabled": true}), code: 409, curable: true},
+		"stale version":           {body: body("rev_00000001"), code: 409, curable: true},
 		"connection cut mid-body": {body: body("rev_00000005", entry("name", "n")), cut: true, code: 400},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -401,6 +433,14 @@ func TestAdminKeys_WhichRefusalsAreNotWaitedFor(t *testing.T) {
 			}
 			if got := a.reg.Complete(); got != tc.complete {
 				t.Fatalf("complete = %v, want %v", got, tc.complete)
+			}
+			// A refusal another push may cure is waited for, a bounded time.
+			released := a.reg.ReleaseOverdue(time.Nanosecond)
+			if got := fmt.Sprint(released) == "[org-a]"; got != tc.curable {
+				t.Fatalf("released after the wait = %v, want org-a released: %v", released, tc.curable)
+			}
+			if tc.curable && !a.reg.Complete() {
+				t.Fatal("not complete after org-a was released")
 			}
 		})
 	}

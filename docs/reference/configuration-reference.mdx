@@ -873,6 +873,9 @@ The complete current router flag set is:
 | `--key-store-secret-file` | `HIVENET_ROUTER_KEY_STORE_SECRET` | Empty (required with `badger`) |
 | `--key-store-max-age` | `HIVENET_ROUTER_KEY_STORE_MAX_AGE` | `15m` |
 | `--ready-when-synced` | `HIVENET_ROUTER_READY_WHEN_SYNCED` | `false` |
+| `--ready-agent-wait` | `HIVENET_ROUTER_READY_AGENT_WAIT` | `45s` | With `--ready-when-synced` and `--sync-store=valkey`: how long after its start the router waits for the agents the other routers serve |
+| `--ready-keys-max-wait` | `HIVENET_ROUTER_READY_KEYS_MAX_WAIT` | `5m` | With `--ready-when-synced`: how long the router goes on waiting for one owner's API keys after their replace was first refused as stale or for a key registered to another owner. After it the router serves without that owner's keys. `0` waits without limit |
+| `--ready-max-snapshot-age` | `HIVENET_ROUTER_READY_MAX_SNAPSHOT_AGE` | `10m` | With `--ready-when-synced`: a restored key store last written longer ago than this belongs to a router that was stopped meanwhile; its keys are restored, but the router is not ready until the key-sync service has replaced every owner. `0` removes the limit; otherwise at least `2m` |
 | `--reset-key-store` | `HIVENET_ROUTER_RESET_KEY_STORE` | `false` |
 | `--storage-isolation` | `HIVENET_ROUTER_STORAGE_ISOLATION` | `process` |
 | `--multi-tenant` | `HIVENET_ROUTER_MULTI_TENANT` | `false` |
@@ -1039,6 +1042,7 @@ The agent never forwards the client's router credentials to the backend: `Author
 | --- | --- | --- | --- |
 | `--routers` | `HIVENET_AGENT_ROUTERS` | Empty | Comma-separated gRPC addresses of every router of the site, or of one of them when the routers set `--advertise-grpc-addr` (the agent then finds the others). The agent keeps one session with each router. Overrides `--router-grpc` |
 | `--router-grpc` | — | `localhost:50051` | gRPC address of a single router, used when `--routers` is empty; the response supplies the router’s libp2p connection details |
+| `--router-connect-timeout` | `HIVENET_AGENT_ROUTER_CONNECT_TIMEOUT` | `3s` | Limit for one connection attempt to a router, TLS handshake included. Raise it when routers are far away or slow to accept: an attempt that times out is retried with the usual backoff, so a limit that is too short keeps a slow router without agents |
 | `--router-p2p` | — | `/ip4/127.0.0.1/tcp/9000` | Unused; retained for CLI compatibility |
 | `--identity-path` | — | `./agent_identity.key` | Persistent Ed25519 libp2p private-key file |
 | `--p2p-listen-port` | — | `0` | Local libp2p port, bound to `127.0.0.1` only (`0` = random). Agents dial the router and need no inbound port |

@@ -94,7 +94,7 @@ func TestKeyVersioning_RestartAndModeSwitch(t *testing.T) {
 		t.Fatalf("version = %v, a1 present %v: a single-tenant snapshot must be discarded", v, has("a1"))
 	}
 	push(http.MethodPost, "/admin/api-keys/replace?owner=org-a", map[string]any{"version": "rev_00000002", "keys": []any{key("a2", "org-a")}})
-	c1 := key("c1", "org-c") // only ever upserted, never replaced
+	c1 := key("c1", "org-c") // upserted, not replaced yet: a new owner before key-sync's next sweep
 	c1["version"] = "rev_00000300"
 	push(http.MethodPut, "/admin/api-keys/c1", c1)
 	stop()
@@ -103,15 +103,15 @@ func TestKeyVersioning_RestartAndModeSwitch(t *testing.T) {
 	if !has("a2") {
 		t.Error("the key of a replaced owner must be restored")
 	}
-	if has("c1") {
-		t.Error("the key of an owner never replaced must be dropped with a max age")
+	if !has("c1") {
+		t.Error("the key of a new owner, upserted within the max age and not replaced yet, must be restored")
 	}
 	for owner, want := range map[string]string{"org-a": "rev_00000002", "org-c": "rev_00000300"} {
 		if v := version("?owner=" + owner); v["version"] != want {
 			t.Errorf("%s: version %v, want %s", owner, v["version"], want)
 		}
 	}
-	if v := version(""); v["restored"] != true || v["confirmed"] != false || fmt.Sprint(v["unconfirmed_owners"]) != "1" {
-		t.Errorf("version after the restart = %v, want restored, unconfirmed, 1 unconfirmed owner", v)
+	if v := version(""); v["restored"] != true || v["confirmed"] != false || fmt.Sprint(v["unconfirmed_owners"]) != "2" {
+		t.Errorf("version after the restart = %v, want restored, unconfirmed, 2 unconfirmed owners", v)
 	}
 }

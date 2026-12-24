@@ -2048,6 +2048,64 @@ func (m *RouterMetrics) RegisterKeysComplete(complete func() bool) {
 	}))
 }
 
+// KeysWaitingSample is what a per-owner key registry still waits for
+// (RegisterKeysWaiting).
+type KeysWaitingSample struct {
+	ListReceived bool // the live-owner list has arrived since startup
+	Pending      int  // owners of the list still waited for
+	Refused      int  // owners whose last replace was refused for its content
+	Released     int  // owners no longer waited for after curable refusals
+}
+
+// RegisterKeysWaiting exports what a multi-tenant router's key registry
+// still waits for, read on every scrape: without it a router that stays not
+// ready says so in one log line only. Suggested alerts:
+// hivenet_keystore_pending_owners > 0 for 15m (a restarted router does not
+// get its keys), hivenet_keystore_released_owners > 0 (an owner is served
+// without its keys on this router: its replace is refused as stale or for a
+// key registered to another owner), and a growing
+// hivenet_keystore_refused_owners (pushes with invalid content).
+func (m *RouterMetrics) RegisterKeysWaiting(sample func() KeysWaitingSample) {
+	g := func(name, help string, v func(KeysWaitingSample) float64) prometheus.Collector {
+		return prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: name, Help: help}, func() float64 { return v(sample()) })
+	}
+	m.registry.MustRegister(
+		g("hivenet_keystore_owner_list_received", "1 once the live-owner list has arrived from the upstream key-sync service since this router started.", func(s KeysWaitingSample) float64 {
+			if s.ListReceived {
+				return 1
+			}
+			return 0
+		}),
+		g("hivenet_keystore_pending_owners", "Owners of the live-owner list whose API keys this router still waits for before it is complete.", func(s KeysWaitingSample) float64 { return float64(s.Pending) }),
+		g("hivenet_keystore_refused_owners", "Owners whose last replace was refused for its content: this router does not wait for them.", func(s KeysWaitingSample) float64 { return float64(s.Refused) }),
+		g("hivenet_keystore_released_owners", "Owners this router stopped waiting for because their replace kept being refused as stale or for a key registered to another owner: it serves without their keys.", func(s KeysWaitingSample) float64 { return float64(s.Released) }),
+	)
+}
+
+// RegisterReadiness exports what a router with --ready-when-synced waits for
+// before it reports ready: hivenet_ready_waiting{for} is 1 for the condition
+// it waits for now (api_keys, sibling_map or agents), as of the last /ready
+// probe, and hivenet_ready_agents_missing the agents other routers serve
+// that were not connected to this one at that probe.
+func (m *RouterMetrics) RegisterReadiness(waitingFor func() string, agentsMissing func() int) {
+	for _, what := range []string{"api_keys", "sibling_map", "agents"} {
+		m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name:        "hivenet_ready_waiting",
+			Help:        "1 for the condition a router with --ready-when-synced waits for before it reports ready, as of the last /ready probe.",
+			ConstLabels: prometheus.Labels{"for": what},
+		}, func() float64 {
+			if waitingFor() == what {
+				return 1
+			}
+			return 0
+		}))
+	}
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "hivenet_ready_agents_missing",
+		Help: "Agents that other routers of the site serve and that were not connected to this router at the last /ready probe (also after it reported ready).",
+	}, func() float64 { return float64(agentsMissing()) }))
+}
+
 // KeyStoreSample is a point-in-time view of the persistent dynamic key
 // registry, read on every scrape (see RegisterKeyStore).
 type KeyStoreSample struct {

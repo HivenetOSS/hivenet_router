@@ -176,6 +176,12 @@ type Router struct {
 	grpcTLSCert    tls.Certificate
 	// adminCerts serves HTTPS on the admin listener (nil = no admin TLS).
 	adminCerts *api.CertReloader
+	// readyWaiting is what syncReadiness said at the last /ready probe ("" =
+	// nothing), readyAgentsMissing the agents missing then; both exported
+	// as metrics, registered once (readyMetrics).
+	readyWaiting       atomic.Pointer[string]
+	readyAgentsMissing atomic.Int64
+	readyMetrics       sync.Once
 	// httpCerts serves HTTPS on the HTTP API port (nil = plain HTTP).
 	httpCerts *api.CertReloader
 	// onFatal is called when a listener stops while the router runs (SetOnFatal).
@@ -338,12 +344,15 @@ func wireKeyStore(cfg *config.Config, keyRegistry *auth.DynamicKeyProvider, admi
 		keyRegistry.SetOnPersistError(func(err error) {
 			log.Errorf("%v — registry changes are not durable until the next successful save (retrying in the background)", err)
 		})
-		rep, err := keyRegistry.LoadKeyStore(auth.KeyStoreLoadOptions{MaxAge: cfg.KeyStoreMaxAge, Admit: admit})
+		rep, err := keyRegistry.LoadKeyStore(auth.KeyStoreLoadOptions{MaxAge: cfg.KeyStoreMaxAge, CompleteMaxAge: cfg.ReadyMaxSnapshotAge, Admit: admit})
 		if err != nil {
 			return degrade(err)
 		}
 		for id, reason := range rep.SkippedReasons {
 			log.Warnf("Key store: skipped persisted key %q: %s", id, reason)
+		}
+		if rep.CompleteTooOld {
+			log.Warnf("Key store: the persisted registry was last written more than --ready-max-snapshot-age %s ago, so this router was stopped meanwhile: its keys are restored, but it is not complete (and, with --ready-when-synced, not ready) until the upstream key-sync service has replaced every owner", cfg.ReadyMaxSnapshotAge)
 		}
 		for owner, n := range rep.StaleOwners {
 			log.Warnf("Key store: dropped %d persisted key(s) of owner %q: its last replace from the upstream key-sync service is older than --key-store-max-age %s, or it was never replaced", n, owner, cfg.KeyStoreMaxAge)
@@ -600,6 +609,10 @@ func New(cfg *config.Config) (*Router, error) {
 	}()
 	if keyRegistry != nil {
 		routerMetrics.RegisterKeysComplete(keyRegistry.Complete)
+		routerMetrics.RegisterKeysWaiting(func() metrics.KeysWaitingSample {
+			listed, pending, refused, released := keyRegistry.Waiting()
+			return metrics.KeysWaitingSample{ListReceived: listed, Pending: pending, Refused: refused, Released: released}
+		})
 	}
 	if keyRegistry != nil && cfg.KeyStoreBackend == "badger" {
 		routerMetrics.RegisterKeyStore(func() metrics.KeyStoreSample {
@@ -936,6 +949,10 @@ func (r *Router) Start() (err error) {
 	}
 	go r.serveHTTP(server)
 
+	if r.keyRegistry != nil && r.cfg.ReadyMaxSnapshotAge > 0 {
+		go r.stampKeyStore(processorCtx)
+	}
+
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
 		defer t.Stop()
@@ -1232,6 +1249,11 @@ func (r *Router) newHTTPServer() *api.Server {
 	})
 	if r.cfg.ReadyWhenSynced {
 		handlers.SetReadiness(r.syncReadiness())
+		r.readyMetrics.Do(func() {
+			r.metrics.RegisterReadiness(
+				func() string { return readinessLabel[*r.readyWaiting.Load()] },
+				func() int { return int(r.readyAgentsMissing.Load()) })
+		})
 	}
 	if r.billing != nil {
 		handlers.SetBilling(r.billing)

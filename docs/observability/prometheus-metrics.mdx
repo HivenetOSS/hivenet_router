@@ -680,6 +680,12 @@ Exported only with `--key-store=badger`, except `hivenet_keystore_complete`, exp
 | `hivenet_keystore_restored_snapshot_age_seconds` | gauge | Age of the restored snapshot |
 | `hivenet_keystore_confirmed` | gauge | `1` once the upstream key-sync service has sent a full replace. On a `--multi-tenant` router: once a replace has been applied and every owner restored with keys has been replaced since startup (or has no keys left) |
 | `hivenet_keystore_complete` | gauge | `1` once the router waits for no more API keys (see [Readiness](/use-the-api/admin-endpoints#wait-for-the-keys-before-serving)) |
+| `hivenet_keystore_owner_list_received` | gauge | `1` once the live-owner list has arrived from the key-sync service since this router started (`--multi-tenant`) |
+| `hivenet_keystore_pending_owners` | gauge | Owners of the live-owner list whose keys the router still waits for. Above `0` for long on a restarted router: it does not get its keys |
+| `hivenet_keystore_refused_owners` | gauge | Owners whose last replace was refused for its content; the router does not wait for them |
+| `hivenet_keystore_released_owners` | gauge | Owners the router stopped waiting for after `--ready-keys-max-wait` of refusals (stale version, a key registered to another owner): it serves without their keys. Alert when above `0` |
+| `hivenet_ready_waiting{for}` | gauge | With `--ready-when-synced`: `1` for what the router waits for before it reports ready (`api_keys`, `sibling_map` or `agents`), as of the last `/ready` probe |
+| `hivenet_ready_agents_missing` | gauge | Agents other routers of the site serve that were not connected to this router at the last `/ready` probe, also after it reported ready |
 | `hivenet_keystore_skipped_entries_total` | counter | Persisted keys skipped at startup |
 
 Suggested alerts:

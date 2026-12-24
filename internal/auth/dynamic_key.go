@@ -142,7 +142,7 @@ func NewDynamicKeyProvider() *DynamicKeyProvider {
 		ownerConfirmedAt:  make(map[string]time.Time),
 		ownerConfirmed:    make(map[string]bool),
 		unconfirmedOwners: make(map[string]struct{}),
-		comp:              completeness{refused: make(map[string]struct{})},
+		comp:              newCompleteness(),
 		now:               time.Now,
 	}
 }
@@ -608,6 +608,19 @@ func (r *DynamicKeyProvider) Upsert(version string, e DynamicKeyEntry) error {
 		touched = append(touched, old.Owner)
 	}
 	r.setVersionLocked(e.Owner, version)
+	if r.perOwner {
+		// An owner's first keys usually arrive by upsert, before the
+		// key-sync service's next sweep replaces it. That first write dates
+		// the owner, as a replace does, so a restart in between restores
+		// its keys (within the max age) instead of dropping them as never
+		// confirmed, which would make the registry incomplete and, with
+		// key-sync unreachable, keep the router out of service for every
+		// owner. Later upserts do not move the date: an owner that key-sync
+		// never replaces still ages out.
+		if _, dated := r.ownerConfirmedAt[e.Owner]; !dated {
+			r.ownerConfirmedAt[e.Owner] = r.now().UTC()
+		}
+	}
 	storeVersion := r.version // the registry-wide version; per-owner ones are written per owner, see persistLocked
 	r.mu.Unlock()
 
@@ -804,6 +817,28 @@ func (r *DynamicKeyProvider) ReplaceAll(version string, entries []DynamicKeyEntr
 // transaction, rewrites the whole store); an unchanged set rewrites only the
 // last two. Costs the size of owner's key set, not of the registry.
 func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []DynamicKeyEntry) error {
+	if err := r.prepareOwnerReplace(owner, entries); err != nil {
+		return err
+	}
+	// Every registry writer holds persistMu (lockPersist), so the owner's
+	// keys cannot change between the read and the swap in
+	// applyOwnerReplaceLocked.
+	unlock := r.lockPersist()
+	defer unlock()
+	put, del, storeVersion, err := r.applyOwnerReplaceLocked(version, owner, entries)
+	if err != nil {
+		return err
+	}
+	r.changed([]string{owner})
+	return r.persistLocked(true, []string{owner}, func(s KeyStore, now time.Time) error {
+		return r.applyLocked(s, storeVersion, put, del, now, now)
+	})
+}
+
+// prepareOwnerReplace checks a replace for owner before any lock is taken:
+// the registry's mode, the owner, and every entry on its own and against the
+// others. It normalizes entries in place.
+func (r *DynamicKeyProvider) prepareOwnerReplace(owner string, entries []DynamicKeyEntry) error {
 	if !r.PerOwnerVersions() {
 		return fmt.Errorf("auth: replace for one owner needs per-owner versions (multi-tenant mode); without them use the full replace")
 	}
@@ -827,31 +862,31 @@ func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []Dynam
 			return fmt.Errorf("auth: key[%d]: key %q has owner %q, the replace is for owner %q", i, entries[i].ID, entries[i].Owner, owner)
 		}
 	}
-	if err := checkDuplicates(entries); err != nil {
-		return err
-	}
+	return checkDuplicates(entries)
+}
 
-	// Every registry writer holds persistMu (lockPersist), so the owner's
-	// keys cannot change between the read below and the swap: the checks and
-	// the diff run under the read lock, and the write lock is held only for
-	// the keys that changed, so a large owner's replace does not stall every
-	// tenant's lookups.
-	unlock := r.lockPersist()
-	defer unlock()
+// applyOwnerReplaceLocked applies a prepared replace for owner in memory and
+// returns the store change it makes: the records to (re)write and to delete,
+// and the registry version to write with them. Caller holds persistMu, so the
+// owner's keys cannot change between the read and the swap: the checks and
+// the diff run under the read lock, and the write lock is held only for the
+// keys that changed, so a large owner's replace does not stall every
+// tenant's lookups.
+func (r *DynamicKeyProvider) applyOwnerReplaceLocked(version, owner string, entries []DynamicKeyEntry) (put []DynamicKeyEntry, del []string, storeVersion string, err error) {
 	r.mu.RLock()
 	if version < r.versionForLocked(owner) {
 		r.mu.RUnlock()
-		return ErrStaleVersion
+		return nil, nil, "", ErrStaleVersion
 	}
 	for i := range entries {
 		e := &entries[i]
 		if cur, ok := r.byID[e.ID]; ok && cur.Owner != owner {
 			r.mu.RUnlock()
-			return fmt.Errorf("auth: key[%d]: %w: id %q is registered to another owner", i, ErrOwnerMismatch, e.ID)
+			return nil, nil, "", fmt.Errorf("auth: key[%d]: %w: id %q is registered to another owner", i, ErrOwnerMismatch, e.ID)
 		}
 		if cur, ok := r.byHash[e.KeyHash]; ok && cur.Owner != owner {
 			r.mu.RUnlock()
-			return fmt.Errorf("auth: key[%d]: %w: key_hash of id %q is registered to another owner's key", i, ErrOwnerMismatch, e.ID)
+			return nil, nil, "", fmt.Errorf("auth: key[%d]: %w: key_hash of id %q is registered to another owner's key", i, ErrOwnerMismatch, e.ID)
 		}
 	}
 	old := make(map[string]*DynamicKeyEntry, len(r.byOwner[owner]))
@@ -862,8 +897,6 @@ func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []Dynam
 
 	// The store change: records to delete and records to (re)write. An
 	// unchanged key keeps its entry and is not touched in memory either.
-	var del []string
-	var put []DynamicKeyEntry
 	ids := make(map[string]struct{}, len(entries))
 	for i := range entries {
 		ids[entries[i].ID] = struct{}{}
@@ -903,14 +936,95 @@ func (r *DynamicKeyProvider) ReplaceOwner(version, owner string, entries []Dynam
 	delete(r.unconfirmedOwners, owner)
 	r.refreshConfirmedLocked()
 	delete(r.comp.refused, owner)
-	r.ownerSettledLocked(owner) // stored by the write below
-	storeVersion := r.version
+	r.ownerSettledLocked(owner) // stored by the write that follows
+	storeVersion = r.version
 	r.mu.Unlock()
+	return put, del, storeVersion, nil
+}
 
-	r.changed([]string{owner})
-	return r.persistLocked(true, []string{owner}, func(s KeyStore, now time.Time) error {
-		return r.applyLocked(s, storeVersion, put, del, now, now)
-	})
+// OwnerReplace is one owner's replace in a batch (ReplaceOwners).
+type OwnerReplace struct {
+	Owner   string
+	Version string
+	Entries []DynamicKeyEntry
+}
+
+// ErrOwnerTwice is the error of an owner named more than once in one batch
+// (ReplaceOwners): its second replace would have to undo the first within one
+// store transaction.
+var ErrOwnerTwice = errors.New("auth: the owner appears more than once in the batch")
+
+// maxBatchRecords is how many key records (written and deleted) ReplaceOwners
+// puts in one store transaction: comfortably under what a transaction holds,
+// so a large batch is written in a few transactions and not as a full
+// rewrite of the store.
+const maxBatchRecords = 2000
+
+// ReplaceOwners applies the replaces of several owners, each exactly as
+// ReplaceOwner would (its own version check, cross-owner checks and
+// confirmation), in the order given, and writes those that applied to the
+// key store together: a few transactions for the batch instead of one per
+// owner, which is what fills an empty router in seconds. One owner's refusal
+// does not affect the others: errs[i] is the error of batch[i], nil when it
+// applied. persistErr is ErrNotDurable when what applied could not be saved
+// (it is in effect in memory, as for any write). An owner may appear once.
+func (r *DynamicKeyProvider) ReplaceOwners(batch []OwnerReplace) (errs []error, persistErr error) {
+	errs = make([]error, len(batch))
+	seen := make(map[string]struct{}, len(batch))
+	for i := range batch {
+		if _, twice := seen[batch[i].Owner]; twice {
+			errs[i] = ErrOwnerTwice
+			continue
+		}
+		seen[batch[i].Owner] = struct{}{}
+		errs[i] = r.prepareOwnerReplace(batch[i].Owner, batch[i].Entries)
+	}
+	unlock := r.lockPersist()
+	defer unlock()
+
+	var (
+		owners       []string
+		put          []DynamicKeyEntry
+		del          []string
+		storeVersion string
+	)
+	// flush saves everything applied in memory since the last flush, so the
+	// store never says more than it holds: a mark written with one chunk
+	// (the registry is complete) never covers an owner whose keys are only
+	// in memory yet.
+	flush := func() {
+		if len(owners) == 0 {
+			return
+		}
+		o, p, d, v := owners, put, del, storeVersion
+		owners, put, del = nil, nil, nil
+		r.changed(o)
+		if err := r.persistLocked(true, o, func(s KeyStore, now time.Time) error {
+			return r.applyLocked(s, v, p, d, now, now)
+		}); err != nil && persistErr == nil {
+			persistErr = err
+		}
+	}
+	for i := range batch {
+		if errs[i] != nil {
+			continue
+		}
+		p, d, v, err := r.applyOwnerReplaceLocked(batch[i].Version, batch[i].Owner, batch[i].Entries)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		// Each transaction deletes before it writes, and transactions run
+		// in batch order, so a key one owner gives up and a later owner of
+		// the batch takes ends up written.
+		owners = append(owners, batch[i].Owner)
+		put, del, storeVersion = append(put, p...), append(del, d...), v
+		if len(put)+len(del) >= maxBatchRecords {
+			flush()
+		}
+	}
+	flush()
+	return errs, persistErr
 }
 
 // applyLocked writes an owner-scoped change to the store in one transaction:
@@ -932,7 +1046,7 @@ func (r *DynamicKeyProvider) applyLocked(s KeyStore, version string, put []Dynam
 }
 
 // ErrEmptyOwnerList is returned by ReconcileOwners for an empty owner list
-// without allowEmpty: a push that lost its list must not remove every tenant.
+// without force: a push that lost its list must not remove every tenant.
 var ErrEmptyOwnerList = errors.New("auth: the owner list is empty: it would remove every owner's keys (set force to do that on purpose)")
 
 // ErrOwnerListTooShort is returned (wrapped in an *OwnerListRefusedError) by
@@ -1065,7 +1179,7 @@ func (r *DynamicKeyProvider) ReconcileOwners(owners []string, force bool) (map[s
 		}
 	}
 	becameComplete := r.ownerListLocked(live)
-	// An accepted empty list (allowEmpty) is key-sync confirming the whole
+	// An accepted empty list (force) is key-sync confirming the whole
 	// registry: no owner upstream. It is stored as a confirmation, also when
 	// it changes nothing, as a full replace is: otherwise a site with no
 	// owner never has a confirmed snapshot, and a restore with a max age

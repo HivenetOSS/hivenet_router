@@ -152,6 +152,14 @@ type KeyStoreLoadOptions struct {
 	// single-tenant router) is not restored by a multi-tenant one, and the
 	// other way round: it is discarded (see modeMismatch).
 	MaxAge time.Duration
+	// CompleteMaxAge bounds how old a registry stored as complete may be
+	// (its last write: the router stamps its store about once a minute
+	// while it runs, see StampKeyStore) to be taken as complete at once. An
+	// older one was written by a router that has been stopped since: its
+	// keys are restored, but the registry is not complete, and no owner is
+	// taken as restored whole, until key-sync has replaced every owner
+	// again. Zero means no bound.
+	CompleteMaxAge time.Duration
 	// Admit runs the same cross-config admission check the admin handlers run
 	// on writes (validateKeyAdmission), against the policies in force now. A
 	// restored key that fails it is skipped. Nil = no check.
@@ -174,6 +182,12 @@ type KeyStoreLoadReport struct {
 	// StaleOwners maps each owner whose keys were dropped because its own
 	// last replace is older than MaxAge (or absent) to its number of keys.
 	StaleOwners map[string]int
+	// CompleteTooOld: the registry was stored as complete but its last
+	// write is older than CompleteMaxAge, so it is not complete now.
+	CompleteTooOld bool
+	// IntactOwners is how many owners were restored whole from a complete
+	// and recent registry: they are not waited for.
+	IntactOwners int
 }
 
 // KeyStoreStatus is a point-in-time view of persistence and restore state,
@@ -203,15 +217,19 @@ type KeyStoreStatus struct {
 // keyStoreState holds the provider's persistence bookkeeping. The atomics are
 // read lock-free by metrics scrapes; retrying/closed are guarded by persistMu.
 type keyStoreState struct {
-	dirty          atomic.Bool
-	persistErrors  atomic.Uint64
-	lastPersistOK  atomic.Int64 // unix nanos; 0 = never
-	skipped        atomic.Uint64
-	restored       atomic.Bool
-	restoredKeys   atomic.Int64
-	restoredAgeNs  atomic.Int64
-	confirmed      atomic.Bool
-	complete       atomic.Bool
+	dirty         atomic.Bool
+	persistErrors atomic.Uint64
+	lastPersistOK atomic.Int64 // unix nanos; 0 = never
+	skipped       atomic.Uint64
+	restored      atomic.Bool
+	restoredKeys  atomic.Int64
+	restoredAgeNs atomic.Int64
+	confirmed     atomic.Bool
+	complete      atomic.Bool
+	// released counts the owners no longer waited for after curable
+	// refusals (completeness.released): while any, the registry is not
+	// stored as complete.
+	released       atomic.Int32
 	degraded       atomic.Bool
 	degradedReason atomic.Value // string
 	retrying       bool
@@ -382,37 +400,47 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	byHash := make(map[string]*DynamicKeyEntry, len(snap.Keys))
 	byID := make(map[string]*DynamicKeyEntry, len(snap.Keys))
 	var skipIDs []string
-	lost := false // a dropped record's key may still be valid upstream
-	skip := func(id, reason string) {
+	lost := false                       // a dropped record's key may still be valid upstream
+	lostOwners := map[string]struct{}{} // the owners of such records
+	lostAll := false                    // one of them has no readable owner: it may be anyone's
+	skip := func(id, owner, reason string) {
 		if rep.SkippedReasons == nil {
 			rep.SkippedReasons = make(map[string]string)
 		}
 		rep.SkippedReasons[id] = reason
 		skipIDs = append(skipIDs, id)
-		lost = lost || reason != skipExpired
+		if reason == skipExpired {
+			return
+		}
+		lost = true
+		if owner == "" {
+			lostAll = true
+		} else {
+			lostOwners[owner] = struct{}{}
+		}
 	}
 	for _, pk := range snap.Keys {
 		if pk.Err != nil {
-			skip(pk.ID, pk.Err.Error())
+			skip(pk.ID, "", pk.Err.Error())
 			continue
 		}
 		e := pk.Entry
 		if err := normalizeAndValidateKeyEntry(&e); err != nil {
-			skip(pk.ID, "invalid: "+err.Error())
+			skip(pk.ID, "", "invalid: "+err.Error()) // its owner field is not to be trusted either
 			continue
 		}
 		if e.ExpiresAt != nil && !now.Before(*e.ExpiresAt) {
-			skip(pk.ID, skipExpired)
+			skip(pk.ID, e.Owner, skipExpired)
 			continue
 		}
 		if opts.Admit != nil {
 			if err := opts.Admit(e); err != nil {
-				skip(pk.ID, "admission: "+err.Error())
+				skip(pk.ID, e.Owner, "admission: "+err.Error())
 				continue
 			}
 		}
 		if other, ok := byHash[e.KeyHash]; ok {
-			skip(pk.ID, fmt.Sprintf("duplicate key_hash (already restored for id %q)", other.ID))
+			skip(pk.ID, e.Owner, fmt.Sprintf("duplicate key_hash (already restored for id %q)", other.ID))
 			continue
 		}
 		entry := e
@@ -433,7 +461,18 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	if len(skipIDs) > 0 {
 		r.ks.skipped.Add(uint64(len(skipIDs)))
 	}
-	lost = lost || len(rep.StaleOwners) > 0
+	for o := range rep.StaleOwners {
+		lost = true
+		lostOwners[o] = struct{}{}
+	}
+	// A registry that was complete when it was written is taken as complete
+	// now only if it was written recently: the router stamps its store while
+	// it runs (StampKeyStore), so an old stamp means the router was stopped
+	// meanwhile, and keys may have been revoked or created upstream that it
+	// has not heard of. Its keys are restored, but it is not complete until
+	// key-sync has replaced every owner again.
+	fresh := opts.CompleteMaxAge <= 0 || now.Sub(snap.SavedAt) <= opts.CompleteMaxAge
+	rep.CompleteTooOld = snap.Owners.Complete && !fresh
 	drop := append(append([]string(nil), skipIDs...), staleIDs...)
 	var cleanupErr error
 	if lost && snap.Owners.Complete {
@@ -463,7 +502,25 @@ func (r *DynamicKeyProvider) LoadKeyStore(opts KeyStoreLoadOptions) (KeyStoreLoa
 	} else if snap.Version > r.version {
 		r.version = snap.Version
 	}
-	r.ks.complete.Store(snap.Owners.Complete && !lost)
+	r.ks.complete.Store(snap.Owners.Complete && !lost && fresh)
+	// The owners restored whole from a complete and recent registry are not
+	// waited for again: only those that lost a record are, and those the
+	// router does not know. A lost record without a readable owner may be
+	// anyone's, so then every owner is waited for.
+	r.comp.intact = map[string]struct{}{}
+	if perOwner && snap.Owners.Complete && fresh && !lostAll {
+		for o := range r.ownerVersions {
+			if _, lostOne := lostOwners[o]; !lostOne {
+				r.comp.intact[o] = struct{}{}
+			}
+		}
+		for o := range r.byOwner {
+			if _, lostOne := lostOwners[o]; !lostOne {
+				r.comp.intact[o] = struct{}{}
+			}
+		}
+	}
+	rep.IntactOwners = len(r.comp.intact)
 	r.mu.Unlock()
 
 	r.ks.restored.Store(true)
@@ -615,7 +672,7 @@ func (r *DynamicKeyProvider) stageOwnersLocked(owners []string) {
 	if !ok {
 		return
 	}
-	st := OwnerState{Complete: r.ks.complete.Load()}
+	st := OwnerState{Complete: r.ks.complete.Load() && r.ks.released.Load() == 0}
 	r.mu.RLock()
 	if r.perOwner {
 		st.PerOwner = true
@@ -635,6 +692,28 @@ func (r *DynamicKeyProvider) stageOwnersLocked(owners []string) {
 	}
 	r.mu.RUnlock()
 	ovs.SetOwnerState(st)
+}
+
+// StampKeyStore writes the time into the key store, so that a restore can
+// tell a store whose router was running a moment ago from one that has been
+// stopped for hours (KeyStoreLoadOptions.CompleteMaxAge). Nothing else is
+// written. It does nothing without a store, or while the store lags memory
+// (the retry of the failed write stamps it). Call it about once a minute.
+func (r *DynamicKeyProvider) StampKeyStore() error {
+	if r.store == nil {
+		return nil
+	}
+	r.persistMu.Lock()
+	defer r.persistMu.Unlock()
+	if r.ks.closed || r.ks.dirty.Load() {
+		return nil
+	}
+	r.mu.RLock()
+	version := r.version
+	r.mu.RUnlock()
+	return r.persistLocked(false, nil, func(s KeyStore, now time.Time) error {
+		return s.Touch(version, now, time.Time{})
+	})
 }
 
 // rewriteLocked writes the whole registry, every owner's state included.

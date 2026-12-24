@@ -4,6 +4,9 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -643,15 +646,17 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 		// or ID twice, an entry of another owner than ?owner=) is refused
 		// here, like an invalid entry; a stale version (409), a key
 		// registered to another owner (409), a missing owner (400) or a save
-		// that failed (503) is not an invalid push. A key registered to
-		// another owner may stay so, so the registry does not wait for this
-		// owner either.
+		// that failed (503) is not an invalid push. A stale version and a
+		// key registered to another owner are refusals another push may
+		// cure (the key-sync service moves its revision; the other owner is
+		// replaced first): the registry goes on waiting for this owner, for
+		// a bounded time (ReleaseOverdue).
 		if !errors.Is(err, auth.ErrStaleVersion) && !errors.Is(err, auth.ErrNotDurable) && !errors.Is(err, auth.ErrOwnerMismatch) && !errors.Is(err, auth.ErrOwnerRequired) {
 			refuse("", err)
 			return
 		}
-		if errors.Is(err, auth.ErrOwnerMismatch) {
-			h.keyRegistry.ReplaceRefused(owner)
+		if owner != "" && (errors.Is(err, auth.ErrStaleVersion) || errors.Is(err, auth.ErrOwnerMismatch)) {
+			h.keyRegistry.ReplaceDeferred(owner)
 		}
 		h.writeRegistryError(c, owner, err) // 503 not durable, 409 stale or another owner's key
 		return
@@ -663,6 +668,166 @@ func (h *Handlers) ReplaceAPIKeys(c *gin.Context) {
 	}
 	log.Infof("API key registry replaced via POST /admin/api-keys/replace (%d keys)", len(entries))
 	c.JSON(http.StatusOK, gin.H{"ok": true, "count": len(entries)})
+}
+
+// The limits of one POST /admin/api-keys/replace-owners call.
+const (
+	maxReplaceOwnersBody  = 64 << 20
+	maxReplaceOwnersCount = 10000
+)
+
+// replaceOwnersRequest is the body of POST /admin/api-keys/replace-owners.
+type replaceOwnersRequest struct {
+	Owners []replaceOwnerItem `json:"owners"`
+}
+
+// replaceOwnerItem is one owner's replace in that body: what
+// POST /admin/api-keys/replace?owner=<owner> takes.
+type replaceOwnerItem struct {
+	Owner   string                `json:"owner"`
+	Version string                `json:"version"`
+	Keys    *[]apiKeyEntryRequest `json:"keys"`
+}
+
+// replaceOwnerResult is the outcome of one owner's replace in the answer.
+// Status is the HTTP status the same replace would get on its own.
+type replaceOwnerResult struct {
+	Owner          string `json:"owner"`
+	Status         int    `json:"status"`
+	Count          int    `json:"count,omitempty"`
+	Error          string `json:"error,omitempty"`
+	CurrentVersion string `json:"current_version,omitempty"`
+}
+
+// ReplaceAPIKeyOwners handles POST /admin/api-keys/replace-owners
+// (multi-tenant routers): the replaces of many owners in one call. Each
+// owner is treated exactly as POST /admin/api-keys/replace?owner= treats it
+// (its own version, its own checks, its own refusal), one owner's refusal
+// does not affect the others, and those that apply are saved together. It is
+// what fills a router that starts empty in seconds: one call and a few store
+// transactions instead of one call and one transaction per owner.
+//
+// 200 with one result per owner, in order, whatever each result is: read
+// "status" of each. An entry that is wrong on its own (an invalid owner name,
+// an owner named twice, invalid keys) is refused alone. 400 only for a body
+// that is not usable as a whole (not JSON, no owners, more than 10,000),
+// nothing applied. 503 when what applied could not be saved, with the results
+// and "applied": true.
+func (h *Handlers) ReplaceAPIKeyOwners(c *gin.Context) {
+	if h.keyRegistry == nil {
+		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
+		return
+	}
+	if !h.keyRegistry.PerOwnerVersions() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "replacing several owners needs a multi-tenant router (per-owner versions); on a single-tenant router the full replace covers the whole registry"})
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxReplaceOwnersBody)
+	var req replaceOwnersRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body: " + err.Error()})
+		return
+	}
+	switch {
+	case len(req.Owners) == 0:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "owners is required: one entry per owner to replace"})
+		return
+	case len(req.Owners) > maxReplaceOwnersCount:
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%d owners in one call, more than %d: send several calls", len(req.Owners), maxReplaceOwnersCount)})
+		return
+	}
+	// One owner's bad entry must not stop the others: everything from here
+	// on is a result of that owner alone.
+	times := make(map[string]int, len(req.Owners))
+	for _, it := range req.Owners {
+		times[it.Owner]++
+	}
+	results := make([]replaceOwnerResult, len(req.Owners))
+	// refuse records a replace that can never be applied as sent: the
+	// registry stops waiting for its owner (Complete), as for a single replace.
+	refuse := func(i int, keyID string, err error) {
+		owner := req.Owners[i].Owner
+		log.Warnf("API key push refused (replace-owners): owner %q, key %q: %v. Nothing of this owner's push was applied", owner, keyID, err)
+		if h.keyPushRejected != nil {
+			h.keyPushRejected("replace-owners")
+		}
+		h.keyRegistry.ReplaceRefused(owner)
+		results[i] = replaceOwnerResult{Owner: owner, Status: http.StatusBadRequest, Error: err.Error()}
+	}
+	batch := make([]auth.OwnerReplace, 0, len(req.Owners))
+	index := make([]int, 0, len(req.Owners)) // batch position -> request position
+	for i, it := range req.Owners {
+		switch {
+		case it.Owner == "":
+			results[i] = replaceOwnerResult{Status: http.StatusBadRequest, Error: "owner is required"}
+			continue
+		case auth.ValidateOwner(it.Owner) != nil:
+			// Not a name the registry can hold: nothing to stop waiting for.
+			results[i] = replaceOwnerResult{Owner: it.Owner, Status: http.StatusBadRequest, Error: auth.ValidateOwner(it.Owner).Error()}
+			continue
+		case times[it.Owner] > 1:
+			// Which of its entries is meant cannot be told: none is applied,
+			// the owner stays as it was, and a correct push cures it.
+			h.keyRegistry.ReplaceDeferred(it.Owner)
+			results[i] = replaceOwnerResult{Owner: it.Owner, Status: http.StatusBadRequest, Error: "the owner appears more than once in this call: none of its entries was applied"}
+			continue
+		case it.Version == "":
+			refuse(i, "", errors.New("version is required"))
+			continue
+		case it.Keys == nil:
+			refuse(i, "", errors.New(`keys is required: send "keys": [] to remove every key on purpose`))
+			continue
+		}
+		entries := make([]auth.DynamicKeyEntry, 0, len(*it.Keys))
+		bad := false
+		for k, key := range *it.Keys {
+			entry, err := key.toEntry()
+			if err == nil {
+				h.keyRegistry.KeepStoredCredential(&entry)
+				err = h.checkPushedEntry(entry)
+			}
+			if err != nil {
+				refuse(i, key.ID, fmt.Errorf("key[%d]: %w", k, err))
+				bad = true
+				break
+			}
+			entries = append(entries, entry)
+		}
+		if bad {
+			continue
+		}
+		batch = append(batch, auth.OwnerReplace{Owner: it.Owner, Version: it.Version, Entries: entries})
+		index = append(index, i)
+	}
+
+	errs, persistErr := h.keyRegistry.ReplaceOwners(batch)
+	applied := 0
+	for b, err := range errs {
+		i, owner := index[b], batch[b].Owner
+		switch {
+		case err == nil:
+			applied++
+			results[i] = replaceOwnerResult{Owner: owner, Status: http.StatusOK, Count: len(batch[b].Entries)}
+		case errors.Is(err, auth.ErrStaleVersion):
+			// Another push may cure it: still waited for, a bounded time.
+			h.keyRegistry.ReplaceDeferred(owner)
+			ver, _ := h.keyRegistry.VersionOf(owner)
+			results[i] = replaceOwnerResult{Owner: owner, Status: http.StatusConflict, Error: "stale version", CurrentVersion: ver}
+		case errors.Is(err, auth.ErrOwnerMismatch):
+			h.keyRegistry.ReplaceDeferred(owner)
+			results[i] = replaceOwnerResult{Owner: owner, Status: http.StatusConflict, Error: err.Error()}
+		default: // what the set fails as a whole: one key_hash or ID twice
+			refuse(i, "", err)
+		}
+	}
+	log.Infof("API keys of %d owner(s) replaced via POST /admin/api-keys/replace-owners (%d sent, %d not applied)", applied, len(req.Owners), len(req.Owners)-applied)
+	out := gin.H{"results": results, "applied_owners": applied, "refused_owners": len(req.Owners) - applied}
+	if persistErr != nil {
+		out["error"], out["applied"] = persistErr.Error(), true // in effect in memory; only durability failed
+		c.JSON(http.StatusServiceUnavailable, out)
+		return
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 // ListAPIKeys handles GET /admin/api-keys.
@@ -747,8 +912,11 @@ func (h *Handlers) GetAPIKeyVersion(c *gin.Context) {
 // startup, in one answer, so key-sync can compare them all with its own
 // revisions and replace only the owners that are behind. pending_owners are
 // the owners of the last live-owner list the router still waits for before
-// its registry is complete, refused_owners those whose last replace was
-// refused. 400 on a single-tenant router.
+// its registry is complete (empty until owner_list_received), refused_owners
+// those whose last replace was refused for its content, released_owners
+// those it stopped waiting for after refusals another push may cure. The
+// answer carries an ETag; with If-None-Match set to it, an unchanged answer
+// is 304 without a body. 400 on a single-tenant router.
 func (h *Handlers) ListAPIKeyOwners(c *gin.Context) {
 	if h.keyRegistry == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": errDynamicNotActive})
@@ -759,13 +927,31 @@ func (h *Handlers) ListAPIKeyOwners(c *gin.Context) {
 		return
 	}
 	rep := h.keyRegistry.OwnerReport()
-	c.JSON(http.StatusOK, gin.H{
-		"owners":         rep.Owners,
-		"count":          len(rep.Owners),
-		"complete":       rep.Complete,
-		"pending_owners": rep.Pending,
-		"refused_owners": rep.Refused,
+	body, err := json.Marshal(gin.H{
+		"owners":              rep.Owners,
+		"count":               len(rep.Owners),
+		"complete":            rep.Complete,
+		"owner_list_received": rep.ListReceived,
+		"pending_owners":      rep.Pending,
+		"refused_owners":      rep.Refused,
+		"released_owners":     rep.Released,
 	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "encoding the owner list failed"})
+		return
+	}
+	// The answer grows with the owners (megabytes with tens of thousands),
+	// and key-sync asks every router at every sweep, mostly to learn that
+	// nothing changed: the ETag lets it ask "anything new since this?" and
+	// get 304 with no body.
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+	c.Header("ETag", etag)
+	if match := c.GetHeader("If-None-Match"); match != "" && match == etag {
+		c.AbortWithStatus(http.StatusNotModified)
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
 }
 
 // reconcileOwnersRequest is the body of POST /admin/api-keys/owners.

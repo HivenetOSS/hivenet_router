@@ -174,18 +174,27 @@ It returns HTTP `503` in these cases:
 
 A router that starts with an empty key registry answers `401` to valid keys until the key-sync service has pushed them. With [`--ready-when-synced`](/reference/configuration-reference) `/ready` answers `503` until the registry is **complete**, so a load balancer keeps sending requests to the other routers. The registry is complete once one of these is true:
 
-- **On a `--multi-tenant` router:** the live-owner list ([`POST /admin/api-keys/owners`](#remove-owners-that-no-longer-exist)) has arrived, and every owner on it has been replaced since startup. An owner whose replace was refused does not hold the router back, whether its content is invalid or one of its keys is registered to another owner; a replace refused for a stale version still does. A list with an invalid name is refused as a whole and removes nobody, but its valid names are waited for.
+- **On a `--multi-tenant` router:** the live-owner list ([`POST /admin/api-keys/owners`](#remove-owners-that-no-longer-exist)) has arrived, and no owner on it is still waited for. An owner is waited for until one of these holds:
+  - it has been replaced since startup;
+  - the key store restored it whole (see below);
+  - its replace was refused for its content (an invalid key, a missing `keys`): the router cannot hold its keys whatever it waits for;
+  - its replace has been refused for `--ready-keys-max-wait` (5 minutes by default) for a reason only the key-sync service can fix: a stale version, or a key registered to another owner. The router then serves without that owner's keys, logs a warning and counts it in `hivenet_keystore_released_owners`, so that one owner does not keep the router out of service for all. `0` waits without limit.
+
+  One owner never holds the router back for long, but a registry in which **no** owner of the list could be loaded (every one refused or released) is not complete: the sync itself is at fault then, and the router would answer `401` to all of its traffic. A list with an invalid name is refused as a whole and removes nobody, but its valid names are waited for; a list refused as likely truncated (see [Remove owners that no longer exist](#remove-owners-that-no-longer-exist)) is not used at all.
 - **On a single-tenant router:** a full replace has been applied. One invalid key refuses the whole replace, so the router stays not ready until it is corrected.
-- **With the persistent key store:** the router restored, with no key lost, a registry that was complete when it was saved. It then has its keys at once. A key created while the router was down answers `401` until the next push. A key dropped at the restore for any reason but its expiry (damaged, too old, refused by the admission check) counts as lost. A store last written by a release without this option counts as not complete, so the first start after an upgrade waits for a full sync.
+- **With the persistent key store:** the router restored, with no key lost, a registry that was complete when it was saved, and saved recently. It then has its keys at once. A key created while the router was down answers `401` until the next push.
+  - *Lost keys.* A key dropped at the restore for any reason but its expiry (damaged, too old, refused by the admission check) counts as lost. The router then waits for the owners that lost a key, and for the owners of the list it does not know, not for a new replace of every owner. Only a damaged record whose owner cannot be read makes it wait for all of them.
+  - *Recent.* A running router writes the time into its store once a minute. A store last written more than `--ready-max-snapshot-age` ago (10 minutes by default) belongs to a router that was stopped meanwhile, for example a pod scaled down and brought back on its old volume: its keys are restored, but the router is not ready until the key-sync service has replaced every owner, so it does not serve a key revoked while it was stopped. A restart after a crash or during a rollout is well within the limit. `0` removes the limit.
+  - A store last written by a release without this option counts as not complete, so the first start after an upgrade waits for a full sync.
 
 A complete registry stays complete until the router stops: a new owner upstream does not take the router out of service.
 
-With several routers sharing a store (`--sync-store=valkey`), the router then waits for the **agents** too. A restarted router has its keys back at once, but its agents need a few seconds to reconnect, and until then it would answer `404 model_not_found`. It becomes ready once every agent the site's other routers serve is connected to it as well. It waits for at most 30 seconds from its start, so an agent that cannot reach it does not keep it out of service: it then becomes ready and logs how many agents are missing, or that the store did not answer. When every router of the site restarts at once, no other router has agents to compare with: the first ones may be ready before their agents are back. Once ready, losing an agent does not make it unready.
+With several routers sharing a store (`--sync-store=valkey`), the router then waits for the **agents** too. A restarted router has its keys back at once, but its agents need a few seconds to reconnect, and until then it would answer `404 model_not_found`. It becomes ready once every agent the site's other routers serve is connected to it as well. It waits for at most `--ready-agent-wait` from its start (45 seconds by default, longer than an agent's longest retry delay), so an agent that cannot reach it does not keep it out of service: it then becomes ready and logs how many agents are missing, or that the store did not answer. When every router of the site restarts at once, no other router has agents to compare with: the first ones may be ready before their agents are back. Once ready, losing an agent does not make it unready.
 
 <Warning>
   The key-sync service must reach routers that are **not ready**. If it pushes through the same load balancer, or through a Kubernetes Service that lists only ready pods, the router never gets its keys and never becomes ready. Use one address per router, for example a headless Service with `publishNotReadyAddresses: true`.
 
-  The same holds for the **agents** (gRPC and libp2p ports) and for the service that pushes the sibling map. A headless Service without `publishNotReadyAddresses: true` has no DNS record for a router that is not ready: its agents cannot come back, it waits the full 30 seconds, and becomes ready without them.
+  The same holds for the **agents** (gRPC and libp2p ports) and for the service that pushes the sibling map. A headless Service without `publishNotReadyAddresses: true` has no DNS record for a router that is not ready: its agents cannot come back, it waits the full `--ready-agent-wait`, and becomes ready without them.
 </Warning>
 
 `GET /admin/api-keys/owners` lists the owners the router still waits for.
@@ -1174,6 +1183,42 @@ The endpoint answers `400` on a single-tenant router, for an invalid owner, and 
 
 Build the list from the same source as the replaces, after the cycle. An owner created after the list was taken and pushed before this call loses its keys until its next replace.
 
+### Replace many owners in one call
+
+```text
+POST /admin/api-keys/replace-owners
+```
+
+`--multi-tenant` only (`400` on a single-tenant router). The replaces of many owners in one request: each entry is what [`POST /admin/api-keys/replace?owner=`](#replace-the-registry) takes for one owner, and is treated exactly the same way (its own version, its own checks, its own place in [readiness](#wait-for-the-keys-before-serving)). One owner's refusal does not affect the others, and the owners that apply are saved together, in a few store transactions instead of one per owner. Use it to fill a router that starts empty: 3,000 owners take one call and well under a second, where one call per owner took about 3 ms each on a local disk plus a round trip each.
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $HIVENET_ROUTER_ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "owners": [
+      { "owner": "acme-corp", "version": "rev_00000012", "keys": [ { "id": "k1", "key_hash": "…", "owner": "acme-corp", "name": "prod", "enabled": true, "allowed_models": ["chat"] } ] },
+      { "owner": "globex", "version": "rev_00000004", "keys": [] }
+    ]
+  }' \
+  http://localhost:8080/admin/api-keys/replace-owners
+```
+
+```json
+{
+  "results": [
+    { "owner": "acme-corp", "status": 200, "count": 1 },
+    { "owner": "globex", "status": 409, "error": "stale version", "current_version": "rev_00000007" }
+  ],
+  "applied_owners": 1,
+  "refused_owners": 1
+}
+```
+
+The request answers `200` whatever each owner's result is: read `status` in each result, which is the status the same replace would get on its own (`200` applied, `400` invalid content, `409` stale version or a key registered to another owner). An entry that is wrong on its own is refused alone and never stops the others: an invalid owner name gets `400`, and so does every entry of an owner named more than once (none of them is applied). The request answers `400`, and applies nothing, only for a body that is not usable as a whole: not JSON, no `owners`, or more than 10,000 of them. It answers `503` with `"applied": true` and the results when what applied could not be saved. The body is limited to 64 MB.
+
+A key that one owner gives up and another takes in the same call is moved when the owner that gives it up comes first; the other way round the taker gets `409` and the next call applies it.
+
 ### List owner versions
 
 ```text
@@ -1190,8 +1235,10 @@ GET /admin/api-keys/owners
   ],
   "count": 2,
   "complete": false,
+  "owner_list_received": true,
   "pending_owners": ["globex"],
-  "refused_owners": []
+  "refused_owners": [],
+  "released_owners": []
 }
 ```
 
@@ -1200,8 +1247,12 @@ GET /admin/api-keys/owners
 | `version`, `count` | The owner's last applied version and its number of keys |
 | `confirmed` | A replace for that owner has been applied since startup. Replace every owner that is not confirmed, even when its version matches: its keys may have been dropped at a restart |
 | `complete` | The router waits for no more API keys (see [Readiness](#wait-for-the-keys-before-serving)) |
-| `pending_owners` | Owners on the last live-owner list not replaced yet. Empty before the first list, and once `complete` is `true` |
-| `refused_owners` | Owners whose last replace since startup was refused: the router serves them with the keys it had before, or none |
+| `owner_list_received` | The live-owner list has arrived since startup. Until then `pending_owners` is empty because nothing is known yet, not because nothing is waited for |
+| `pending_owners` | Owners on the last live-owner list the router still waits for. Empty before the first list, and once `complete` is `true` |
+| `refused_owners` | Owners whose last replace since startup was refused for its content: the router serves them with the keys it had before, or none |
+| `released_owners` | Owners the router stopped waiting for because their replace kept being refused as stale, or for a key registered to another owner (`--ready-keys-max-wait`): it serves without their keys until a replace applies |
+
+The answer has an `ETag` header. Send it back in `If-None-Match` at the next sweep: when nothing changed the router answers `304 Not Modified` with no body, which matters once the list has thousands of owners.
 
 ### Read the registry version
 
