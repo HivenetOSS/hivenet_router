@@ -217,6 +217,19 @@ type Config struct {
 	WakeHoldMaxTotal  int
 	WakeKeepAlive     time.Duration
 
+	// Wake limits (hold at zero, shared pool only): how many models an owner
+	// (the tenant of an API key) may wake from zero at this location per
+	// sliding hour (WakeLimitPerOwner), and how many all owners together
+	// may (WakeLimitTotal). Only the request that starts a wake counts;
+	// requests that join a wake in progress are free. Over a limit, a
+	// request for a model at zero gets 429 wake_limit_exceeded; models
+	// already up are served as usual. Counted site-wide through the shared
+	// store when one is configured. 0 (the default) disables each limit.
+	// Env: HIVENET_ROUTER_WAKE_LIMIT_PER_OWNER, HIVENET_ROUTER_WAKE_LIMIT_TOTAL
+	// Flag: --wake-limit-per-owner, --wake-limit-total
+	WakeLimitPerOwner int
+	WakeLimitTotal    int
+
 	// DrainGrace is how long the router, on SIGTERM, waits for the inference
 	// requests in progress (streams, held requests) to finish before it
 	// closes them. It exits as soon as they are all done. A pool sets it to
@@ -873,6 +886,21 @@ func LoadFromEnv() *Config {
 		}
 		if n, err := strconv.Atoi(v); err != nil || n <= 0 {
 			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("%s=%q: must be an integer > 0", env, v))
+		} else {
+			*dst = n
+		}
+	}
+	// The wake limits accept 0 (off).
+	for env, dst := range map[string]*int{
+		"HIVENET_ROUTER_WAKE_LIMIT_PER_OWNER": &cfg.WakeLimitPerOwner,
+		"HIVENET_ROUTER_WAKE_LIMIT_TOTAL":     &cfg.WakeLimitTotal,
+	} {
+		v := strings.TrimSpace(os.Getenv(env))
+		if v == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(v); err != nil || n < 0 {
+			cfg.EnvErrors = append(cfg.EnvErrors, fmt.Errorf("%s=%q: must be an integer >= 0", env, v))
 		} else {
 			*dst = n
 		}

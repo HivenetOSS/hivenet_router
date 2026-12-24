@@ -541,11 +541,11 @@ The first frame is a snapshot of every model; each later frame is one model's ch
 
 ```text
 event: snapshot
-data: {"ts":"2026-11-23T12:00:00Z","models":[{"model":"llama-3-70b","pending":0,"active":0,"ts":"2026-11-23T12:00:00Z"}]}
+data: {"ts":"2026-11-23T12:00:00Z","models":[{"model":"llama-3-70b","pending":0,"active":0,"routed_since_wake":0,"ts":"2026-11-23T12:00:00Z"}]}
 
-data: {"model":"llama-3-70b","pending":1,"active":0,"ts":"2026-11-23T12:00:04Z"}
+data: {"model":"llama-3-70b","pending":1,"active":0,"routed_since_wake":0,"ts":"2026-11-23T12:00:04Z"}
 
-data: {"model":"llama-3-70b","pending":0,"active":1,"last_routed":"2026-11-23T12:02:31Z","ts":"2026-11-23T12:02:31Z"}
+data: {"model":"llama-3-70b","pending":0,"active":1,"last_routed":"2026-11-23T12:02:31Z","routed_since_wake":1,"ts":"2026-11-23T12:02:31Z"}
 ```
 
 | Field | Description |
@@ -555,12 +555,13 @@ data: {"model":"llama-3-70b","pending":0,"active":1,"last_routed":"2026-11-23T12
 | `pending` | Distinct requests waiting for the model in the pool: the same count as `hivenet_pending_demand{model, pool}` |
 | `active` | Healthy agents of the pool that serve the model on this router |
 | `last_routed` | Time of the first request for the model routed to an agent at least 30 seconds after the previous mark; absent before the first. It may be up to 30 seconds older than the latest routed request. An autoscaler uses it to keep a woken model up while it serves traffic: keep its idle timeout well above 30 seconds |
+| `routed_since_wake` | Requests this router sent to an agent of the pool since it last saw the pool at zero, up to `10`, counted when sent whatever their outcome (a request retried on another agent counts twice); always sent. A pool the router has not seen at zero since it started reports `10`, as its history is unknown. See [Lone wakes](/routing/hold-at-zero#lone-wakes) |
 | `removed` | `true` on the last event of a model the sibling map no longer places here with `scale_from_zero: true`, or, with `?pools=true`, of a dedicated pool no request waits for any more; its counts are `0` |
 | `ts` | Time of the change, RFC 3339 |
 
 By default only the shared pool of each model is reported, as before dedicated pools could be held. `?pools=true` adds every dedicated pool that has requests waiting (`?pools=false`, or no parameter, is the default; any other value is a `400`). A dedicated pool's entry exists only while requests wait for it, so its `last_routed` is not a signal to keep its replicas up: use `hivenet_routing_requests_routed_total{tenant_id}` for that.
 
-A change is sent as soon as a request enters or leaves the demand, or an agent for the model registers. While the model serves traffic, `last_routed` moves, and an event is sent, at most once every 30 seconds. Other changes, such as an agent turning unhealthy, are sent within one second. The server sends an SSE comment every 25 seconds to keep idle connections alive.
+A change is sent as soon as a request enters or leaves the demand, or an agent for the model registers. While the model serves traffic, `last_routed` moves, and an event is sent, at most once every 30 seconds. After a wake, each of the first 10 requests sent to an agent also sends an event, with `routed_since_wake` from `1` to `10`; none after. Other changes, such as an agent turning unhealthy, are sent within one second. The server sends an SSE comment every 25 seconds to keep idle connections alive.
 
 The endpoint answers `501` when hold at zero is disabled (no `--site-id`).
 
@@ -782,7 +783,7 @@ Response:
 
 The request body is limited to 1 MiB (`1048576` bytes).
 
-Hivenet Router parses and validates the YAML before replacing the active policy. Invalid YAML, unsupported fields, or invalid provider-fallback configuration return HTTP `400`.
+Hivenet Router parses and validates the YAML before replacing the active policy. Invalid YAML, unsupported fields, or invalid provider-fallback configuration return HTTP `400`. So does a policy that would break an API key in force: on a `mode: serverless` policy, a key's own nonzero `input_tokens_per_minute` must be at least `max_input_tokens`, the same check a reload runs. A global policy cannot carry a [`certified`](/routing/policy-yaml-reference#certified) block.
 
 <Warning>
   Policies written through the administration API are ephemeral. A router restart reloads the policy supplied through `--policy-file`, or the built-in default when no file is configured.
@@ -901,6 +902,8 @@ models:
 ```
 
 A model can belong to only one named policy document. Hivenet Router returns HTTP `409` when another named policy already claims one of the models.
+
+The document is checked against the API keys in force like the global policy: one that would break a key's own `input_tokens_per_minute` returns HTTP `400` and changes nothing.
 
 A policy name may contain `/`, but no empty, `.` or `..` segment: reading, writing or deleting a policy by such a name returns HTTP `400`.
 
@@ -1046,6 +1049,7 @@ Response:
 | `allowed_models` | No | Model allowlist; empty means unrestricted |
 | `quota` | No | Flat or per-model quota configuration; the flat shape also accepts serverless input and output tokens per minute |
 | `max_occupancy_share` | No | Serverless key-level share of replica-scaled KV occupancy; `0` is unset, otherwise valid through `1` |
+| `serverless_limit_factor` | No | Multiplies the serverless limits a model derives from its [certified limits](/routing/policy-yaml-reference#certified), for each limit the key does not set itself; `0` is unset (factor `1`), otherwise valid through `100` |
 | `routing_strategies` | No | Ranking strategies the key may use, the first its default; empty leaves routing to the models' policies ([details](/routing/policy-yaml-reference#strategy-chosen-by-the-api-key)) |
 | `scope_max` | No | Widest scope the key's requests may be served in: `all` (default), `EU` or `country:XX` ([details](/routing/cross-site-redirect#scope)) |
 | `home_country` | No | ISO 3166-1 alpha-2 country used as the scope of a request without `X-Hivenet-Scope`; must lie inside `scope_max` |
@@ -1068,6 +1072,7 @@ A key hash cannot belong to two different IDs. Delete the existing entry before 
 `PUT /admin/api-keys/{id}` and `POST /admin/api-keys/replace` enforce the same admission invariants as static configuration:
 
 - `max_occupancy_share` must be `0` or in `(0, 1]`.
+- `serverless_limit_factor` must be `0` or in `(0, 100]`.
 - `external_fallback` needs a supported `provider`, a `model` and an `api_key`, and is refused on a key whose `scope_max` is narrower than `all`. A push for the same provider that leaves `api_key` out, or sends back the preview a read returned, keeps the stored credential; a preview with nothing stored to keep is refused. `PUT` replaces the whole entry: a push without `external_fallback` removes it.
 - `reservation` must be 1 to 64 letters, digits, `.`, `_` or `-`.
 - `scope_max` must be `all`, `EU` or `country:XX`; `home_country` an ISO 3166-1 alpha-2 code inside `scope_max`.
@@ -1075,9 +1080,11 @@ A key hash cannot belong to two different IDs. Delete the existing entry before 
 - `input_tokens_per_minute` and `output_tokens_per_minute` cannot be negative.
 - For every reachable `mode: serverless` model, a nonzero `input_tokens_per_minute` must be at least that policy's `max_input_tokens`.
 
-A violation returns HTTP `400` and leaves the registry unchanged. Policy reloads run the reverse check against both static and dynamic keys; a policy that would invalidate an existing key is rejected and the previous policy remains active.
+A violation returns HTTP `400` and leaves the registry unchanged. Policy reloads and policy pushes (`PUT /admin/policy`, `PUT /admin/policy/models/{name}`) run the reverse check against both static and dynamic keys; a policy that would invalidate an existing key is rejected (HTTP `400` for a push) and the previous policy remains active.
 
-The API stores the values supplied by the caller. It does not load `router_limits.yaml` or invoke `auth.DeriveKeyDefaults` automatically.
+The API stores the values supplied by the caller. Limits a key does not set come from its models' [certified limits](/routing/admission-control#limits-derived-from-the-models-certified-limits) when their policies carry them.
+
+With `--key-store=badger`, the factor is persisted with the key. A router version from before `serverless_limit_factor` existed ignores the field in a stored record (the key then works with a factor of `1`), and a key it writes back loses the factor until the next push.
 
 ### Use per-model quotas
 

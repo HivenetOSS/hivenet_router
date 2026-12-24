@@ -185,6 +185,7 @@ api:
 | `models` | No | Exact model allowlist |
 | `quota` | No | Flat or per-model quota configuration |
 | `max_occupancy_share` | No | Serverless key-level share of the replica-scaled KV occupancy capacity; `0` is unset, otherwise valid through `1` |
+| `serverless_limit_factor` | No | Multiplies the serverless limits a model derives from its certified limits, for each limit the key does not set itself; `0` is unset (factor `1`), otherwise valid through `100` |
 | `routing_strategies` | No | Ranking strategies the key may use, the first its default; empty leaves routing to the models' policies |
 | `scope_max` | No | Widest scope the key's requests may be served in: `all` (default), `EU` or `country:XX` |
 | `home_country` | No | ISO 3166-1 alpha-2 country used as the scope of a request without `X-Hivenet-Scope`; inside `scope_max` |
@@ -513,9 +514,19 @@ quota:
   ```
   When the policy sets no `admit_budget_tokens`, the share applies to the summed KV capacity the engines report instead. The per-key fairness controller intentionally does not apply `HIVENET_ROUTER_ADMIT_FRACTION`. The global B2 controller still applies that fraction and remains the safety limit for the pool.
 
-These limits do not run for `mode: reserved`, and `0` disables each limit. Their shares may be deliberately oversubscribed and do not need to add up to `1`. B4 rejections set `Retry-After: 1`; the ordinary request-per-minute limiter uses the same `rate_limit_exceeded` code without that header.
+These limits do not run for `mode: reserved`, and `0` disables each limit, unless the model's policy derives one (below). Their shares may be deliberately oversubscribed and do not need to add up to `1`. B4 rejections set `Retry-After: 1`; the ordinary request-per-minute limiter uses the same `rate_limit_exceeded` code without that header.
 
 Provider fallback retains the pre-routing ITPM charge but does not charge provider output to OTPM.
+
+#### Limits derived from the model
+
+When the model's policy carries a [`certified`](/routing/policy-yaml-reference#certified) block, the router derives an occupancy share, input and output tokens per minute and a per-key request rate for that model. A key that sets a limit itself keeps its own value; for every other limit it gets the derived one multiplied by its `serverless_limit_factor`:
+
+```yaml
+serverless_limit_factor: 0.5   # half the derived limits (default 1)
+```
+
+The factor sits on the key entry, like `max_occupancy_share`, and applies to keys of either quota shape. It accepts values in `(0, 100]`; `0` or an omitted field means `1`. A factor below `1` never brings the input rate below `max_input_tokens` or the occupancy share below one full-size request. See [Limits derived from the model's certified limits](/routing/admission-control#limits-derived-from-the-models-certified-limits).
 
 Serverless token-rate buckets and the occupancy controller are isolated per key. Each static key gets a key ID derived one-way from its `key_hash`: `static-` followed by 16 hex characters. The ID is the same across restarts and routers, is not a substring of the hash, and differs from the `admin-` ID the same token would get as an admin key. Two entries that derive the same ID are rejected at load.
 
@@ -528,12 +539,13 @@ Serverless token-rate buckets and the occupancy controller are isolated per key.
 The router validates these invariants at startup, on SIGHUP reload of auth or policy files, and on dynamic `PUT /admin/api-keys/{id}` and `POST /admin/api-keys/replace` writes:
 
 1. `max_occupancy_share` must be `0` (unset) or in `(0, 1]`.
-2. Input and output token-per-minute values cannot be negative.
-3. For every serverless model the key can reach, a nonzero `input_tokens_per_minute` must be at least the policy's `max_input_tokens`.
+2. `serverless_limit_factor` must be `0` (unset) or in `(0, 100]`; `.nan` and `.inf` are rejected.
+3. Input and output token-per-minute values cannot be negative.
+4. For every serverless model the key can reach, a nonzero `input_tokens_per_minute` must be at least the policy's `max_input_tokens`. A key that sets none passes.
 
-An invalid dynamic write returns HTTP `400`. An invalid reload leaves the previous valid auth and policy configuration active.
+Policies pushed with `PUT /admin/policy` and `PUT /admin/policy/models/{name}` are checked against the keys in force the same way. An invalid dynamic write or policy push returns HTTP `400`. An invalid reload leaves the previous valid auth and policy configuration active.
 
-The repository's `auth.DeriveKeyDefaults` helper calculates suggested B4 values from certified model limits. The router does not load `router_limits.yaml` or call that helper while loading `auth.yaml`; provisioning tooling must write the derived values into each key entry.
+Per-key limits derived from certified model limits come from the model's policy, not from `auth.yaml`: you do not need to write them into each key entry.
 
 ## Per-model quotas
 
@@ -1003,6 +1015,7 @@ The router rejects the configuration at startup or reload when it finds issues s
 - mixed flat and per-model quota shapes
 - negative input or output token-per-minute values
 - `max_occupancy_share` outside `(0, 1]` when set
+- `serverless_limit_factor` outside `(0, 100]` when set
 - a serverless key whose nonzero `input_tokens_per_minute` is below the policy `max_input_tokens`
 - an empty `per_model` map
 - an empty model name in `per_model`

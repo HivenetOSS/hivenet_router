@@ -933,6 +933,11 @@ func (r *Router) Start() (err error) {
 				r.demandFeed.MarkRouted(poolKey)
 			}
 		}),
+		WithOnAgentSent(func(poolKey string) {
+			if r.demandFeed != nil {
+				r.demandFeed.MarkSent(poolKey)
+			}
+		}),
 		WithPrefixKeys(prefixKeys(r.cfg, r.salter)),
 		WithPrefixScope(prefixScope(r.salter)),
 		WithProviderBaseURLs(r.cfg.ProviderBaseURLs),
@@ -1425,6 +1430,7 @@ func (r *Router) newHTTPServer() *api.Server {
 	handlers.SetResolver(semantic.NewResolver(semantic.NewPinStore(r.cfg.SemanticPinMax, r.cfg.SemanticPinMaxPerKey)))
 	handlers.SetSemanticObserver(r.metrics.SemanticDecision)
 	handlers.SetKeyPushRejectedObserver(r.metrics.APIKeyPushRejected)
+	handlers.SetPolicyKeyCheck(r.checkAdmissionAgainstKeys)
 	if r.decisionLog != nil { // opened in NewRouter; nil = disabled
 		handlers.SetDecisionLog(r.decisionLog)
 	}
@@ -1434,7 +1440,24 @@ func (r *Router) newHTTPServer() *api.Server {
 	}
 	handlers.SetDefaultMaxInflight(r.cfg.DefaultMaxInflightPerReplica)
 	if r.wake != nil { // nil = hold at zero disabled
-		handlers.SetWake(r.wake, api.WakeConfig{Budget: r.cfg.WakeHoldBudget, KeepAlive: r.cfg.WakeKeepAlive})
+		gate := r.wakeGate()
+		if gate != nil && r.demandFeed != nil {
+			// A shared pool that comes up here ends its wake, even when no
+			// request held here is released (the one that started it left,
+			// or every hold expired): its next wake from zero counts again.
+			r.demandFeed.SetOnWoken(func(poolKey string) {
+				if _, pool := domain.SplitPoolKey(poolKey); pool == domain.SharedPool {
+					go gate.Woken(context.Background(), poolKey)
+				}
+			})
+		}
+		handlers.SetWake(r.wake, api.WakeConfig{
+			Budget:             r.cfg.WakeHoldBudget,
+			KeepAlive:          r.cfg.WakeKeepAlive,
+			Gate:               gate,
+			OnWakeLimitRefused: r.metrics.WakeLimitRefused,
+			OnWakeStarted:      func(model string) { r.metrics.WakeStarted(model, domain.SharedPool) },
+		})
 		handlers.SetDemandFeed(r)
 	}
 	handlers.SetIsolation(api.Isolation{
@@ -1471,6 +1494,20 @@ func (r *Router) newHTTPServer() *api.Server {
 	return server
 }
 
+// wakeGate returns the wake limits (--wake-limit-per-owner,
+// --wake-limit-total), counted site-wide through the shared store when one
+// is configured; nil when neither limit is set.
+func (r *Router) wakeGate() *wake.Gate {
+	if r.cfg.WakeLimitPerOwner <= 0 && r.cfg.WakeLimitTotal <= 0 {
+		return nil
+	}
+	var site wake.SiteWakes // a nil *shared.Store must stay a nil interface
+	if r.shared != nil {
+		site = r.shared
+	}
+	return wake.NewGate(r.cfg.WakeLimitPerOwner, r.cfg.WakeLimitTotal, site, r.wake.Pending)
+}
+
 // limiterIdleTTL is how long an occupancy state must sit empty before the GC
 // evicts it. Rate buckets need no TTL (a full bucket is evicted on sight —
 // refill makes that lossless); occupancy states are evicted only once idle
@@ -1505,17 +1542,24 @@ func (r *Router) sweepLimiterState() int {
 }
 
 // checkAdmissionAgainstKeys validates proposed policies against the API keys
-// currently in force — the static list on disk plus the dynamic registry — so a
-// policy reload cannot introduce a serverless key whose input bucket no longer
-// covers a model's context, regardless of how that key was created. A key-read
-// error is logged and treated as "cannot validate" (nil) so an unrelated
-// auth.yaml problem does not block a policy reload — that problem surfaces on
-// the auth reload path instead.
+// in force and about to be — the static keys serving traffic now, the
+// static list on disk (which the next auth reload loads), and the dynamic
+// registry — so a policy reload or an admin API policy push cannot
+// introduce a serverless key whose input bucket no longer covers a model's
+// context, regardless of how that key was created. An auth.yaml that cannot
+// be read is logged and left out, so an unrelated auth.yaml problem does
+// not block a policy change (it surfaces on the auth reload path instead);
+// the keys in force are still checked.
 func (r *Router) checkAdmissionAgainstKeys(policies []*policy.Policy) error {
 	keys, err := admissionKeysFromConfig(r.cfg)
 	if err != nil {
-		log.Warnf("SIGHUP: could not read auth keys to validate policy admission invariants (%v) — skipping that check", err)
+		log.Warnf("policy change: could not read auth keys from the auth config file to validate policy admission invariants (%v) — checking the keys in force only", err)
 		keys = nil
+	}
+	if r.apiAuth != nil {
+		if static, ok := r.apiAuth.Load().(*auth.StaticKeyProvider); ok {
+			keys = append(keys, static.AdmissionEntries()...)
+		}
 	}
 	keys = append(keys, dynamicKeysAsEntries(r.keyRegistry)...)
 	return ValidateAdmissionInvariants(policies, keys)

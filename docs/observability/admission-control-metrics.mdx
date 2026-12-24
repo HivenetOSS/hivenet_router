@@ -36,6 +36,7 @@ Per-tenant RPM rejects also increment `hivenet_tenant_rate_limited_total` in add
 | `b4_occupancy` | Serverless per-key occupancy share; HTTP `429 rate_limit_exceeded` |
 | `b4_itpm` | Serverless per-key input tokens per minute; HTTP `429 rate_limit_exceeded` |
 | `b4_otpm` | Serverless per-key output tokens per minute; HTTP `429 rate_limit_exceeded` |
+| `b4_rpm` | Serverless per-key request rate for one model, derived from the model's certified limits; HTTP `429 rate_limit_exceeded` |
 | `b4_rpm` | Requests per minute; HTTP `429 rate_limit_exceeded` |
 
 ## PromQL examples
@@ -101,7 +102,7 @@ The rejection counter has no `tenant_id` or `key_id` label, so it can show that 
 
 - High occupancy utilization with rising `b2` can indicate token-budget pressure, but also check the request-count backstop. In a multi-router deployment, use the site-wide view described above and inspect credit availability and sync-store health; a router can reject work while its local occupancy ratio is low.
 - Rising `b3` means the configured live-engine pressure threshold was crossed. Compare the reported signals with the threshold and site-wide occupancy; a low local occupancy ratio alone does not establish spare capacity.
-- Sustained `b4_itpm`, `b4_otpm`, or `b4_occupancy` can indicate abusive traffic or undersized serverless key limits.
+- Sustained `b4_itpm`, `b4_otpm`, `b4_rpm`, or `b4_occupancy` can indicate abusive traffic or undersized serverless key limits.
 - A nonzero `max_inflight` with high concurrency utilization can bind before the token budget does when requests are small.
 
 See [Admission control](/routing/admission-control) for gate order, reservation behavior, and client-facing errors.

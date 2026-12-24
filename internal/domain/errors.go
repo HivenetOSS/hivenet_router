@@ -33,6 +33,11 @@ const (
 	// it did not wake within the hold budget, or too many requests already
 	// wait for it. RouterError.RetryAfter says when to retry.
 	ErrCodeModelWaking ErrorCode = "model_waking"
+	// ErrCodeWakeLimitExceeded: the model is scaled to zero here, and
+	// waking it would go over a wake limit (the owner's, or the one for all
+	// owners at this location). Models already up are still served.
+	// RouterError.RetryAfter says when a wake is expected to free up.
+	ErrCodeWakeLimitExceeded ErrorCode = "wake_limit_exceeded"
 	// ErrCodeRoutingStrategyForbidden: the request asked for a routing
 	// strategy (X-Hivenet-Routing-Strategy) its API key does not allow.
 	ErrCodeRoutingStrategyForbidden ErrorCode = "routing_strategy_forbidden"
@@ -135,7 +140,7 @@ func HTTPStatusFor(code ErrorCode) int {
 		return http.StatusBadGateway
 	case ErrCodeRequestTimeout:
 		return http.StatusGatewayTimeout
-	case ErrCodeRateLimitExceeded, ErrCodeTokenLimitExceeded, ErrCodeConcurrencyLimit:
+	case ErrCodeRateLimitExceeded, ErrCodeTokenLimitExceeded, ErrCodeConcurrencyLimit, ErrCodeWakeLimitExceeded:
 		return http.StatusTooManyRequests
 	default:
 		return http.StatusInternalServerError

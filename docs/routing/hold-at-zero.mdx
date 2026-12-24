@@ -112,6 +112,25 @@ The fair share moves with the owners that hold requests. With `--wake-hold-max 1
 
 Set the hold budget per model from its measured cold start: the time from the autoscaler’s decision to the backend’s first successful health check, plus a margin. A budget shorter than the model’s cold start fails every wake.
 
+## Wake limits
+
+A model at zero wakes on its first request and then stays up for the autoscaler's idle window. Without a limit, one key with a little credit could wake every model placed here, one after the other. Two optional limits bound how many models are woken from zero in the shared pool, per sliding hour, at this location:
+
+| Limit | Default | Setting |
+| --- | --- | --- |
+| Models one owner (the `owner` of an API key) may wake per sliding hour | `0` (no limit) | `--wake-limit-per-owner`, `HIVENET_ROUTER_WAKE_LIMIT_PER_OWNER` |
+| Models all owners together may wake per sliding hour | `0` (no limit) | `--wake-limit-total`, `HIVENET_ROUTER_WAKE_LIMIT_TOTAL` |
+
+- **Only a wake counts.** The request that finds the model at zero and starts its wake is counted, to its owner and to all owners. Requests that arrive while the wake is in progress join it for free, whichever owner sends them and whichever router of the site receives them. Requests for a model that is already up are never counted or refused.
+- **Refused before it is held.** A request the [hold limits](#hold-limits) refuse gets `503 model_waking` before any wake is counted. A request that would go over a wake limit gets `429 wake_limit_exceeded` at once, with a `Retry-After` header (and `retry_after` in the body) giving the seconds until a wake is expected to free up, between `30` and `3600`. It is not held and not counted in the pending demand, so it wakes nothing. See [`wake_limit_exceeded`](/reference/error-codes#wake_limit_exceeded).
+- **Sliding hour.** The router counts wakes in fixed hours and estimates the last 60 minutes as the current hour's count plus the previous hour's count weighted by the part of it still inside the window. A wake therefore frees up gradually during the next hour, not all at once.
+- **When a wake ends.** A wake is in progress from the request that starts it until a request held for it is released, or a router sees the model come up, or at most the hold budget plus 2 minutes after the last request that started or joined it. The margin covers a client that retries after the `503 model_waking` of a hold that expired before a slow cold start ended: its retry joins the same wake. A router that still holds requests for the model always lets new ones join, and each join keeps the wake in progress on every router of the site. The next time the model is at zero, its wake counts again.
+- **Shared pool only.** Requests for a client's [dedicated replicas](/routing/dedicated-replicas) are never counted or refused: the client pays for those replicas.
+- **Several routers.** With [shared counters](/deploy/multiple-routers) (`--sync-store=valkey`), the routers of the site count together in one atomic step in the store, on the store's clock, so a router's clock skew does not move the window. While the store is unreachable, each router counts alone, against its share of each limit (the limit divided by the routers it last saw, never fewer than `--sync-min-routers`, at least `1`), and a wake counts as in progress on a router while it holds requests for the model, or started or joined it less than the hold budget plus 2 minutes ago. Without shared counters, each router enforces the whole limit on its own.
+- **Per location.** The limits apply to the routers of one site. To split one owner's allowance across several locations, give each location its share. The audit log records the tenant and the `wake_limit_exceeded` code of every refused request, so an alert on one owner refused at several locations can be built from it.
+
+A request that starts a wake and is then refused by a later check (for example a serverless key limit, `429 rate_limit_exceeded`, or a `400`) stays counted: the model wakes for it. Without authentication every request has the same owner, so `--wake-limit-per-owner` then bounds the whole location like `--wake-limit-total`. The limits need hold at zero: a model that is not placed here with `scale_from_zero: true` is never held, counted or refused.
+
 ### Quota while held
 
 The per-model requests-per-minute quota scales with the number of healthy replicas, and is skipped when a model has none. For a request that may be held here (its model is placed here, for the endpoint’s kind, with `scale_from_zero: true`), the quota counts at least one replica, so a held request is charged like any other and a key cannot hold requests past its quota. A request refused at once because a hold limit is reached is charged too.
@@ -191,9 +210,15 @@ Use `increase`, not `rate`: a per-second rate of a lightly used model stays belo
 
 A metric is read when the autoscaler polls, so a wake waits for the next poll and the next scrape: up to about 10 s at a 5 s poll. To hear a wake at once, subscribe to [`GET /admin/demand-stream`](/use-the-api/admin-endpoints#demand-stream): it sends an event as soon as a request is held for a model, or leaves its demand, and its `last_routed` field (at most every 30 seconds) shows the model is still serving traffic, so the same stream can keep a woken model up until it has been idle long enough. By default the stream reports the shared pool of each model only; add `?pools=true` to get the dedicated pools too, each entry with its `pool`. A small service of your own can follow the stream of every router of the site, sum the demand per model (and per pool with `?pools=true`), and pass it on to the autoscaler (KEDA's `external-push` scaler, for example). Keep the metric query as a slower fallback, so a model still wakes if that service is down.
 
+### Lone wakes
+
+A model woken by one or two requests that nothing else uses stays up for the whole idle window. To let an autoscaler put such a model back to zero sooner, each event of the [demand stream](/use-the-api/admin-endpoints#demand-stream) carries `routed_since_wake`: the requests this router sent to an agent of the pool since it last saw the pool at zero, counted up to `10`. A request counts when it is sent, so a long request, or one that fails, counts at once.
+
+The router only reports the count; your autoscaler decides. For example, a few minutes after a wake, sum `routed_since_wake` over the routers of the site: fewer than a threshold you choose (say `2`) is a lone wake, and the autoscaler can apply a short idle window (say 5 minutes instead of 30) until a later request arrives. The count is requests, not tokens. It restarts when the router sees the pool at zero again. A pool the router has not seen at zero since it started reports `10`, so it never reads as a lone wake. The field is always sent, `0` included: an entry without it comes from a router older than this field, so leave such routers out of the sum.
+
 ## Configuration
 
-The flags are listed in the [configuration reference](/reference/configuration-reference#hold-at-zero): `--wake-hold-budget`, the three hold limits in [Hold limits](#hold-limits), and `--wake-keepalive` (default `15s`, `0` disables keepalives). The router refuses to start when a value is invalid: a budget or limit that is not greater than `0`, or a negative keepalive.
+The flags are listed in the [configuration reference](/reference/configuration-reference#hold-at-zero): `--wake-hold-budget`, the three hold limits in [Hold limits](#hold-limits), the two [wake limits](#wake-limits), and `--wake-keepalive` (default `15s`, `0` disables keepalives). The router refuses to start when a value is invalid: a budget or hold limit that is not greater than `0`, a negative wake limit, or a negative keepalive.
 
 ### The `hold_budget` placement field
 
@@ -208,6 +233,8 @@ A placement in the [sibling map](/routing/cross-site-redirect#pushing-the-siblin
 ## Metrics
 
 The [hold-at-zero metrics](/observability/prometheus-metrics#hold-at-zero-metrics) are `hivenet_pending_demand` (see [Pending demand](#pending-demand-and-the-autoscaler)), `hivenet_wake_holds_total{outcome}` and `hivenet_wake_hold_seconds`. A rising `outcome="expired"` count means the model takes longer to wake than its hold budget. A rising `outcome="full"` count means the hold limits are too low for the traffic that arrives while the model is asleep.
+
+With wake limits on, `hivenet_wake_limit_refused_total{scope}` counts the refusals by the limit that refused them (`owner` or `total`), and `hivenet_wakes_started_total{model, pool}` counts the wakes the router's requests started (not the requests that joined one). Sum both across the routers of a site.
 
 ## Limitations
 

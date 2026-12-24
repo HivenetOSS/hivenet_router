@@ -507,10 +507,14 @@ func normalizeAndValidateKeyEntry(e *DynamicKeyEntry) error {
 	}
 	// The same quota bounds static keys get at load (static_key.go):
 	// max_occupancy_share must be in (0, 1] (0 means unset) — above 1 one key
-	// could out-reserve the whole pool — and negative per-minute buckets are
-	// nonsense. Enforced here — not only in the HTTP DTO layer — so every
+	// could out-reserve the whole pool —, serverless_limit_factor in (0, 100]
+	// (0 means unset), and negative per-minute buckets are nonsense.
+	// Enforced here — not only in the HTTP DTO layer — so every
 	// registry mutation path is covered.
 	if err := validateOccupancyShare(fmt.Sprintf("key entry %q", e.ID), e.Quota.MaxOccupancyShare); err != nil {
+		return err
+	}
+	if err := validateLimitFactor(fmt.Sprintf("key entry %q", e.ID), e.Quota.ServerlessLimitFactor); err != nil {
 		return err
 	}
 	if err := validateKeyScope(fmt.Sprintf("key entry %q", e.ID), e.ScopeMax, e.HomeCountry); err != nil {

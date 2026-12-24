@@ -66,6 +66,7 @@ fallback_chain:
 | `admit_budget_tokens` | Integer | No | Per-replica token-weighted occupancy capacity; `0` or omitted uses the engines' reported KV capacity (unless `HIVENET_ROUTER_ADMIT_FROM_ENGINE_KV=false`), or disables the token budget when no engine reports it |
 | `max_inflight` | Integer | No | Per-replica in-flight request backstop; `0` disables the count limit, except that a model with no other occupancy bound gets `HIVENET_ROUTER_DEFAULT_MAX_INFLIGHT_PER_REPLICA` (default `8`) |
 | `shed_if` | Object | No | Front-door thresholds for aggregate healthy-pool engine pressure |
+| `certified` | Object | No | The model's certified limits, from which serverless per-key limits are derived; per-model `mode: serverless` documents only. See [`certified`](#certified) |
 | `routing_policy` | Object | Yes | Primary local routing step |
 | `fallback_chain` | Array | No | Ordered local fallback steps |
 | `fallback_provider` | — | — | **Removed**: a policy that declares it is rejected. See [Provider fallback](#provider-fallback) |
@@ -131,7 +132,7 @@ A request larger than the whole token budget can be admitted when no other reque
 
 Existing reservations are not canceled when the healthy pool shrinks; the smaller limit affects new admissions until work completes.
 
-Benchmark-derived values are not loaded automatically from `router_limits.yaml`. Operators or provisioning tooling must copy the certified per-model values into the policy.
+The router does not read benchmark output files. Operators or provisioning tooling copy the certified per-model values into the policy: `admit_budget_tokens` and `max_input_tokens` here, and the rest in the [`certified`](#certified) block.
 
 ### `shed_if`
 
@@ -147,9 +148,60 @@ The loader accepts only `kv_cache_utilization` and `waiting_requests` in `shed_i
 
 This is additive to per-agent `exclude_if` gates. Use `exclude_if` to remove an unhealthy or overloaded replica from a routing step; use `shed_if` to stop admitting new work when the serving pool as a whole is under pressure.
 
+### `certified`
+
+A per-model `mode: serverless` document can carry the certified limits of its model: the numbers your benchmark measured for one replica. The router derives from them the serverless limits of every key that does not set its own, so each model bounds a key by its own envelope instead of one value sized for the largest model the key can reach.
+
+```yaml
+models:
+  - Qwen/Qwen3.6-27B-A3B
+
+mode: serverless
+max_input_tokens: 131072
+admit_budget_tokens: 400000
+
+certified:
+  max_model_len: 262144
+  itpm_ceiling: 1200000
+  otpm_ceiling: 90000
+  sellable_rpm: 37.5
+
+routing_policy:
+  strategy: least-loaded
+```
+
+| Field | Type | Required | Purpose |
+| --- | --- | --- | --- |
+| `certified.max_model_len` | Integer | Yes | Engine context window in tokens (prompt plus output) |
+| `certified.itpm_ceiling` | Integer | Yes | Input tokens per minute one replica sustains |
+| `certified.otpm_ceiling` | Integer | Yes | Output tokens per minute one replica sustains |
+| `certified.sellable_rpm` | Number | Yes | Requests per minute one replica serves without throttling legitimate traffic; a fraction is rounded up |
+
+The router derives four per-key limits from these values and the policy's `admit_budget_tokens` and `max_input_tokens`:
+
+| Derived limit | Rule |
+| --- | --- |
+| Occupancy share | `max(max_model_len / admit_budget_tokens, 0.40)`, at most `1` |
+| Input tokens per minute | `share × itpm_ceiling`, at least `2 × max_input_tokens`, at most `itpm_ceiling` |
+| Output tokens per minute | `share × otpm_ceiling` |
+| Requests per minute | `2 × sellable_rpm` (rounded up first), counted per key and model |
+
+Only the values are taken from your benchmark. If its output also lists precomputed per-key limits, the router ignores them and applies these rules. See [B4: serverless key limits](/routing/admission-control#b4-serverless-key-limits) for how a key's own values and its `serverless_limit_factor` combine with the derived limits.
+
+The loader rejects a document when:
+
+- `certified` appears in a global policy (`--policy-file`, `_default.yaml`, `PUT /admin/policy`). The global policy governs every model without a document of its own, so one model's numbers there would size every other model's keys.
+- the document's `mode` is not `serverless`, or it inherits routing (a profile-only or alias-only document).
+- a `certified` value is missing, zero or negative, or `sellable_rpm` is not a finite number.
+- `admit_budget_tokens` or `max_input_tokens` is `0`.
+- `profile.context_window` is set and differs from `certified.max_model_len`.
+- the derived input tokens per minute is below `max_input_tokens`, which happens when `itpm_ceiling` is below it. One maximum-size prompt would not fit.
+
+Without `certified`, a serverless key has only the limits it sets itself, as before.
+
 ### Cross-config validation
 
-At startup and on auth or policy reload, the router validates every static and dynamic key against the effective serverless policies. Dynamic admin writes run the same checks. A configured occupancy share must be in `(0, 1]`, and a nonzero `input_tokens_per_minute` must be at least `max_input_tokens` for every reachable serverless model. Invalid reloads leave the previous policy active.
+At startup, on auth or policy reload, and when a policy is pushed with `PUT /admin/policy` or `PUT /admin/policy/models/{name}`, the router validates every static and dynamic key against the effective serverless policies. Dynamic admin key writes run the same checks. A configured occupancy share must be in `(0, 1]`, a `serverless_limit_factor` in `(0, 100]`, and a nonzero `input_tokens_per_minute` must be at least `max_input_tokens` for every reachable serverless model. A key that sets no `input_tokens_per_minute` passes: the derived one is checked when the policy loads. An invalid reload leaves the previous policy active, and an invalid policy push returns HTTP `400`.
 
 See [Admission control](/routing/admission-control) for request-footprint calculation, parking, per-key limits, and error responses.
 

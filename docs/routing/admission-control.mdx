@@ -35,7 +35,7 @@ After authentication and the request-per-minute check, the LLM handler evaluates
   </Step>
 
   <Step title="B4: Serverless key limits">
-    In serverless mode, check the key’s occupancy share, output-rate state, and input tokens per minute.
+    In serverless mode, check the key’s occupancy share, output-rate state, per-model request rate, and input tokens per minute.
   </Step>
 
   <Step title="Daily token admission">
@@ -252,6 +252,34 @@ The key limits are fairness and anti-abuse controls and may be deliberately over
 
 The input and output buckets are independent for each key-and-model combination. A zero value disables the corresponding cap. B4 rejections return `429 rate_limit_exceeded` with `Retry-After: 1`. The ordinary request-per-minute limiter uses the same error code but does not set `Retry-After`.
 
+### Limits derived from the model's certified limits
+
+When the model's per-model policy carries a [`certified`](/routing/policy-yaml-reference#certified) block, every key gets limits on that model even if it sets none itself. For each limit, the router uses:
+
+1. the key's own value, when it sets one (`max_occupancy_share`, `input_tokens_per_minute`, `output_tokens_per_minute`);
+2. otherwise the limit derived from the certified block, multiplied by the key's `serverless_limit_factor` (`1` when unset).
+
+The derived limits also add a fourth one: a request rate per key and model (`2 × sellable_rpm`), multiplied by the factor. It has no per-key field. It is counted in its own bucket, apart from the key's `requests_per_minute` and its `quota.per_model` buckets, which still apply as usual. Its burst follows `HIVENET_ROUTER_RPM_BURST_SECONDS`, like the other request buckets.
+
+```yaml
+api:
+  mode: api-key
+  keys:
+    - key_hash: "<sha256>"
+      metadata:
+        name: "Larger tenant"
+        owner: "tenant-b"
+      serverless_limit_factor: 2   # twice the derived limits, on every serverless model
+```
+
+A factor below `1` slows a key down but never shortens a model's context for it: the scaled input rate stays at least `max_input_tokens`, the scaled occupancy share stays at least `max_model_len / admit_budget_tokens` (one full-size request), and the output and request rates stay at least `1`. A factor scales only derived limits, never a value the key sets itself.
+
+The derived limits apply to keys of both quota shapes: a `quota.per_model` key, which cannot set the flat token-rate fields, gets them too. Like every B4 limit they apply only to the shared pool; a key's requests to its [dedicated replicas](/routing/dedicated-replicas) are never charged. With several routers sharing `--sync-store=valkey`, the input, output and request buckets are site-wide, like the other per-key buckets.
+
+Without a `certified` block nothing changes: a key has only the limits it sets itself. Without authentication (API auth `none`) there is no key, so the derived limits do not apply: they would put all anonymous traffic in one bucket.
+
+Before charging the input bucket, the router checks the output bucket and the request bucket without charging them, so a request refused by one does not spend the others. A refusal by the request bucket sets `Retry-After` to the time one request takes to refill (`60 / requests per minute` seconds, rounded up, at least `1`) instead of `1`. Rejections are counted in `hivenet_admission_rejections_total` with the reasons `b4_occupancy`, `b4_itpm`, `b4_otpm` and `b4_rpm`.
+
 The three serverless controls are isolated per key. Dynamic keys use their registry ID. Static keys use an ID derived one-way from `key_hash` (`static-` plus 16 hex characters). No-auth traffic shares one `anonymous` key.
 
 ## Validation and derived defaults
@@ -259,12 +287,15 @@ The three serverless controls are isolated per key. Dynamic keys use their regis
 The router validates the cross-config serverless invariants at startup, during auth and policy reloads, and for dynamic `PUT /admin/api-keys/{id}` and `POST /admin/api-keys/replace` writes:
 
 - `max_occupancy_share` must be `0` (unset) or greater than `0` and at most `1`.
+- `serverless_limit_factor` must be `0` (unset) or greater than `0` and at most `100`.
 - input and output token-per-minute values cannot be negative.
-- a nonzero `input_tokens_per_minute` must be at least `max_input_tokens` for every reachable serverless model.
+- a nonzero `input_tokens_per_minute` must be at least `max_input_tokens` for every reachable serverless model. A key that sets none passes; the derived input rate is checked when the policy loads.
 
-Invalid dynamic writes return HTTP `400`; an invalid reload leaves the previous valid configuration active.
+A policy pushed with `PUT /admin/policy` or `PUT /admin/policy/models/{name}` runs the same key check before it replaces the active one.
 
-The repository includes `auth.DeriveKeyDefaults` to calculate suggested B4 values from certified model limits. The router does not load a model's `router_limits.yaml` or call this helper while loading `auth.yaml`. Operators or provisioning tooling must write the resulting values into the key configuration.
+Invalid dynamic writes and policy pushes return HTTP `400`; an invalid reload leaves the previous valid configuration active.
+
+The router derives the per-key limits itself from a policy's `certified` block (see [above](#limits-derived-from-the-models-certified-limits)). It does not read benchmark output files: copy the certified values into the policy.
 
 ## Provider fallback accounting
 

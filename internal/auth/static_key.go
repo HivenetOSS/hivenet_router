@@ -84,6 +84,10 @@ func NewStaticKeyProvider(entries []APIKeyEntry) (*StaticKeyProvider, error) {
 			return nil, err
 		}
 		quota.MaxOccupancyShare = e.MaxOccupancyShare
+		if err := validateLimitFactor(label, e.ServerlessLimitFactor); err != nil {
+			return nil, err
+		}
+		quota.ServerlessLimitFactor = e.ServerlessLimitFactor
 		if err := validateKeyScope(label, e.ScopeMax, e.HomeCountry); err != nil {
 			return nil, err
 		}
@@ -136,6 +140,25 @@ func NewStaticKeyProvider(entries []APIKeyEntry) (*StaticKeyProvider, error) {
 	}
 	sort.Strings(tenants)
 	return &StaticKeyProvider{keys: keys, tenants: tenants}, nil
+}
+
+// AdmissionEntries returns the keys in force, projected onto the fields
+// the cross-config admission check reads (label, models, routing
+// strategies, input tokens per minute), in key-preview order: the check a
+// policy change runs against the keys that serve traffic now, which may
+// differ from an auth.yaml edited but not reloaded yet.
+func (s *StaticKeyProvider) AdmissionEntries() []APIKeyEntry {
+	out := make([]APIKeyEntry, 0, len(s.keys))
+	for _, e := range s.keys {
+		out = append(out, APIKeyEntry{
+			KeyPreview:        e.result.KeyPreview,
+			Models:            e.result.AllowedModels,
+			RoutingStrategies: e.result.RoutingStrategies,
+			Quota:             QuotaConfig{InputTokensPerMinute: e.result.QuotaLimits.InputTokensPerMinute},
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].KeyPreview < out[j].KeyPreview })
+	return out
 }
 
 // KeysWithoutModelAllowlist returns how many keys have neither a model list

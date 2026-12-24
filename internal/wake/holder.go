@@ -234,6 +234,19 @@ func (h *Holder) Demand() map[string]int {
 	return out
 }
 
+// Pending reports whether this router holds requests for poolKey, or has
+// released ones still in its pending demand: a wake of the pool is under
+// way here.
+func (h *Holder) Pending(poolKey string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m, ok := h.models[poolKey]
+	return ok && (m.holds > 0 || len(m.demand) > 0)
+}
+
 // overShare reports whether owner already holds its fair share of m:
 // PerModel divided among the owners holding requests for it. An owner that
 // holds nothing is never over its share (each owner gets at least one slot
@@ -243,15 +256,37 @@ func (h *Holder) overShare(m *modelHold, owner string) bool {
 	return held > 0 && held >= h.limits.PerModel/len(m.owners)
 }
 
+// full reports whether a request of caller and owner for poolKey would be
+// refused by a hold limit (Full). Called with h.mu held.
+func (h *Holder) full(poolKey, caller, owner string) bool {
+	m, ok := h.models[poolKey]
+	return h.total >= h.limits.Total || (ok && (m.holds >= h.limits.PerModel ||
+		h.overShare(m, owner) ||
+		(caller != "" && m.callers[caller] >= h.limits.PerCaller)))
+}
+
+// RefuseIfFull reports whether Hold would refuse a request of caller and
+// owner for poolKey now (Full), holding nothing. A refusal is counted like
+// Hold's. It lets a caller check the hold limits before a step that must
+// not run for a request that is not held (the wake limits); a slot can
+// still be taken in between, and Hold then answers Full.
+func (h *Holder) RefuseIfFull(poolKey, caller, owner string) bool {
+	h.mu.Lock()
+	full := h.full(poolKey, caller, owner)
+	h.mu.Unlock()
+	if full {
+		h.done(poolKey, Full, 0)
+	}
+	return full
+}
+
 func (h *Holder) enter(poolKey, caller, owner string, key [2]string) (<-chan struct{}, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	m, ok := h.models[poolKey]
-	if h.total >= h.limits.Total || (ok && (m.holds >= h.limits.PerModel ||
-		h.overShare(m, owner) ||
-		(caller != "" && m.callers[caller] >= h.limits.PerCaller))) {
+	if h.full(poolKey, caller, owner) {
 		return nil, false
 	}
+	m, ok := h.models[poolKey]
 	if !ok {
 		m = &modelHold{
 			callers: make(map[string]int),

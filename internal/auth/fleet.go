@@ -153,6 +153,36 @@ func allowShared(f Fleet, ls *leases, key string, lim *rate.Limiter, n int, over
 	return true, n
 }
 
+// availableShared reports whether allowShared would admit n tokens now
+// (without oversize), charging nothing and changing no lease: the same
+// degraded share, silent-router charge, per-sync lease and local bucket. A
+// request that passes it is refused by the allowShared that follows only
+// if another request spent the tokens in between.
+func availableShared(f Fleet, ls *leases, key string, lim *rate.Limiter, n int) bool {
+	now := time.Now()
+	nr := f.Size()
+	le := ls.get(key)
+	le.mu.Lock()
+	defer le.mu.Unlock()
+	if e := f.DegradedEpoch(); e != 0 {
+		if le.epoch != e || le.deg == nil {
+			// The share allowShared would start from (see there).
+			b := fleetShare(lim.Burst(), f)
+			left := max(int(lim.TokensAt(now))/max(nr, 1), 0)
+			return min(left, b) >= n
+		}
+		return le.deg.TokensAt(now) >= float64(n)
+	}
+	n = silentCharge(f, n)
+	if nr <= 1 && f.Silent() == 0 {
+		return lim.TokensAt(now) >= float64(n)
+	}
+	if le.seq == f.SyncSeq() && le.spent > 0 && le.spent+n > le.cap {
+		return false
+	}
+	return lim.TokensAt(now) >= float64(n)
+}
+
 func allowLocal(lim *rate.Limiter, n int, oversize bool, now time.Time) bool {
 	if lim.AllowN(now, n) {
 		return true

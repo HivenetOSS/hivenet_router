@@ -5,6 +5,7 @@ package auth
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -216,6 +217,13 @@ type APIKeyEntry struct {
 	// replica's admit_budget_tokens rather than a per-minute rate. Ignored on
 	// reserved replicas.
 	MaxOccupancyShare float64 `yaml:"max_occupancy_share,omitempty"`
+
+	// ServerlessLimitFactor scales the per-key limits a serverless model
+	// derives from its certified numbers, for each limit this key does not
+	// set itself (see QuotaLimits.ServerlessLimitFactor). Valid range
+	// (0, 100]; 0 means unset (a factor of 1). Ignored on reserved replicas
+	// and on models whose policy has no certified block.
+	ServerlessLimitFactor float64 `yaml:"serverless_limit_factor,omitempty"`
 }
 
 // validateOccupancyShare bounds a key's max_occupancy_share to (0, 1]; 0 is
@@ -224,6 +232,21 @@ type APIKeyEntry struct {
 func validateOccupancyShare(label string, share float64) error {
 	if share < 0 || share > 1 {
 		return fmt.Errorf("auth: %s: max_occupancy_share must be in (0, 1] (0 means unset), got %v", label, share)
+	}
+	return nil
+}
+
+// maxLimitFactor bounds serverless_limit_factor: a key that needs more than
+// a hundred times a model's derived limits is better served by its own
+// values (or a reserved replica).
+const maxLimitFactor = 100
+
+// validateLimitFactor bounds a key's serverless_limit_factor to (0, 100];
+// 0 is accepted as "unset". NaN and infinities are refused: YAML accepts
+// .nan and .inf, and neither scales a limit to anything meaningful.
+func validateLimitFactor(label string, f float64) error {
+	if math.IsNaN(f) || f < 0 || f > maxLimitFactor {
+		return fmt.Errorf("auth: %s: serverless_limit_factor must be in (0, %d] (0 means unset), got %v", label, maxLimitFactor, f)
 	}
 	return nil
 }

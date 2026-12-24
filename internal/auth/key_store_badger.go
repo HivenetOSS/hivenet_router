@@ -154,6 +154,13 @@ type keyStoreQuota struct {
 	MaxOccupancyShare     float64                     `json:"max_occupancy_share"`
 	PerModel              map[string]keyStorePerModel `json:"per_model,omitempty"`
 	TenantTokensPerDay    int                         `json:"tenant_tokens_per_day,omitempty"`
+
+	// ServerlessLimitFactor is omitted when unset, so a record without a
+	// factor is byte-for-byte what earlier versions wrote. An earlier
+	// version reading a record with one ignores the field (it verifies the
+	// record's MAC over the bytes, then decodes): the key works with a
+	// factor of 1 there, and a write by that version drops the factor.
+	ServerlessLimitFactor float64 `json:"serverless_limit_factor,omitempty"`
 }
 
 type keyStorePerModel struct {
@@ -743,6 +750,7 @@ func entryToWire(e DynamicKeyEntry, sealKey []byte) (keyStoreEntry, error) {
 		InputTokensPerMinute:  q.InputTokensPerMinute,
 		OutputTokensPerMinute: q.OutputTokensPerMinute,
 		MaxOccupancyShare:     q.MaxOccupancyShare,
+		ServerlessLimitFactor: q.ServerlessLimitFactor,
 		TenantTokensPerDay:    q.TenantTokensPerDay,
 	}
 	if len(q.PerModel) > 0 {
@@ -785,6 +793,7 @@ func wireToEntry(w keyStoreEntry, sealKey []byte) (DynamicKeyEntry, error) {
 		InputTokensPerMinute:  w.Quota.InputTokensPerMinute,
 		OutputTokensPerMinute: w.Quota.OutputTokensPerMinute,
 		MaxOccupancyShare:     w.Quota.MaxOccupancyShare,
+		ServerlessLimitFactor: w.Quota.ServerlessLimitFactor,
 		TenantTokensPerDay:    w.Quota.TenantTokensPerDay,
 	}
 	if len(w.Quota.PerModel) > 0 {

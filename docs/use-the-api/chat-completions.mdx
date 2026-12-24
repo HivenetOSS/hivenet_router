@@ -426,7 +426,7 @@ API keys can enforce:
 - requests per minute
 - daily token budgets
 - separate quotas for individual models
-- on serverless policies, input and output tokens per minute and a per-key occupancy share
+- on serverless policies, input and output tokens per minute, a per-key occupancy share, and, when the model's policy carries certified limits, a per-key request rate for the model
 
 Before routing, Hivenet Router checks the request-rate quota. Independently of key quotas, LLM generation also passes the model's [admission gates](/routing/admission-control): per-request input and image caps, live pool-pressure shedding, and replica-scaled occupancy limits. These protect the serving pool even when the key has unlimited quotas.
 
