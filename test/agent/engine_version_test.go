@@ -39,6 +39,7 @@ func TestEngineVersion_ReadFromBackend(t *testing.T) {
 		{"sglang", &agent.SGLangEngine{}, map[string]string{"/server_info": `{"tp_size":1,"version":"0.5.11"}`}, "0.5.11", false},
 		{"sglang, older endpoint", &agent.SGLangEngine{}, map[string]string{"/get_server_info": `{"version":"0.5.9"}`}, "0.5.9", false},
 		{"llama.cpp", &agent.LlamaCPPEngine{}, map[string]string{"/props": `{"total_slots":1,"build_info":"b11795-261700b"}`}, "b11795-261700b", false},
+		{"trtllm", &agent.TRTLLMEngine{}, map[string]string{"/version": `{"version":"1.3.0"}`}, "1.3.0", false},
 		{"no version endpoint", &agent.VLLMEngine{}, map[string]string{}, "", true},
 		{"no version field", &agent.SGLangEngine{}, map[string]string{"/server_info": `{"tp_size":1}`}, "", true},
 		{"version too long is cut", &agent.VLLMEngine{}, map[string]string{"/version": `{"version":"` + strings.Repeat("1", 100) + `"}`}, strings.Repeat("1", 64), false},

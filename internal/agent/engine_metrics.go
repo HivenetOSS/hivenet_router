@@ -23,7 +23,9 @@ import (
 //
 //	if provider, ok := engine.(MetricsProvider); ok { ... }
 //
-// Returning (nil, nil) is valid and means the scrape found no data.
+// Returning (nil, nil) is valid and means the scrape found no data: the
+// caller stores nothing (any earlier metrics stay) and must not dereference
+// the nil metrics.
 // Errors are non-fatal: the heartbeat proceeds without backend metrics.
 type MetricsProvider interface {
 	// ScrapeMetrics fetches and parses the engine's metrics endpoint.

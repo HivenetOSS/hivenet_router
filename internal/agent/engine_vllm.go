@@ -95,7 +95,7 @@ func (e *VLLMEngine) ScrapeMetrics(ctx context.Context, baseURL string, httpClie
 		return nil, fmt.Errorf("vllm ScrapeMetrics: /metrics returned HTTP %d", resp.StatusCode)
 	}
 
-	scalars, buckets, finishReasons, sums := parsePrometheusTextFull(resp.Body)
+	scalars, buckets, finishReasons, sums, _ := parsePrometheusTextFull(resp.Body)
 
 	m := &domain.BackendMetrics{}
 	m.KVCacheUtilization = metricVal(scalars, "vllm:kv_cache_usage_perc")
@@ -233,8 +233,11 @@ type bucketPoint struct {
 // parsePrometheusTextFull reads a Prometheus text-format exposition body and returns:
 //   - scalars: metric name → first observed float value
 //   - buckets: histogram base name → cumulative bucket slice sorted by le ascending
-//   - finishReasons: vllm:request_success_total finished_reason label value → cumulative count
+//   - finishReasons: *request_success_total (any engine prefix — vLLM's
+//     vllm:request_success_total, TensorRT-LLM's trtllm_request_success_total)
+//     finished_reason label value → cumulative count
 //   - sums: metric name → sum of the value across every label variant
+//   - maxima: metric name → maximum value across every label variant
 //
 // Lines that are skipped: comment lines (#), parse errors, and lines whose metric
 // value is NaN or ±Inf (math.IsInf sign=0 checks both directions). Note that
@@ -264,11 +267,13 @@ func parsePrometheusTextFull(r io.Reader) (
 	buckets map[string][]bucketPoint,
 	finishReasons map[string]uint64,
 	sums map[string]float64,
+	maxima map[string]float64,
 ) {
 	scalars = make(map[string]float64)
 	buckets = make(map[string][]bucketPoint)
 	finishReasons = make(map[string]uint64)
 	sums = make(map[string]float64)
+	maxima = make(map[string]float64)
 	kvByEngine := map[string]float64{} // KV tokens per vLLM engine (data parallel)
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 1<<20), 1<<20)
@@ -323,8 +328,9 @@ func parsePrometheusTextFull(r io.Reader) (
 
 		// Finish-reason counter: one series per reason variant, collected into
 		// a dedicated map so all variants are preserved (scalar first-occurrence
-		// would drop all but the first).
-		if name == "vllm:request_success_total" {
+		// would drop all but the first). Any engine's *request_success_total
+		// qualifies — vLLM's vllm: prefixed name and TensorRT-LLM's trtllm_.
+		if strings.HasSuffix(name, "request_success_total") {
 			if reason, ok := extractFinishedReason(labelSet); ok {
 				if v >= 0 {
 					finishReasons[reason] = uint64(v)
@@ -344,11 +350,14 @@ func parsePrometheusTextFull(r io.Reader) (
 		}
 
 		// Scalar metric: keep only the first occurrence per name, and
-		// accumulate the sum across every label variant.
+		// accumulate the sum and the maximum across every label variant.
 		if _, seen := scalars[name]; !seen {
 			scalars[name] = v
 		}
 		sums[name] += v
+		if cur, ok := maxima[name]; !ok || v > cur {
+			maxima[name] = v
+		}
 		// A few series are read by one label value; sums gets them under
 		// name{label="value"}, from tensor-parallel rank 0 only (every rank
 		// reports the same request's time).
@@ -518,6 +527,16 @@ func metricVal(vals map[string]float64, name string) *float64 {
 // (the sums map from parsePrometheusTextFull), or nil if absent.
 func metricSum(sums map[string]float64, name string) *float64 {
 	v, ok := sums[name]
+	if !ok {
+		return nil
+	}
+	return &v
+}
+
+// metricMax returns a pointer to the maximum across every label variant of
+// name (the maxima map from parsePrometheusTextFull), or nil if absent.
+func metricMax(maxima map[string]float64, name string) *float64 {
+	v, ok := maxima[name]
 	if !ok {
 		return nil
 	}

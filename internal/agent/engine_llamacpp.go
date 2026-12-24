@@ -98,7 +98,7 @@ func (e *LlamaCPPEngine) ScrapeMetrics(ctx context.Context, baseURL string, http
 		return nil, fmt.Errorf("llamacpp ScrapeMetrics: /metrics returned HTTP %d", resp.StatusCode)
 	}
 
-	scalars, _, _, _ := parsePrometheusTextFull(resp.Body)
+	scalars, _, _, _, _ := parsePrometheusTextFull(resp.Body)
 
 	m := &domain.BackendMetrics{}
 	m.KVCacheUtilization = metricVal(scalars, "llamacpp:kv_cache_usage_ratio")
