@@ -20,7 +20,7 @@ Without the flags below, routers and agents work as before.
 
 ## The token
 
-A signed agent token is a JWT (compact JWS) signed with Ed25519 (`alg` `EdDSA`):
+A signed agent token is a JWT (compact JWS) signed with Ed25519 (`alg` `EdDSA`, or its newer name `Ed25519`), at most 8 KiB long:
 
 | Claim | Required | Meaning |
 | --- | --- | --- |
@@ -29,22 +29,37 @@ A signed agent token is a JWT (compact JWS) signed with Ed25519 (`alg` `EdDSA`):
 | `exp` | yes | Expiry. At most 25 hours ahead, and at least 10 minutes ahead when the agent presents it |
 | `iat`, `nbf` | no | Checked when present, with 2 minutes of clock difference allowed |
 | `model` | yes | The model the replica serves |
-| `reserved_for` | no | The reservation of a [dedicated replica](/routing/dedicated-replicas). Absent: a shared replica, which must declare no reservation |
-| `country` | no | The ISO 3166-1 alpha-2 country the replica runs in, upper case. Absent: the agent must declare no country, and serves only scope `all` |
+| `reserved_for` | no | The reservation of a [dedicated replica](/routing/dedicated-replicas). Absent: a shared replica, which must declare no reservation. Present and empty is refused: an empty value is a signer's mistake, and read as absent it would put a replica meant for one client into the shared pool |
+| `country` | no | The ISO 3166-1 alpha-2 country the replica runs in, upper case. Absent: the agent must declare no country, and serves only scope `all`. Present and empty is refused |
 
 The router refuses a token:
 
 - whose signature no public key in use verifies, or whose `alg` is not `EdDSA` (`HS256` and `none` are refused);
 - that is expired, not valid yet, or valid for more than 25 hours;
 - for another audience, or with more than one;
-- without `sub`, `model` or `exp`, or with a claim of the wrong type or format;
+- without `sub`, `model` or `exp`, or with a claim of the wrong type or format, or present and empty;
+- longer than 8 KiB (before anything parses it);
 - when the model, reservation or country the agent declares differs from the token's.
 
-A registration is then refused when its `replica_id` differs from the token's `sub`, or while another agent that registered with the same replica is still connected to that router (a copied token). Each router checks this for its own agents.
+A registration is then refused when its `replica_id` differs from the token's `sub`, or while another agent serves the same replica (a copied token):
+
+- **On the same router:** while that other agent is still connected to it.
+- **In the whole site, with a shared store (`--sync-store=valkey`):** the agent that serves a replica holds a claim on its replica ID in the store, renewed by every router it sends heartbeats to. An agent with another identity is refused on every router while the claim lives, also on a router the real replica is not connected to, one that just restarted for example. A claim that is no longer renewed ends after 30 seconds.
+- **Without a shared store, or while it does not answer:** each router checks its own agents only.
+
+A claim ends 30 seconds after its last renewal, and a router stops renewing it for an agent whose heartbeats stopped (after 20 seconds) or whose connection dropped. So a replica recreated with a new identity (a pod on another node) is accepted within about 50 seconds of the old one's end. During that time its registrations are refused as `duplicate_replica`.
 
 Every refusal is counted in `hivenet_agent_auth_refused_total{reason}` (see [Prometheus metrics](/observability/prometheus-metrics)).
 
-A session opened with a token never outlives it: it lasts `--session-ttl` or until the token expires, whichever comes first, and the agent authenticates again before it ends. An agent whose session ends without a renewal leaves the routing pool at that moment and is disconnected.
+A session opened with a token never outlives it: it lasts `--session-ttl` or until the token expires, whichever comes first, and the agent authenticates again before it ends. The router keeps nothing for an agent that authenticated and has not registered yet, so authenticating again and again costs it no memory. After registration a session token is accepted only from the libp2p peer that registered with it.
+
+An agent whose session ends without a renewal gets no new request from that moment. The requests it is serving finish: they were sent while its token was valid, and an expiry is not a revocation. Its connection is closed once they are done, after `--request-timeout` at the latest. A key removed from the routers' file is a revocation: it cuts at once, requests in progress included.
+
+<Note>
+  The router's clock decides. A router more than 2 minutes behind the signer reads new tokens as not valid yet; the agent's clock is never used.
+</Note>
+
+Watch the expiry before it happens: `hivenet_agent_token_earliest_expiry_timestamp_seconds` is the expiry of the first agent token among the registered agents. Tokens are renewed at half of their life, so an expiry that comes closer than that means the signer missed a renewal, hours before any agent leaves. Ask the signer to spread the expiries: replicas whose tokens were signed in the same run expire in the same minute.
 
 ## Set up the router
 
@@ -117,8 +132,11 @@ Give `agent-keys.pem` to the routers and `acme-0.token` to the agent; keep `agen
 The router accepts two public keys at once, so the key can change without downtime:
 
 1. Add the next public key to the routers' file, next to the current one.
-2. Sign every replica's token with the next key, and replace each agent's token file.
-3. After the longest token lifetime (24 hours by default), remove the old public key. Any session still opened with an old-key token ends at once.
+2. Wait until every router has read it: the file is re-read every minute, after the time it takes to reach each router. `hivenet_credential_file_info{file="agent_token_keys"}` shows one digest for the whole site, and `hivenet_credential_file_entries{file="agent_token_keys"}` is `2` on every router. A token signed with the next key before that is refused (`signature`) by the routers that are late.
+3. Sign every replica's token with the next key, and replace each agent's token file.
+4. Remove the old public key once no session is left on it: `hivenet_agent_sessions{key_id="<old key>"}` is `0` on every router (at the latest one session lifetime after the last token was re-signed). A session still opened with an old-key token ends at once when the key is removed.
+
+The order matters. Signing with the next key before the routers have it gets re-authentications refused, and the agents leave as their sessions end. Removing the old key first cuts every agent within a minute: that is the revocation below.
 
 To revoke a key that leaked, remove it from the file at once: its agents are disconnected within the reload interval, and only tokens of the remaining key work.
 
@@ -126,7 +144,7 @@ See also [Key rotation](/security/key-rotation#rotate-the-agent-signing-key).
 
 ## Switch a site to signed tokens
 
-Every agent of a router uses the same mode: a router with signed tokens refuses every token signed with the JWT secret. To switch:
+Every agent of a router uses the same mode: a router with signed tokens refuses every token signed with the JWT secret, and an agent with a token cannot join a router without them. So the switch is an interruption for the site, not a rolling change: a router restarted with signed tokens has no agent until the agents are switched too, and answers its requests without any replica meanwhile ([`--ready-when-synced`](/use-the-api/admin-endpoints#wait-for-the-keys-before-serving) stops waiting for agents after `--ready-agent-wait`). Do it in a maintenance window, or with the routers out of the client-facing load balancer until their agents are back. To switch:
 
 1. Issue a token for every replica, and give the routers the gRPC certificate and the agents its CA.
 2. Restart the routers with the signed-token flags, and the agents with their token files, without the JWT secret.
@@ -136,4 +154,9 @@ Every agent of a router uses the same mode: a router with signed tokens refuses 
 
 The token fixes the replica, model, reservation and country. The other metadata an agent declares (organization, machine, tags, region, GPU model, deployment ID) stays declared: it can steer [routing policies](/routing/policy-yaml-reference) that match on it, and it labels the agent's metrics and registration events, but it isolates nothing between tenants. A system that acts on the registration events (an autoscaler, an inventory) should key on the replica ID, which the token fixes, and not on the deployment ID.
 
-A token proves which replica an agent may be, not that it is the only copy. While the real replica is connected, a copy of its token is refused (`duplicate_replica`). While the real replica is down, a copy can register in its place, inside the same tenant's pool, and the real replica is refused when it comes back, until the copy is gone. Treat a token like the key it is: keep it in a file only the agent reads, keep lifetimes short, and alert on `duplicate_replica`.
+A token proves which replica an agent may be, not that it is the only copy. While the real replica is connected to a router of the site, a copy of its token is refused (`duplicate_replica`): on every router with a shared store, on the routers it is connected to without one. While the real replica is connected to no router at all (it is down, or restarting), a copy can register in its place, inside the same tenant's pool, and the real replica is refused when it comes back, until the copy is gone. Treat a token like the key it is: keep it in a file only the agent reads, keep lifetimes short, and alert on `duplicate_replica` with a delay of a minute or two (`for: 2m`), since a replica recreated with a new identity is refused for a moment too.
+
+Other things a token does not do:
+
+- It does not limit what an agent with a valid token sends on its own account: its load reports, its cache events and its health steer routing **inside its own pool**. The reports of routers it sends are bounded for every pool (see [Run several routers](/deploy/multiple-routers)).
+- Policy filters still read the declared region, tags and engine, inside a pool.

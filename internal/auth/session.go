@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -28,13 +27,14 @@ import (
 // sessions of the agents that registered.
 //
 // It keeps nothing for an agent that authenticated and has not registered
-// yet: the token it issues carries the agent's ID and metadata, signed with
-// a key only this process has, and the session is created when the agent
-// registers with it (LinkPeerID), over a libp2p connection that proves who
-// the agent is. So authenticating again and again costs the router no memory,
-// and there is no table of waiting sessions to bound: a bound would have to
-// drop someone or refuse someone, and with one shared secret any agent can
-// make that someone another agent.
+// yet: the token it issues carries the agent's ID and metadata (and, for a
+// signed agent token, its replica, the key that verified it and its expiry),
+// signed with a key only this process has, and the session is created when
+// the agent registers with it (LinkPeerID), over a libp2p connection that
+// proves who the agent is. So authenticating again and again costs the router
+// no memory, whatever the agent authenticates with, and there is no table of
+// waiting sessions to bound: a bound would have to drop someone or refuse
+// someone.
 type SessionManager struct {
 	sessions map[string]*domain.Session // session token -> session of a registered agent
 	// revoked holds the hash of each deleted session's token until the token
@@ -54,12 +54,14 @@ type SessionManager struct {
 // authenticates.
 const PendingSessionTTL = 2 * time.Minute
 
-// tokenPrefix marks a token of this format; maxTokenLen bounds what is
-// checked: a real token is well under it (the metadata is validated and
-// bounded before a token is issued).
+// tokenPrefix marks a session token issued with the shared JWT secret,
+// signedTokenPrefix one issued for a signed agent token; maxTokenLen bounds
+// what is checked: a real token is well under it (the metadata is validated
+// and bounded before a token is issued).
 const (
-	tokenPrefix = "s1."
-	maxTokenLen = 32 << 10
+	tokenPrefix       = "s1."
+	signedTokenPrefix = "s2."
+	maxTokenLen       = 32 << 10
 )
 
 // NewSessionManager creates a new session manager with a TTL for sessions.
@@ -76,6 +78,14 @@ func NewSessionManager(ttl time.Duration) *SessionManager {
 // manager stores nothing until the agent registers with it (LinkPeerID).
 // Fields the schema does not know are not kept.
 func (m *SessionManager) CreateSession(agentID string, metadata *pb.AgentMetadata) string {
+	return m.issue(tokenPrefix, agentID, metadata, nil)
+}
+
+// issue builds a session token: expiry | nonce | fields | metadata, signed.
+// The fields are the agent ID and, for a signed agent token, the token's
+// expiry, its replica and the key that verified it; each string is preceded
+// by its length.
+func (m *SessionManager) issue(prefix, agentID string, metadata *pb.AgentMetadata, signed *SignedSession) string {
 	if metadata == nil {
 		metadata = &pb.AgentMetadata{}
 	}
@@ -85,19 +95,27 @@ func (m *SessionManager) CreateSession(agentID string, metadata *pb.AgentMetadat
 	if err != nil { // a message of plain fields always marshals
 		panic(fmt.Sprintf("auth: marshal agent metadata: %v", err))
 	}
-	// expiry | nonce | len(agentID) | agentID | metadata
-	payload := make([]byte, 0, 8+8+2+len(agentID)+len(meta))
+	payload := make([]byte, 0, 64+len(agentID)+len(meta))
 	payload = binary.BigEndian.AppendUint64(payload, uint64(time.Now().Add(m.pendingTTL()).UnixNano()))
 	var nonce [8]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		panic(fmt.Sprintf("crypto/rand unavailable: %v", err))
 	}
 	payload = append(payload, nonce[:]...)
-	payload = binary.BigEndian.AppendUint16(payload, uint16(min(len(agentID), 1<<16-1)))
-	payload = append(payload, agentID[:min(len(agentID), 1<<16-1)]...)
+	str := func(v string) {
+		v = v[:min(len(v), 1<<16-1)]
+		payload = binary.BigEndian.AppendUint16(payload, uint16(len(v)))
+		payload = append(payload, v...)
+	}
+	str(agentID)
+	if signed != nil {
+		payload = binary.BigEndian.AppendUint64(payload, uint64(signed.Expires.UnixNano()))
+		str(signed.Replica)
+		str(signed.KeyID)
+	}
 	payload = append(payload, meta...)
 	enc := base64.RawURLEncoding
-	return tokenPrefix + enc.EncodeToString(payload) + "." + enc.EncodeToString(m.sign(payload))
+	return prefix + enc.EncodeToString(payload) + "." + enc.EncodeToString(m.sign(payload))
 }
 
 // pendingTTL is how long an issued token can be used to register.
@@ -112,10 +130,14 @@ func (m *SessionManager) sign(payload []byte) []byte {
 // issued checks a token this manager issued and that can still be used to
 // register, and returns the session it describes (not stored, no peer).
 func (m *SessionManager) issued(token string) (*domain.Session, bool) {
-	if len(token) > maxTokenLen || !strings.HasPrefix(token, tokenPrefix) {
+	if len(token) > maxTokenLen {
 		return nil, false
 	}
-	body, sig, ok := strings.Cut(token[len(tokenPrefix):], ".")
+	signed := strings.HasPrefix(token, signedTokenPrefix)
+	if !signed && !strings.HasPrefix(token, tokenPrefix) {
+		return nil, false
+	}
+	body, sig, ok := strings.Cut(token[len(tokenPrefix):], ".") // both prefixes have this length
 	if !ok {
 		return nil, false
 	}
@@ -128,27 +150,48 @@ func (m *SessionManager) issued(token string) (*domain.Session, bool) {
 	if err != nil || !hmac.Equal(mac, m.sign(payload)) {
 		return nil, false
 	}
-	if len(payload) < 18 {
+	if len(payload) < 16 {
 		return nil, false
 	}
 	expires := time.Unix(0, int64(binary.BigEndian.Uint64(payload[:8])))
 	if time.Now().After(expires) {
 		return nil, false
 	}
-	n := int(binary.BigEndian.Uint16(payload[16:18]))
-	if len(payload) < 18+n {
+	rest := payload[16:]
+	str := func() (string, bool) {
+		if len(rest) < 2 {
+			return "", false
+		}
+		n := int(binary.BigEndian.Uint16(rest))
+		if len(rest) < 2+n {
+			return "", false
+		}
+		v := string(rest[2 : 2+n])
+		rest = rest[2+n:]
+		return v, true
+	}
+	s := &domain.Session{CreatedAt: expires.Add(-m.pendingTTL()), ExpiresAt: expires}
+	if s.AgentID, ok = str(); !ok {
 		return nil, false
 	}
-	metadata := &pb.AgentMetadata{}
-	if err := proto.Unmarshal(payload[18+n:], metadata); err != nil {
+	if signed {
+		if len(rest) < 8 {
+			return nil, false
+		}
+		s.TokenExpires = time.Unix(0, int64(binary.BigEndian.Uint64(rest)))
+		rest = rest[8:]
+		if s.Replica, ok = str(); !ok {
+			return nil, false
+		}
+		if s.KeyID, ok = str(); !ok || s.KeyID == "" {
+			return nil, false
+		}
+	}
+	s.Metadata = &pb.AgentMetadata{}
+	if err := proto.Unmarshal(rest, s.Metadata); err != nil {
 		return nil, false
 	}
-	return &domain.Session{
-		AgentID:   string(payload[18 : 18+n]),
-		Metadata:  metadata,
-		CreatedAt: expires.Add(-m.pendingTTL()),
-		ExpiresAt: expires,
-	}, true
+	return s, true
 }
 
 // SignedSession is what a session opened with a signed agent token keeps:
@@ -164,29 +207,22 @@ type SignedSession struct {
 // a key that is no longer in use.
 var ErrAgentKeyRemoved = errors.New("the key that signed this token was removed")
 
-// CreateSignedSession opens the session of an agent that presented a signed
-// token. Unlike CreateSession, the session is stored at once, before the
-// agent registers: it carries the token's replica and key, which the checks
-// at registration and a key removal need. It returns the session token and
-// the session's lifetime: the configured TTL, or less when the agent token
-// expires sooner. It refuses a token verified by a key that is not in use
-// (SetAgentKeys): a key removed while the token was being verified never
-// opens a session.
+// CreateSignedSession issues the session token of an agent that presented a
+// signed agent token. As with CreateSession nothing is stored until the agent
+// registers: the session token carries the agent token's replica, its key
+// and its expiry, signed, which the checks at registration and a key removal
+// need. It returns the session token and the session's lifetime: the
+// configured TTL, or less when the agent token expires sooner. It refuses a
+// token verified by a key that is not in use (SetAgentKeys); a key removed
+// between here and the registration is refused there (LinkPeerID).
 func (m *SessionManager) CreateSignedSession(agentID string, metadata *pb.AgentMetadata, signed SignedSession) (string, time.Duration, error) {
-	token := generateSessionToken()
-	ttl := m.ttl
-	if left := time.Until(signed.Expires); left < ttl {
-		ttl = left
-	}
-	s := domain.NewSession(agentID, metadata, ttl)
-	s.Replica, s.KeyID = signed.Replica, signed.KeyID
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.agentKeys[signed.KeyID] {
+	m.mu.RLock()
+	inUse := m.agentKeys[signed.KeyID]
+	m.mu.RUnlock()
+	if !inUse {
 		return "", 0, ErrAgentKeyRemoved
 	}
-	m.sessions[token] = s
-	return token, ttl, nil
+	return m.issue(signedTokenPrefix, agentID, metadata, &signed), min(m.ttl, time.Until(signed.Expires)), nil
 }
 
 // TTL returns the configured session lifetime.
@@ -194,9 +230,9 @@ func (m *SessionManager) TTL() time.Duration { return m.ttl }
 
 // SetAgentKeys records the agent token keys in use, and ends every session
 // opened with a token that another key verified. It returns the peers those
-// sessions were linked to, to disconnect. Sessions are only opened with a key
-// in use and only ended here, under the same lock, so a session opened while
-// a key is being removed ends too.
+// sessions were linked to, to disconnect. A session is only opened with a
+// key in use (LinkPeerID checks it under the same lock) and only ended here,
+// so a session opened while a key is being removed ends too.
 func (m *SessionManager) SetAgentKeys(keyIDs []string) []peer.ID {
 	live := make(map[string]bool, len(keyIDs))
 	for _, id := range keyIDs {
@@ -216,6 +252,25 @@ func (m *SessionManager) SetAgentKeys(keyIDs []string) []peer.ID {
 		delete(m.sessions, token)
 	}
 	return peers
+}
+
+// SignedSessions returns, for the sessions of registered agents that were
+// opened with a signed agent token, how many each key verified and the
+// soonest expiry among their agent tokens (zero when there is none).
+func (m *SessionManager) SignedSessions() (byKey map[string]int, earliest time.Time) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	byKey = map[string]int{}
+	for _, s := range m.sessions {
+		if s.KeyID == "" || s.IsExpired() {
+			continue
+		}
+		byKey[s.KeyID]++
+		if earliest.IsZero() || s.TokenExpires.Before(earliest) {
+			earliest = s.TokenExpires
+		}
+	}
+	return byKey, earliest
 }
 
 // DeletePeerSessions ends every session linked to the peer. As with
@@ -257,7 +312,22 @@ func (m *SessionManager) ValidateSession(token string) (*domain.Session, bool) {
 	if revoked {
 		return nil, false
 	}
-	return m.issued(token)
+	s, ok := m.issued(token)
+	if !ok || !m.keyInUse(s) {
+		return nil, false
+	}
+	return s, true
+}
+
+// keyInUse reports whether the key that verified a signed session's agent
+// token is still in use; true for a session without one.
+func (m *SessionManager) keyInUse(s *domain.Session) bool {
+	if s.KeyID == "" {
+		return true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.agentKeys[s.KeyID]
 }
 
 // LinkPeerID creates the session of an issued token for the libp2p peer that
@@ -266,25 +336,17 @@ func (m *SessionManager) ValidateSession(token string) (*domain.Session, bool) {
 // registration request. After this call, ValidateSession returns a session
 // with a non-zero PeerID, enabling O(1) agent lookup in the hot heartbeat and
 // routing-signal handlers without scanning the entire agent registry.
-// Returns false if the token is unknown or expired, or its session is bound
-// to a different peer.
+// Returns false if the token is unknown or expired, its session is bound to
+// a different peer, or, for a signed agent token, its key was removed or the
+// agent token has expired.
 func (m *SessionManager) LinkPeerID(token string, id peer.ID) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if session, exists := m.sessions[token]; exists {
-		if session.IsExpired() {
-			return false
-		}
 		// A session belongs to the first peer that registers with it.
-		// Re-linking the same peer is fine; another peer is refused. Only
-		// a signed session (CreateSignedSession) is stored before a peer
-		// registered with it.
-		if session.PeerID == "" {
-			session.PeerID = id
-			return true
-		}
-		return session.PeerID == id
+		// Re-linking the same peer is fine; another peer is refused.
+		return !session.IsExpired() && session.PeerID == id
 	}
 	if _, revoked := m.revoked[sha256.Sum256([]byte(token))]; revoked {
 		return false
@@ -293,7 +355,19 @@ func (m *SessionManager) LinkPeerID(token string, id peer.ID) bool {
 	if !ok {
 		return false
 	}
-	session := domain.NewSession(issued.AgentID, issued.Metadata, m.ttl)
+	ttl := m.ttl
+	if issued.KeyID != "" {
+		// Under the lock SetAgentKeys takes: a session is never opened with
+		// a key that was just removed.
+		if !m.agentKeys[issued.KeyID] {
+			return false
+		}
+		if ttl = min(ttl, time.Until(issued.TokenExpires)); ttl <= 0 {
+			return false
+		}
+	}
+	session := domain.NewSession(issued.AgentID, issued.Metadata, ttl)
+	session.Replica, session.KeyID, session.TokenExpires = issued.Replica, issued.KeyID, issued.TokenExpires
 	session.PeerID = id
 	m.sessions[token] = session
 	return true
@@ -330,17 +404,4 @@ func (m *SessionManager) CleanupExpired() int {
 		}
 	}
 	return count
-}
-
-// generateSessionToken creates a cryptographically random 32-byte hexadecimal
-// session token, for a signed session (CreateSignedSession). Panics if the OS
-// CSPRNG is unavailable: a broken entropy source is not a recoverable
-// condition, and issuing a weak or duplicate token would be a silent security
-// failure.
-func generateSessionToken() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		panic(fmt.Sprintf("crypto/rand unavailable: %v", err))
-	}
-	return hex.EncodeToString(b)
 }

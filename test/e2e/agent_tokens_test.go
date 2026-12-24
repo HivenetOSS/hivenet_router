@@ -26,6 +26,8 @@ import (
 	rpc "hivenet_router/internal/transport/grpc"
 	pb "hivenet_router/proto"
 	"hivenet_router/test/testutil"
+
+	"github.com/alicebob/miniredis/v2"
 )
 
 const tokenPool = "pool-e2e"
@@ -443,4 +445,213 @@ func TestSignedAgentTokens_SessionEnd(t *testing.T) {
 	s.agent(backend.URL, s.token(s.key, "acme-0", "acme"), "acme-0", "acme")
 	waitFor(t, 20*time.Second, "acme's agent", func() bool { return s.healthy("acme") == "1" })
 	waitFor(t, 8*time.Second, "acme's agent out when its session ends", func() bool { return s.healthy("acme") == "0" })
+}
+
+// TestSignedAgentTokens_CopyRefusedOnEveryRouterOfTheSite: with a shared
+// store, one agent serves a replica ID in the whole site. The real replica is
+// connected to router 1 only; a copy of its token, from another identity, is
+// refused on router 2 as well, where each router deciding alone would have
+// accepted it, and none of the client's requests reaches the copy. Once the
+// real replica is gone and its claim has ended, an agent with a new identity
+// is accepted: a replica that was recreated comes back.
+func TestSignedAgentTokens_CopyRefusedOnEveryRouterOfTheSite(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	mr := miniredis.RunT(t)
+	mr.Set("hivenet:{default}:born", strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)) //nolint:errcheck
+	shared := func(id string) func(*config.Config) {
+		return func(c *config.Config) {
+			c.SyncStore, c.SyncValkeyAddrs, c.SyncInterval, c.RouterID = "valkey", mr.Addr(), 100*time.Millisecond, id
+			c.ReplicaClaimTTL, c.ReplicaClaimRenew = 2*time.Second, 300*time.Millisecond
+			c.HeartbeatInterval = time.Second
+		}
+	}
+	s := startSignedStackWith(t, shared("r1"))
+	// A second router of the same site: same public keys, audience, certificate.
+	cfg2 := routerConfig(t, routerOpts{AdminKey: isoAdminKey, Mutate: func(c *config.Config) {
+		c.AuthMode = "dynamic"
+		c.JWTSecret = ""
+		c.AgentTokenPublicKeysFile = s.keysFile
+		c.AgentTokenAudience = tokenPool
+		c.GRPCTLSCertFile, c.GRPCTLSKeyFile = s.tls.CertFile, s.tls.KeyFile
+		c.PrefixHashKey = strings.Repeat("p", 40)
+		shared("r2")(c)
+	}})
+	base2, rt2, stop2 := launchRouter(t, cfg2)
+	r2 := &syncedRouter{t: t, base: base2, r: rt2, stop: stop2}
+	h := sha256.Sum256([]byte("tok-acme"))
+	keys, _ := json.Marshal(map[string]any{"version": "rev_00000001", "keys": []any{map[string]any{"id": "k-acme", "key_hash": hex.EncodeToString(h[:]), "owner": "acme", "name": "n", "enabled": true, "reservation": "acme"}}})
+	r2.push("/admin/api-keys/replace", string(keys))
+	metrics2 := "http://127.0.0.1" + cfg2.MetricsPort + "/metrics"
+	healthy2 := func() string {
+		line := fmt.Sprintf(`hivenet_pool_healthy_agents{model=%q,pool=%q} `, stubModel, "acme")
+		return strings.TrimPrefix(metricLine(metrics2, line), line)
+	}
+	refused2 := func() int {
+		line := fmt.Sprintf(`hivenet_agent_auth_refused_total{reason=%q} `, auth.RefusedDuplicateReplica)
+		v, _ := strconv.Atoi(strings.TrimPrefix(metricLine(metrics2, line), line))
+		return v
+	}
+
+	token := s.token(s.key, "acme-0", "acme")
+	realBackend, realHits := countingBackend(t)
+	_, real := s.agentIn(t.TempDir(), realBackend.URL, token, "acme-0", "acme") // connected to router 1 only
+	waitFor(t, 20*time.Second, "the real replica on router 1", func() bool { return s.healthy("acme") == "1" })
+
+	// The copy of the token, from another identity, on router 2.
+	copyBackend, copyHits := countingBackend(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	testutil.WriteFileAtomic(t, tokenFile, []byte(token))
+	startAgentWith(t, cfg2, copyBackend.URL, filepath.Join(t.TempDir(), "id.key"), func(c *config.AgentConfig) {
+		c.JWTSecret = ""
+		c.AgentTokenFile = tokenFile
+		c.RouterCAFile = s.tls.CAFile
+		c.ReplicaID, c.ReservedFor, c.Country = "acme-0", "acme", "FR"
+		c.PrefixHashKey = strings.Repeat("p", 40)
+	})
+	waitFor(t, 20*time.Second, "the copy refused on router 2", func() bool { return refused2() >= 1 })
+	time.Sleep(time.Second) // several renewals of the real replica's claim, and a retry of the copy
+	if got := healthy2(); got == "1" {
+		t.Fatal("the copy of the token registered on router 2 while the real replica is connected to router 1")
+	}
+	for i := 0; i < 5; i++ {
+		body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_tokens":5}`, stubModel)
+		req, _ := http.NewRequest(http.MethodPost, base2+"/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer tok-acme")
+		req.Header.Set("Content-Type", "application/json")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close() //nolint:errcheck
+		}
+	}
+	if n := copyHits.Load(); n != 0 {
+		t.Fatalf("the copy's backend served %d of acme's requests sent to router 2, want none", n)
+	}
+	if s.healthy("acme") != "1" || s.chat("acme") != http.StatusOK || realHits.Load() == 0 {
+		t.Fatal("the real replica must still serve on router 1")
+	}
+
+	// The real replica is gone: its claim ends, and another identity with a
+	// valid token for the replica (a recreated one) is accepted.
+	real.Stop()
+	waitFor(t, 20*time.Second, "the real replica gone from router 1", func() bool { return s.healthy("acme") != "1" })
+	time.Sleep(time.Second) // no router renews the claim any more
+	// The test store does not let time pass by itself: move it past the
+	// claim's lifetime, as two seconds without a renewal would on a real one.
+	mr.FastForward(3 * time.Second)
+	waitFor(t, 60*time.Second, "an agent with a new identity accepted once the claim ended", func() bool { return healthy2() == "1" })
+}
+
+// TestSignedAgentTokens_RequestInProgressAtExpiryFinishes: when an agent's
+// session ends because its token was not renewed, the agent gets no new
+// request, and the request it is serving finishes: an expiry is not a
+// revocation. Before, the request was cut with the connection.
+func TestSignedAgentTokens_RequestInProgressAtExpiryFinishes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	s := startSignedStackWith(t, func(c *config.Config) {
+		c.SessionTTL = 3 * time.Second
+		c.HeartbeatInterval = 30 * time.Second
+		c.UnhealthyAfter = 90 * time.Second
+		c.RemoveAfter = 180 * time.Second
+		c.RequestTimeout = 30 * time.Second
+	})
+	backend := slowBackend(t, 5*time.Second) // longer than what is left of the session
+	s.agent(backend.URL, s.token(s.key, "acme-0", "acme"), "acme-0", "acme")
+	waitFor(t, 20*time.Second, "acme's agent", func() bool { return s.healthy("acme") == "1" })
+
+	start := time.Now()
+	done := make(chan int, 1)
+	go func() { done <- s.chat("acme") }()
+	waitFor(t, 8*time.Second, "acme's agent out of the pool when its session ends", func() bool { return s.healthy("acme") == "0" })
+	if d := time.Since(start); d > 4500*time.Millisecond {
+		t.Fatalf("the agent left the pool %v after the request started: the test cannot tell the expiry from the end of the request", d)
+	}
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Fatalf("the request in progress when the session ended: %d after %v, want 200", code, time.Since(start).Round(100*time.Millisecond))
+		}
+		if d := time.Since(start); d < 4*time.Second {
+			t.Fatalf("answered after %v, want after the backend's 5 s (the request was not cut)", d)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the request in progress never ended")
+	}
+}
+
+// TestSignedAgentTokens_WhatTheRouterShows: with signed agent tokens the
+// router exports how many sessions each key verified (0 on a key: it can be
+// removed), when the first agent token expires (to see hours ahead that the
+// signer stopped renewing), and what it holds of the public keys file. And
+// an agent that registers again with another declared organization leaves no
+// series of the old one behind.
+func TestSignedAgentTokens_WhatTheRouterShows(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e stack in -short mode")
+	}
+	s := startSignedStack(t)
+	if got := metricLine(s.metrics, "hivenet_agent_token_earliest_expiry_timestamp_seconds "); !strings.HasSuffix(got, " 0") {
+		t.Fatalf("with no agent: %q, want 0", got)
+	}
+	if got := metricLine(s.metrics, `hivenet_credential_file_entries{file="agent_token_keys"} `); !strings.HasSuffix(got, " 1") {
+		t.Fatalf("public keys in use: %q, want 1", got)
+	}
+	if got := metricLine(s.metrics, `hivenet_credential_file_info{digest="`); !strings.Contains(got, `file="agent_token_keys"`) {
+		t.Fatalf("no digest of the public keys in use: %q", got)
+	}
+
+	backend, _ := countingBackend(t)
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	testutil.WriteFileAtomic(t, tokenFile, []byte(s.token(s.key, "acme-0", "acme")))
+	start := func(org string) *agent.Agent {
+		return startAgentWith(t, s.cfg, backend.URL, filepath.Join(dir, "id.key"), func(c *config.AgentConfig) {
+			c.JWTSecret = ""
+			c.AgentTokenFile = tokenFile
+			c.RouterCAFile = s.tls.CAFile
+			c.ReplicaID, c.ReservedFor, c.Country = "acme-0", "acme", "FR"
+			c.PrefixHashKey = strings.Repeat("p", 40)
+			c.Organization = org
+		})
+	}
+	first := start("org-one")
+	waitFor(t, 20*time.Second, "acme's agent", func() bool { return s.healthy("acme") == "1" })
+
+	keyID := auth.AgentKeyID(s.key.Public)
+	if got := metricLine(s.metrics, fmt.Sprintf(`hivenet_agent_sessions{key_id=%q} `, keyID)); !strings.HasSuffix(got, " 1") {
+		t.Fatalf("sessions of the key: %q, want 1", got)
+	}
+	line := metricLine(s.metrics, "hivenet_agent_token_earliest_expiry_timestamp_seconds ")
+	exp, _ := strconv.ParseFloat(strings.TrimPrefix(line, "hivenet_agent_token_earliest_expiry_timestamp_seconds "), 64)
+	if left := time.Until(time.Unix(int64(exp), 0)); left < 20*time.Hour || left > 25*time.Hour {
+		t.Fatalf("soonest token expiry in %v (%q), want about the token's 24 h", left.Round(time.Minute), line)
+	}
+
+	infoSeries := func(org string) int {
+		resp, err := http.Get(s.metrics)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close() //nolint:errcheck
+		raw, _ := io.ReadAll(resp.Body)
+		n := 0
+		for _, l := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(l, "hivenet_routing_agent_info{") && strings.Contains(l, fmt.Sprintf(`organization=%q`, org)) {
+				n++
+			}
+		}
+		return n
+	}
+	if infoSeries("org-one") != 1 {
+		t.Fatalf("series of the first registration: %d, want 1", infoSeries("org-one"))
+	}
+	// The same agent (same identity) comes back declaring another organization.
+	first.Stop()
+	start("org-two")
+	waitFor(t, 30*time.Second, "the agent registered again with the other organization", func() bool { return infoSeries("org-two") == 1 })
+	if n := infoSeries("org-one"); n != 0 {
+		t.Fatalf("%d series of the organization the agent declared before are still exported, want none", n)
+	}
 }

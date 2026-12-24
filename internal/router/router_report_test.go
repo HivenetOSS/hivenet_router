@@ -73,7 +73,7 @@ func TestRoutingSignals_OversizedReportIgnored(t *testing.T) {
 	}
 	body, _ := json.Marshal(map[string]any{"session_token": token, "routers": routers})
 	rec := httptest.NewRecorder()
-	r.handleRoutingSignals(rec, httptest.NewRequest(http.MethodPost, "/routing-signals", strings.NewReader(string(body))))
+	r.handleRoutingSignals(rec, from(agentID, httptest.NewRequest(http.MethodPost, "/routing-signals", strings.NewReader(string(body)))))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d", rec.Code)
 	}
@@ -101,7 +101,7 @@ func TestRoutingSignals_RouterReportTrimmed(t *testing.T) {
 	routers[real] = 2
 	body, _ := json.Marshal(map[string]any{"session_token": token, "routers": routers})
 	rec := httptest.NewRecorder()
-	r.handleRoutingSignals(rec, httptest.NewRequest(http.MethodPost, "/routing-signals", strings.NewReader(string(body))))
+	r.handleRoutingSignals(rec, from(agentID, httptest.NewRequest(http.MethodPost, "/routing-signals", strings.NewReader(string(body)))))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}

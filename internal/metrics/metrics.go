@@ -2570,6 +2570,48 @@ func (m *RouterMetrics) MetricsTokens() int {
 	return 0
 }
 
+// RegisterAgentTokenSessions exports, for the agents registered with a signed
+// agent token, how many sessions each public key verified
+// (hivenet_agent_sessions{key_id}) and when the first of their agent tokens
+// expires (hivenet_agent_token_earliest_expiry_timestamp_seconds, 0 with no
+// such agent). sample is read at every scrape.
+//
+// The first tells when a key can be removed after a rotation: once no session
+// is left on it. The second tells hours ahead that the signer stopped
+// renewing the tokens: agents renew at half of a token's life, so an expiry
+// that comes closer than that means a renewal was missed. Suggested alert:
+// hivenet_agent_token_earliest_expiry_timestamp_seconds > 0 and
+// hivenet_agent_token_earliest_expiry_timestamp_seconds - time() < 6 * 3600.
+func (m *RouterMetrics) RegisterAgentTokenSessions(sample func() (byKey map[string]int, earliest time.Time)) {
+	m.registry.MustRegister(&agentTokenSessionsCollector{
+		sample:   sample,
+		sessions: prometheus.NewDesc("hivenet_agent_sessions", "Sessions of registered agents opened with a signed agent token, by the public key that verified the token. 0 on a key: it can be removed.", []string{"key_id"}, nil),
+		earliest: prometheus.NewDesc("hivenet_agent_token_earliest_expiry_timestamp_seconds", "Unix time at which the first agent token among the registered agents expires; 0 when no agent is registered with a signed token. Closer than half a token's life: the signer missed a renewal.", nil, nil),
+	})
+}
+
+type agentTokenSessionsCollector struct {
+	sample             func() (map[string]int, time.Time)
+	sessions, earliest *prometheus.Desc
+}
+
+func (c *agentTokenSessionsCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.sessions
+	ch <- c.earliest
+}
+
+func (c *agentTokenSessionsCollector) Collect(ch chan<- prometheus.Metric) {
+	byKey, earliest := c.sample()
+	for key, n := range byKey {
+		ch <- prometheus.MustNewConstMetric(c.sessions, prometheus.GaugeValue, float64(n), key)
+	}
+	at := 0.0
+	if !earliest.IsZero() {
+		at = float64(earliest.Unix())
+	}
+	ch <- prometheus.MustNewConstMetric(c.earliest, prometheus.GaugeValue, at)
+}
+
 // CredentialFileSample is what a router holds of a credential file it
 // re-reads while it runs (RegisterCredentialFile).
 type CredentialFileSample struct {

@@ -142,6 +142,13 @@ func TestAgentTokens_Refused(t *testing.T) {
 		{"reservation not a string", signClaims(t, jwa.EdDSA(), k.Private, with(func(c map[string]any) { c["reserved_for"] = []string{"acme"} })), auth.RefusedClaims},
 		{"bad reservation", signClaims(t, jwa.EdDSA(), k.Private, with(func(c map[string]any) { c["reserved_for"] = "ac me" })), auth.RefusedClaims},
 		{"bad country", signClaims(t, jwa.EdDSA(), k.Private, with(func(c map[string]any) { c["country"] = "fr" })), auth.RefusedClaims},
+		// Present and empty is a signer's mistake, not "no reservation": read as
+		// absent it would put a dedicated replica into the shared pool.
+		{"empty reservation", signClaims(t, jwa.EdDSA(), k.Private, with(func(c map[string]any) { c["reserved_for"] = "" })), auth.RefusedClaims},
+		{"empty country", signClaims(t, jwa.EdDSA(), k.Private, with(func(c map[string]any) { c["country"] = "" })), auth.RefusedClaims},
+		{"empty model", signClaims(t, jwa.EdDSA(), k.Private, with(func(c map[string]any) { c["model"] = "" })), auth.RefusedClaims},
+		// Refused before anything parses it, however it is signed.
+		{"too long", good + strings.Repeat("A", auth.MaxAgentTokenBytes), auth.RefusedMalformed},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -396,6 +403,74 @@ func TestSignedSessions_KeyRemovedDuringAuthentication(t *testing.T) {
 				t.Fatalf("round %d: a session of the removed key survived", i)
 			}
 		}
+	}
+}
+
+// TestSignedSessions_NothingStoredBeforeRegistration: an agent with a valid
+// signed token can authenticate as often as it likes: the router keeps
+// nothing until the agent registers. The session token itself carries the
+// replica, the key and the agent token's expiry, and cannot be altered. A key
+// removed, or an agent token that expires, between the authentication and the
+// registration gives no session.
+func TestSignedSessions_NothingStoredBeforeRegistration(t *testing.T) {
+	m := auth.NewSessionManager(time.Hour)
+	m.SetAgentKeys([]string{"k1"})
+	meta := &pb.AgentMetadata{Model: "m", ReservedFor: "acme"}
+	exp := time.Now().Add(20 * time.Hour)
+	var tokens []string
+	for i := 0; i < 5000; i++ {
+		tok, _, err := m.CreateSignedSession("acme-0", meta, auth.SignedSession{Replica: "acme-0", KeyID: "k1", Expires: exp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens = append(tokens, tok)
+	}
+	if byKey, earliest := m.SignedSessions(); len(byKey) != 0 || !earliest.IsZero() {
+		t.Fatalf("after 5,000 authentications and no registration the router holds %v sessions, want none", byKey)
+	}
+
+	s, ok := m.ValidateSession(tokens[0])
+	if !ok || s.PeerID != "" || s.Replica != "acme-0" || s.KeyID != "k1" || !s.TokenExpires.Equal(exp) || s.Metadata.ReservedFor != "acme" {
+		t.Fatalf("issued session: %+v, %v", s, ok)
+	}
+	if !m.LinkPeerID(tokens[0], "peer-a") {
+		t.Fatal("the agent could not register with its session token")
+	}
+	if m.LinkPeerID(tokens[0], "peer-b") {
+		t.Fatal("another peer registered with the same session token")
+	}
+	byKey, earliest := m.SignedSessions()
+	if byKey["k1"] != 1 || len(byKey) != 1 || !earliest.Equal(exp) {
+		t.Fatalf("after one registration: %v, earliest %v; want one session of k1 expiring at %v", byKey, earliest, exp)
+	}
+	if s, ok := m.ValidateSession(tokens[0]); !ok || s.PeerID != "peer-a" || s.Replica != "acme-0" || s.ExpiresAt.After(time.Now().Add(time.Hour+time.Second)) {
+		t.Fatalf("registered session: %+v, %v", s, ok)
+	}
+
+	// A session token that was altered is not one this router issued.
+	body := []byte(tokens[1])
+	body[10] ^= 1
+	if _, ok := m.ValidateSession(string(body)); ok || m.LinkPeerID(string(body), "peer-c") {
+		t.Fatal("an altered session token was accepted")
+	}
+
+	// The key is removed after the authentication, before the registration.
+	if peers := m.SetAgentKeys([]string{"k2"}); !slices.Equal(peers, []peer.ID{"peer-a"}) {
+		t.Fatalf("removing the key ended the sessions of %v, want [peer-a]", peers)
+	}
+	if _, ok := m.ValidateSession(tokens[2]); ok || m.LinkPeerID(tokens[2], "peer-d") {
+		t.Fatal("a session token of a removed key was accepted at registration")
+	}
+
+	// The agent token expires after the authentication, before the registration.
+	m.SetAgentKeys([]string{"k1"})
+	short, _, err := m.CreateSignedSession("acme-1", meta, auth.SignedSession{Replica: "acme-1", KeyID: "k1", Expires: time.Now().Add(40 * time.Millisecond)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if m.LinkPeerID(short, "peer-e") {
+		t.Fatal("a session was opened for an agent token that had expired")
 	}
 }
 

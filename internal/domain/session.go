@@ -29,9 +29,13 @@ type Session struct {
 	// Replica and KeyID are set when the agent presented a signed agent
 	// token: the replica the token names (its sub), which the agent must
 	// register as, and the public key that verified it, whose removal ends
-	// the session. Empty with the shared JWT secret.
-	Replica string
-	KeyID   string
+	// the session. Empty with the shared JWT secret. TokenExpires is when
+	// that agent token expires: the session never outlives it, and the
+	// soonest one among the live sessions tells whether the signer still
+	// renews the tokens.
+	Replica      string
+	KeyID        string
+	TokenExpires time.Time
 }
 
 // NewSession creates a new session

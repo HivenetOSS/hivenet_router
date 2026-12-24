@@ -85,7 +85,7 @@ func TestPrefixStateAuthenticatesBeforeTheBody(t *testing.T) {
 			req.Header.Set("Authorization", auth)
 		}
 		rec := httptest.NewRecorder()
-		r.handlePrefixState(rec, req)
+		r.handlePrefixState(rec, from(id, req))
 		return rec.Code
 	}
 	if c := post("", `{}`); c != http.StatusUnauthorized {

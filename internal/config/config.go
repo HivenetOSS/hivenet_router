@@ -138,6 +138,15 @@ type Config struct {
 	// AgentTokenReload is how often the public keys file is re-read.
 	// Default 1m; no flag (tests shorten it).
 	AgentTokenReload time.Duration
+	// ReplicaClaimTTL is how long the claim of an agent on its replica ID
+	// lives in the shared store without being renewed, and ReplicaClaimRenew
+	// how often a router renews the claims of the agents that send it
+	// heartbeats. With a shared store one agent serves a replica ID in the
+	// whole site: an agent with another identity is refused on every router
+	// while the claim lives. Defaults 30s and 10s; no flags (tests shorten
+	// them).
+	ReplicaClaimTTL   time.Duration
+	ReplicaClaimRenew time.Duration
 
 	// GRPCTLSCertFile and GRPCTLSKeyFile are the certificate and key the
 	// agents' gRPC endpoint serves, re-read every minute so a renewed
@@ -653,6 +662,8 @@ func DefaultConfig() *Config {
 		AdminTokensReload:            time.Minute,
 		AdminStreamRecheck:           25 * time.Second,
 		AgentTokenReload:             time.Minute,
+		ReplicaClaimTTL:              30 * time.Second,
+		ReplicaClaimRenew:            10 * time.Second,
 
 		// Semantic decision log queue (the log itself is off unless a path is set).
 		SemanticDecisionLogBuffer: 4096,

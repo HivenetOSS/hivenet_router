@@ -290,9 +290,9 @@ A file that is empty, unreadable or holds more than two tokens is refused, with 
 
 With [signed agent tokens](/security/agent-tokens) no restart is needed: the router accepts two public keys at once and re-reads its file every minute.
 
-1. Add the next public key to the routers' `--agent-token-public-keys-file`, next to the current one.
+1. Add the next public key to the routers' `--agent-token-public-keys-file`, next to the current one, and wait until every router has read it: `hivenet_credential_file_entries{file="agent_token_keys"}` is `2` and the digest of `hivenet_credential_file_info{file="agent_token_keys"}` is the same on every router.
 2. Sign every replica's token with the next key, and write each over its agent's `--agent-token-file`. Agents read the file at every authentication.
-3. After the longest token lifetime (24 hours by default), remove the old public key. A session still opened with an old-key token ends at once, and its agent authenticates again with its new token.
+3. Remove the old public key once no session is left on it: `hivenet_agent_sessions{key_id="<old key>"}` is `0` on every router, at the latest one session lifetime after the last token was re-signed. A session still opened with an old-key token ends at once when the key is removed, and its agent authenticates again with its new token.
 
 To revoke a leaked key, remove it from the file at once: the agents whose tokens it signed are disconnected within a minute (or at once with `SIGHUP`) and cannot come back with those tokens.
 

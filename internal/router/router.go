@@ -188,6 +188,10 @@ type Router struct {
 	// readyWaiting is what syncReadiness said at the last /ready probe ("" =
 	// nothing), readyAgentsMissing the agents missing then; both exported
 	// as metrics, registered once (readyMetrics).
+	// agentKeysRead is when the agent token public keys file was last read
+	// and found valid, agentKeysFailed the reads that were not.
+	agentKeysRead   atomic.Value // time.Time
+	agentKeysFailed atomic.Uint64
 	// metricsTokenRead is when the /metrics token file was last read and
 	// found valid, metricsTokenFailed the reads that were not.
 	metricsTokenRead   atomic.Value // time.Time
@@ -991,6 +995,8 @@ func (r *Router) Start() (err error) {
 		return metrics.CredentialFileSample{Loaded: true, Entries: r.metrics.MetricsTokens(), LastRead: last, Failures: r.metricsTokenFailed.Load()}
 	})
 	go r.watchAgentTokens(processorCtx)
+	go r.renewReplicaClaims(processorCtx)
+	r.registerAgentTokenMetrics()
 	if r.grpcCerts != nil {
 		go r.grpcCerts.Run(api.CertReloadInterval, processorCtx.Done())
 	}
@@ -2458,6 +2464,13 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "session already bound to another peer", http.StatusForbidden)
 		return
 	}
+	// From here on the session is the one the registration created: its
+	// peer, and its own expiry (the token only said until when it could be
+	// used to register).
+	if session, valid = r.sessionManager.ValidateSession(payload.SessionToken); !valid {
+		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
+		return
+	}
 
 	// The agent-initiated connection this registration arrived on is the only
 	// path the router has to the agent — inference streams are opened back over
@@ -2497,13 +2510,34 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	// Delete it after the new agent is fully registered to avoid a window
 	// where neither token is valid (re-auth path).
 	var oldToken string
+	// staleSeries are the metric labels of the agent's previous registration
+	// when this one declares others: its series are dropped once the new
+	// registration is in, or each change of a declared label (organization,
+	// machine, region) would leave a set of series behind for ever.
+	var staleSeries *domain.AgentMetadata
 	if existing := r.agents.Get(peerID); existing != nil {
+		existing.RLock()
 		oldToken = existing.SessionToken
+		old := existing.Metadata
+		existing.RUnlock()
+		if old.Region != metadata.Region || old.Engine != metadata.Engine || old.Model != metadata.Model ||
+			old.Capacity != metadata.Capacity || old.Organization != metadata.Organization || old.Machine != metadata.Machine {
+			staleSeries = &old
+		}
 	}
 
 	agent := domain.NewAgent(peerID, metadata, payload.SessionToken)
 	var connected bool
 	if session.Replica != "" {
+		// One agent per replica in the whole site, when the site can be
+		// asked (a shared store): an agent with another identity holds it.
+		if other := r.claimReplica(session.Replica, peerID); other != "" {
+			r.metrics.AgentAuthRefused(auth.RefusedDuplicateReplica)
+			r.refuseRegistration(peerID, payload.SessionToken)
+			log.Warnf("handleAgentRegister: agent %s refused: replica %s is served by another agent of the site (%.16s)", shortID(peerID), session.Replica, other)
+			http.Error(w, errDuplicateReplica.Error()+" of the site", http.StatusConflict)
+			return
+		}
 		var err error
 		if connected, err = r.installSignedAgent(agent); err != nil {
 			r.refuseRegistration(peerID, payload.SessionToken)
@@ -2523,6 +2557,12 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	if !connected {
 		r.storage.UpdateAgentStatus(peerID, false, time.Now()) //nolint:errcheck // best-effort, as above
 		log.Warnf("Agent %s registered after its connection closed — out of the routing pool until it reconnects", shortID(peerID))
+	}
+	if staleSeries != nil {
+		r.metrics.AgentUnregistered(peerID.String(), staleSeries.Region, staleSeries.Engine, staleSeries.Model,
+			strconv.Itoa(staleSeries.Capacity), staleSeries.Organization, staleSeries.Machine)
+		r.hardware.Unregister(peerID, staleSeries.Region, staleSeries.Model, staleSeries.Engine, staleSeries.Organization, staleSeries.Machine)
+		r.enginePunctual.Unregister(peerID, staleSeries.Model, staleSeries.Engine, staleSeries.Organization, staleSeries.Machine)
 	}
 	r.counters.Bootstrap(peerID, metadata.Model, metadata.Engine, metadata.Organization, metadata.Machine)
 	r.metrics.AgentRegistered(peerID.String(), metadata.Region, metadata.Engine, metadata.Model, strconv.Itoa(metadata.Capacity), metadata.Organization, metadata.Machine)
@@ -2589,6 +2629,10 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 	if !valid {
 		log.Warnf("handleAgentHeartbeat: invalid or expired session token from %s", req.RemoteAddr)
 		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
+		return
+	}
+	if !sessionOfCaller(session, req) {
+		http.Error(w, "session belongs to another peer", http.StatusForbidden)
 		return
 	}
 
@@ -2825,6 +2869,30 @@ func (r *Router) agentJoined() {
 // heartbeat so the other routers know which agents to ask about it. An agent
 // whose backend is unhealthy is listed too: it may still be running this
 // router's requests.
+// sessionOfCaller reports whether the request comes from the libp2p peer the
+// session was registered by. A session token is a bearer secret: without this
+// check whoever got hold of one could, from another machine, report its agent
+// as unhealthy or send routing signals in its name. A session not registered
+// yet has no peer and is refused: only /register takes one.
+func sessionOfCaller(session *domain.Session, req *http.Request) bool {
+	return session.PeerID != "" && callerPeer(req) == session.PeerID
+}
+
+// callerKey carries the caller of a request that did not arrive over libp2p:
+// only the tests of the handlers, which call them without a stream, set it
+// (a client cannot put a value in a request's context).
+type callerKey struct{}
+
+// callerPeer returns the libp2p peer a request arrived from: the one the
+// Noise handshake authenticated.
+func callerPeer(req *http.Request) peer.ID {
+	if id := p2phttp.ClientPeerID(req); id != "" {
+		return id
+	}
+	id, _ := req.Context().Value(callerKey{}).(peer.ID)
+	return id
+}
+
 func (r *Router) servedAgents() []string {
 	var ids []string
 	for _, a := range r.agents.List() {
@@ -2859,6 +2927,10 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 	if !valid {
 		log.Warnf("handleRoutingSignals: invalid or expired session token from %s", req.RemoteAddr)
 		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
+		return
+	}
+	if !sessionOfCaller(session, req) {
+		http.Error(w, "session belongs to another peer", http.StatusForbidden)
 		return
 	}
 

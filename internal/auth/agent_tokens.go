@@ -290,6 +290,9 @@ func AgentKeyID(pub ed25519.PublicKey) string {
 	return hex.EncodeToString(h[:8])
 }
 
+// MaxAgentTokenBytes is the longest agent token the router looks at.
+const MaxAgentTokenBytes = 8 << 10
+
 // Verify checks a token: an Ed25519 signature by one of the keys in use
 // (only alg EdDSA or Ed25519, never HS256 or none), the audience, a subject,
 // an expiry no further than MaxAgentTokenLifetime and at least
@@ -298,6 +301,11 @@ func (v *AgentTokenVerifier) Verify(token string) (*AgentClaims, error) {
 	keys := v.keys.Load()
 	if keys == nil || len(*keys) == 0 {
 		return nil, refused(RefusedSignature, "no agent token public key")
+	}
+	// A real token is a few hundred bytes: a longer one is refused before
+	// anything parses it or checks a signature over it.
+	if len(token) > MaxAgentTokenBytes {
+		return nil, refused(RefusedMalformed, "agent token: longer than %d bytes", MaxAgentTokenBytes)
 	}
 	compact := []byte(strings.TrimSpace(token))
 	if bytes.Count(compact, []byte(".")) != 2 {
@@ -362,6 +370,13 @@ func (v *AgentTokenVerifier) Verify(token string) (*AgentClaims, error) {
 		}
 		if err := tok.Get(f.name, f.dst); err != nil {
 			return nil, refused(RefusedClaims, "agent token: claim %q must be a string", f.name)
+		}
+		// A claim that is present and empty is a signer's mistake (an empty
+		// template variable), not a choice: read as absent, an empty
+		// reserved_for would put a replica meant for one client into the
+		// shared pool, with no refusal anywhere.
+		if *f.dst == "" {
+			return nil, refused(RefusedClaims, "agent token: claim %q is present and empty: leave it out, or give it a value", f.name)
 		}
 	}
 	if err := c.check(); err != nil {

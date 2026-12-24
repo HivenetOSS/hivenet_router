@@ -109,6 +109,10 @@ func (r *Router) handlePrefixState(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
 		return
 	}
+	if !sessionOfCaller(session, req) {
+		http.Error(w, "session belongs to another peer", http.StatusForbidden)
+		return
+	}
 	a := r.agents.Get(session.PeerID)
 	if a == nil {
 		http.Error(w, "agent not found", http.StatusNotFound)
