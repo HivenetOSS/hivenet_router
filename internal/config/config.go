@@ -125,8 +125,13 @@ type Config struct {
 	MaxRequestBytes int64
 
 	// MaxAgentResponseBytes caps the body of a non-streaming agent answer
-	// (chat, embeddings, rerank, errors), which the router reads whole
-	// before it answers: a larger one is refused with 502 backend_error.
+	// (chat, embeddings, rerank), which the router reads whole before it
+	// answers. An embeddings or rerank answer above it gets a final 502
+	// backend_error; a chat answer above it is an agent failure, and the
+	// request is retried on another agent. A non-200 answer is read up to
+	// 64 KiB only, whatever this value. It bounds each answer, not the
+	// total the router holds: an answer already read and still being sent
+	// to its client is no longer counted by --max-concurrent.
 	// Default 256 MiB, above a full embeddings batch.
 	// Env: HIVENET_ROUTER_MAX_AGENT_RESPONSE_BYTES (value in bytes, > 0).
 	MaxAgentResponseBytes int64
