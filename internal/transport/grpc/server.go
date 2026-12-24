@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -41,6 +42,19 @@ type AuthServer struct {
 	p2pHost        host.Host            // Router's libp2p host
 
 	siteRouters func() []*pb.SiteRouter // the site's live routers; nil = none
+
+	// agentTokens, when set, verifies signed agent tokens instead of the
+	// shared secret's JWTs, which are then refused. onRefused counts each
+	// refusal by reason.
+	agentTokens *auth.AgentTokenVerifier
+	onRefused   func(reason string)
+}
+
+// SetAgentTokens makes the server accept only signed agent tokens, verified
+// with v; onRefused (may be nil) is called with the reason of each refusal.
+// Call before serving.
+func (s *AuthServer) SetAgentTokens(v *auth.AgentTokenVerifier, onRefused func(reason string)) {
+	s.agentTokens, s.onRefused = v, onRefused
 }
 
 // SetSiteRouters sets how the server lists the live routers of the site for
@@ -76,6 +90,10 @@ func (s *AuthServer) Authenticate(ctx context.Context, req *pb.AuthRequest) (*pb
 	}
 	log.Debugf("gRPC Auth: Request from agent (model: %s)", req.GetMetadata().GetModel())
 
+	if s.agentTokens != nil {
+		return s.authenticateSigned(req)
+	}
+
 	// Validate JWT Token (On success, this returns the agent's unique identity)
 	agentID, err := s.jwtValidator.ValidateToken(req.Credentials)
 	if err != nil {
@@ -103,10 +121,14 @@ func (s *AuthServer) Authenticate(ctx context.Context, req *pb.AuthRequest) (*pb
 	sessionToken := s.sessionManager.CreateSession(agentID, req.Metadata)
 	log.Debugf("Session token issued to %.80q (to register within %v; the session then lasts %v)", agentID, auth.PendingSessionTTL, s.cfg.SessionTTL)
 
-	// Return authentication success along with:
-	// - Session token
-	// - Router libp2p connection details
-	// - Router configuration parameters
+	return s.successResponse(sessionToken), nil
+}
+
+// successResponse is the answer to an authenticated agent:
+//   - the session token
+//   - the router's libp2p connection details
+//   - the router's configuration parameters
+func (s *AuthServer) successResponse(sessionToken string) *pb.AuthResponse {
 	return &pb.AuthResponse{
 		Success:      true,
 		Message:      "Authentication successful",
@@ -128,7 +150,45 @@ func (s *AuthServer) Authenticate(ctx context.Context, req *pb.AuthRequest) (*pb
 			MaxRequestSize:    10 * 1024 * 1024,
 			SessionTtl:        int32(s.cfg.SessionTTL.Seconds()),
 		},
-	}, nil
+	}
+}
+
+// authenticateSigned authenticates an agent with a signed agent token: the
+// token must verify, and the model, reservation and country the agent
+// declares must be the token's. The session lasts no longer than the token.
+func (s *AuthServer) authenticateSigned(req *pb.AuthRequest) (*pb.AuthResponse, error) {
+	fail := func(reason string, err error) (*pb.AuthResponse, error) {
+		if s.onRefused != nil {
+			s.onRefused(reason)
+		}
+		log.Warnf("gRPC Auth: agent refused (%s): %v", reason, err)
+		return &pb.AuthResponse{Success: false, Message: fmt.Sprintf("Authentication failed: %v", err)}, nil
+	}
+	claims, err := s.agentTokens.Verify(req.Credentials)
+	if err != nil {
+		return fail(auth.RefusalReason(err), err)
+	}
+	if err := s.validateMetadata(req.Metadata); err != nil {
+		if s.onRefused != nil {
+			s.onRefused(auth.RefusedMetadata)
+		}
+		log.Warnf("gRPC Auth: replica %s refused (%s): %v", claims.Replica, auth.RefusedMetadata, err)
+		return &pb.AuthResponse{Success: false, Message: fmt.Sprintf("Invalid metadata: %v", err)}, nil
+	}
+	m := req.Metadata
+	if err := claims.MatchDeclared(m.Model, m.ReservedFor, m.Country); err != nil {
+		return fail(auth.RefusalReason(err), fmt.Errorf("replica %s: %w", claims.Replica, err))
+	}
+	sessionToken, ttl, err := s.sessionManager.CreateSignedSession(claims.Replica, m, auth.SignedSession{
+		Replica: claims.Replica, KeyID: claims.KeyID, Expires: claims.Expires,
+	})
+	if err != nil {
+		return fail(auth.RefusedRevoked, fmt.Errorf("replica %s: %w", claims.Replica, err))
+	}
+	log.Debugf("gRPC Auth: replica %s authenticated (key %s, session %v)", claims.Replica, claims.KeyID, ttl.Round(time.Second))
+	resp := s.successResponse(sessionToken)
+	resp.Config.SessionTtl = int32(ttl / time.Second)
+	return resp, nil
 }
 
 // validateMetadata ensures required fields are present and valid
@@ -235,10 +295,11 @@ const maxAuthRequestBytes = 64 << 10
 
 func isControl(r rune) bool { return unicode.IsControl(r) }
 
-// StartServer starts the gRPC server with TLS enabled.
-// The TLS certificate is derived from the JWT secret via DeriveGRPCCredentials,
-// so no external cert files are required.
-func StartServer(port string, authServer *AuthServer, tlsCert tls.Certificate) error {
+// StartServer starts the gRPC server with TLS enabled. getCert returns the
+// certificate to serve: one derived from the JWT secret
+// (DeriveGRPCCredentials), or one read from files and reloaded when it is
+// renewed.
+func StartServer(port string, authServer *AuthServer, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) error {
 	log.Infof("gRPC Auth server starting on %s (TLS)", port)
 
 	lis, err := net.Listen("tcp", port)
@@ -247,8 +308,8 @@ func StartServer(port string, authServer *AuthServer, tlsCert tls.Certificate) e
 	}
 
 	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{tlsCert},
-		MinVersion:   tls.VersionTLS13,
+		GetCertificate: getCert,
+		MinVersion:     tls.VersionTLS13,
 	}
 	grpcServer := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsCfg)),

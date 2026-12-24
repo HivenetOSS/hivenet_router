@@ -1,0 +1,162 @@
+---
+title: "Signed agent tokens"
+description: "Give each agent a token signed for it, with its reservation, model and country inside, so an agent can neither declare another tenant's reservation nor pose as the router."
+---
+
+By default every agent and router of a site share one JWT secret: an agent signs its own token with it and declares its model, its reservation (`--reserved-for`) and its country (`--country`), and the router trusts what it declares. That is fine when one tenant owns every agent. When several tenants share the routers, whoever controls one agent (for example through a flaw in the engine it runs next to) holds the secret, can register as a replica reserved for another tenant, and receives that tenant's requests. The router's gRPC certificate is derived from the same secret, so the secret also lets its holder pose as the router.
+
+With signed agent tokens:
+
+- the agent holds no signing secret: it presents a token **signed for it** with an Ed25519 private key that only the issuer holds;
+- the router verifies the token with the **public key**, and takes the replica, model, reservation and country from it: an agent that declares any other value is refused;
+- tokens signed with the JWT secret are refused, so the old secret opens nothing;
+- the router's gRPC certificate comes from files and agents check it against a CA, independent of any token.
+
+Without the flags below, routers and agents work as before.
+
+<Note>
+  Who signs the tokens is up to you: a script with [`token create`](#create-tokens-by-hand), or an orchestrator that keeps the private key in a secret store and signs a token for each replica it starts. The router only needs the public key.
+</Note>
+
+## The token
+
+A signed agent token is a JWT (compact JWS) signed with Ed25519 (`alg` `EdDSA`, or its newer name `Ed25519`), at most 8 KiB long:
+
+| Claim | Required | Meaning |
+| --- | --- | --- |
+| `sub` | yes | The replica the token is issued for. The agent must register with this `--replica-id`. 1 to 128 letters, digits, `.`, `_`, `:` or `-` |
+| `aud` | yes | The router pool the token is valid on: one value, equal to the routers' `--agent-token-audience`. A token for another pool is refused |
+| `exp` | yes | Expiry. At most 25 hours ahead, and at least 10 minutes ahead when the agent presents it |
+| `iat`, `nbf` | no | Checked when present, with 2 minutes of clock difference allowed |
+| `model` | yes | The model the replica serves |
+| `reserved_for` | no | The reservation of a [dedicated replica](/routing/dedicated-replicas). Absent: a shared replica, which must declare no reservation. Present and empty is refused: an empty value is a signer's mistake, and read as absent it would put a replica meant for one client into the shared pool |
+| `country` | no | The ISO 3166-1 alpha-2 country the replica runs in, upper case. Absent: the agent must declare no country, and serves only scope `all`. Present and empty is refused |
+
+The router refuses a token:
+
+- whose signature no public key in use verifies, or whose `alg` is not `EdDSA` (`HS256` and `none` are refused);
+- that is expired, not valid yet, or valid for more than 25 hours;
+- for another audience, or with more than one;
+- without `sub`, `model` or `exp`, or with a claim of the wrong type or format, or present and empty;
+- longer than 8 KiB (before anything parses it);
+- when the model, reservation or country the agent declares differs from the token's.
+
+A registration is then refused when its `replica_id` differs from the token's `sub`, or while another agent serves the same replica (a copied token):
+
+- **On the same router:** while that other agent is still connected to it.
+- **In the whole site, with a shared store (`--sync-store=valkey`):** the agent that serves a replica holds a claim on its replica ID in the store, renewed by every router it sends heartbeats to. An agent with another identity is refused on every router while the claim lives, also on a router the real replica is not connected to, one that just restarted for example. A claim that is no longer renewed ends after 30 seconds.
+- **Without a shared store, or while it does not answer:** each router checks its own agents only.
+
+A claim ends 30 seconds after its last renewal, and a router stops renewing it for an agent whose heartbeats stopped (after 20 seconds) or whose connection dropped. So a replica recreated with a new identity (a pod on another node) is accepted within about 50 seconds of the old one's end. During that time its registrations are refused as `duplicate_replica`.
+
+Every refusal is counted in `hivenet_agent_auth_refused_total{reason}` (see [Prometheus metrics](/observability/prometheus-metrics)).
+
+A session opened with a token never outlives it: it lasts `--session-ttl` or until the token expires, whichever comes first, and the agent authenticates again before it ends. The router keeps nothing for an agent that authenticated and has not registered yet, so authenticating again and again costs it no memory. After registration a session token is accepted only from the libp2p peer that registered with it.
+
+An agent whose session ends without a renewal gets no new request from that moment. The requests it is serving finish: they were sent while its token was valid, and an expiry is not a revocation. Meanwhile the router goes on answering the agent's heartbeats without acting on them, since an agent whose heartbeat is refused takes the router for lost and drops what it serves for it. Its connection is closed once the requests are done, after `--request-timeout` at the latest. A request that was still waiting for a slot on that agent gets `503`, like a new one. A key removed from the routers' file is a revocation: it cuts at once, requests in progress included.
+
+<Note>
+  The router's clock decides. A router more than 2 minutes behind the signer reads new tokens as not valid yet; the agent's clock is never used.
+</Note>
+
+Watch the expiry before it happens: `hivenet_agent_token_earliest_expiry_timestamp_seconds` is the expiry of the first agent token among the registered agents. Tokens are renewed at half of their life, so an expiry that comes closer than that means the signer missed a renewal, hours before any agent leaves. Ask the signer to spread the expiries: replicas whose tokens were signed in the same run expire in the same minute.
+
+## Set up the router
+
+```bash
+./bin/hivenet-router \
+  --agent-token-public-keys-file /etc/hivenet-router/agent-keys.pem \
+  --agent-token-audience pool-fr-1 \
+  --grpc-tls-cert-file /etc/hivenet-router/grpc/tls.crt \
+  --grpc-tls-key-file /etc/hivenet-router/grpc/tls.key \
+  --prefix-hash-key-file /etc/hivenet-router/prefix-hash.key \
+  ...
+```
+
+| Flag | Environment variable | Meaning |
+| --- | --- | --- |
+| `--agent-token-public-keys-file` | `HIVENET_ROUTER_AGENT_TOKEN_PUBLIC_KEYS_FILE` | Turns signed agent tokens on. One or two Ed25519 public keys: PEM `PUBLIC KEY` blocks (as `openssl pkey -pubout` writes them), or one key per line as the base64 of its 32 raw bytes (as a Vault transit key exports it); lines starting with `#` are comments |
+| `--agent-token-audience` | `HIVENET_ROUTER_AGENT_TOKEN_AUDIENCE` | The pool name tokens must be issued for. Required |
+| `--grpc-tls-cert-file`, `--grpc-tls-key-file` | `HIVENET_ROUTER_GRPC_TLS_CERT_FILE`, `HIVENET_ROUTER_GRPC_TLS_KEY_FILE` | The certificate of the agents' gRPC endpoint. Required with signed tokens, and refused without them (agents with the JWT secret only trust the certificate derived from it) |
+| `--prefix-hash-key-file` | `HIVENET_ROUTER_PREFIX_HASH_KEY` (the key itself) | The key of the prompt prefix hashes agents report, the same on routers and agents (at least 32 bytes). Not a credential. Without it, prefix-aware routing is off |
+
+The JWT secret is then neither needed nor used; a router that still has one warns that it is unused.
+
+The public keys file is re-read every minute and on `SIGHUP`. A file that cannot be read or parsed (including one with a single damaged key) is refused, with an error in the log, and the keys in use stay. A key **removed** from the file ends at once every session its tokens opened, including one being opened while the file was re-read: the agents leave the routing pool and their connections are closed, and they cannot authenticate again with a token that key signed.
+
+The gRPC certificate is re-read every minute and on `SIGHUP`, so a renewed certificate is used without a restart; its expiry is exported as `hivenet_grpc_tls_cert_expiry_timestamp_seconds`. The certificate must carry every name or address the agents dial (their `--routers`, and each router's `--advertise-grpc-addr`): with several routers, a wildcard or one name per router. A router whose `--advertise-grpc-addr` is not in its certificate warns at startup.
+
+With `--multi-tenant` and no public keys file, the router warns at startup.
+
+## Set up the agent
+
+```bash
+./bin/hivenet-agent \
+  --agent-token-file /run/hivenet/agent.token \
+  --router-ca-file /run/hivenet/router-ca.pem \
+  --prefix-hash-key-file /run/hivenet/prefix-hash.key \
+  --routers router-0.pool:50051,router-1.pool:50051 \
+  ...
+```
+
+| Flag | Environment variable | Meaning |
+| --- | --- | --- |
+| `--agent-token-file` | `HIVENET_AGENT_TOKEN_FILE` | The agent's token. Read at every authentication, so a renewed token is used without a restart. `HIVENET_AGENT_TOKEN` can hold the token itself, but it cannot be renewed without a restart: the agent stops authenticating when it expires |
+| `--router-ca-file` | `HIVENET_AGENT_ROUTER_CA_FILE` | The CA certificates the routers' gRPC certificates must chain to. Only these are trusted, never the system's. Read at every connection. Required |
+| `--router-tls-server-name` | `HIVENET_AGENT_ROUTER_TLS_SERVER_NAME` | The name the routers' certificates must carry, instead of the host of each address (for addresses that are IPs) |
+| `--prefix-hash-key-file` | `HIVENET_AGENT_PREFIX_HASH_KEY` (the key itself) | The routers' prefix-hash key, at least 32 bytes. Without it the agent reports no prompt prefixes |
+
+The agent refuses to start with a token and the JWT secret (`--jwt-secret-file` or `HIVENET_ROUTER_JWT_SECRET`) both set: with a token it must not hold the secret. It also checks its own settings against its token at startup: `--replica-id`, `--reserved-for` and `--country` are taken from the token when unset, and a value set by hand that differs from the token's, or a `--model` that differs, stops it with a clear error, since the router would refuse it. When the model is detected from the backend instead, the agent warns if it differs from the token's. The replica, reservation and country are fixed when the agent starts: a renewed token file can extend the token, but a token with other values needs an agent restart.
+
+When the router refuses a registration, the agent logs the router's reason with the HTTP status.
+
+## Create tokens by hand
+
+For Docker, Compose or a plain binary, generate the key pair with openssl and sign tokens with the router's `token create` command:
+
+```bash
+openssl genpkey -algorithm ed25519 -out agent-signing.pem
+openssl pkey -in agent-signing.pem -pubout -out agent-keys.pem
+
+./bin/hivenet-router token create \
+  --private-key agent-signing.pem \
+  --sub acme-0 --aud pool-fr-1 \
+  --model llama-3.1-8b --reserved-for acme --country FR \
+  --ttl 24h > acme-0.token
+```
+
+Give `agent-keys.pem` to the routers and `acme-0.token` to the agent; keep `agent-signing.pem` away from both. Tokens live 10 minutes to 25 hours: re-sign each one before half of its lifetime has passed and write it over the agent's token file (write a temporary file and rename it).
+
+## Rotate the signing key
+
+The router accepts two public keys at once, so the key can change without downtime:
+
+1. Add the next public key to the routers' file, next to the current one.
+2. Wait until every router has read it: the file is re-read every minute, after the time it takes to reach each router. `hivenet_credential_file_info{file="agent_token_keys"}` shows one digest for the whole site, and `hivenet_credential_file_entries{file="agent_token_keys"}` is `2` on every router. A token signed with the next key before that is refused (`signature`) by the routers that are late.
+3. Sign every replica's token with the next key, and replace each agent's token file.
+4. Remove the old public key once no session is left on it: `hivenet_agent_sessions{key_id="<old key>"}` is `0` on every router (at the latest one session lifetime after the last token was re-signed). A session still opened with an old-key token ends at once when the key is removed.
+
+The order matters. Signing with the next key before the routers have it gets re-authentications refused, and the agents leave as their sessions end. Removing the old key first cuts every agent within a minute: that is the revocation below.
+
+To revoke a key that leaked, remove it from the file at once: its agents are disconnected within the reload interval, and only tokens of the remaining key work.
+
+See also [Key rotation](/security/key-rotation#rotate-the-agent-signing-key).
+
+## Switch a site to signed tokens
+
+Every agent of a router uses the same mode: a router with signed tokens refuses every token signed with the JWT secret, and an agent with a token cannot join a router without them. So the switch is an interruption for the site, not a rolling change: a router restarted with signed tokens has no agent until the agents are switched too, and answers its requests without any replica meanwhile ([`--ready-when-synced`](/use-the-api/admin-endpoints#wait-for-the-keys-before-serving) stops waiting for agents after `--ready-agent-wait`). Do it in a maintenance window, or with the routers out of the client-facing load balancer until their agents are back. To switch:
+
+1. Issue a token for every replica, and give the routers the gRPC certificate and the agents its CA.
+2. Restart the routers with the signed-token flags, and the agents with their token files, without the JWT secret.
+3. Retire the old JWT secret: delete it from the routers and the agents. Anyone who kept a copy can no longer join or pose as a router.
+
+## What a token does not cover
+
+The token fixes the replica, model, reservation and country. The other metadata an agent declares (organization, machine, tags, region, GPU model, deployment ID) stays declared: it can steer [routing policies](/routing/policy-yaml-reference) that match on it, and it labels the agent's metrics and registration events, but it isolates nothing between tenants. A system that acts on the registration events (an autoscaler, an inventory) should key on the replica ID, which the token fixes, and not on the deployment ID.
+
+A token proves which replica an agent may be, not that it is the only copy. While the real replica is connected to a router of the site, a copy of its token is refused (`duplicate_replica`): on every router with a shared store, on the routers it is connected to without one. While the real replica is connected to no router at all (it is down, or restarting), a copy can register in its place, inside the same tenant's pool, and the real replica is refused when it comes back, until the copy is gone. Treat a token like the key it is: keep it in a file only the agent reads, keep lifetimes short, and alert on `duplicate_replica` with a delay of a minute or two (`for: 2m`), since a replica recreated with a new identity is refused for a moment too.
+
+Other things a token does not do:
+
+- It does not limit what an agent with a valid token sends on its own account: its load reports, its cache events and its health steer routing **inside its own pool**. The reports of routers it sends are bounded for every pool (see [Run several routers](/deploy/multiple-routers)).
+- Policy filters still read the declared region, tags and engine, inside a pool.

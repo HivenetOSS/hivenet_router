@@ -73,7 +73,7 @@ func TestHeartbeat_RecoveryPublishesRegistered(t *testing.T) {
 	heartbeat := func() int {
 		rec := httptest.NewRecorder()
 		body := fmt.Sprintf(`{"session_token":%q,"backend_healthy":true}`, token)
-		r.handleAgentHeartbeat(rec, httptest.NewRequest(http.MethodPost, "/heartbeat", strings.NewReader(body)))
+		r.handleAgentHeartbeat(rec, from(agentHost.ID(), httptest.NewRequest(http.MethodPost, "/heartbeat", strings.NewReader(body))))
 		return rec.Code
 	}
 
@@ -115,7 +115,7 @@ func TestHeartbeat_RecoveryPublishesRegistered(t *testing.T) {
 	unhealthy := func() int {
 		rec := httptest.NewRecorder()
 		body := fmt.Sprintf(`{"session_token":%q,"backend_healthy":false}`, token)
-		r.handleAgentHeartbeat(rec, httptest.NewRequest(http.MethodPost, "/heartbeat", strings.NewReader(body)))
+		r.handleAgentHeartbeat(rec, from(agentHost.ID(), httptest.NewRequest(http.MethodPost, "/heartbeat", strings.NewReader(body))))
 		return rec.Code
 	}
 	if code := unhealthy(); code != http.StatusOK {

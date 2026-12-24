@@ -13,12 +13,13 @@ import (
 const prefixAnchorLabel = "prefix-anchor"
 
 // prefixKeys returns the keys of prefix-aware routing. Block hashes are
-// computed by agents, so their key comes from the site's agent secret. With
+// computed by agents, so their key is one the agents hold: the prefix-hash
+// key, or the site's JWT secret (prefixHashSecret). With
 // the cache salt on, anchors are keyed by a sub-key of the cache-salt secret,
 // which agents do not hold: an agent cannot check a guessed text against an
 // anchor. With it off, the agent secret keys them too.
 func prefixKeys(cfg *config.Config, salter *cachesalt.Salter) prefixhash.Keys {
-	keys := prefixhash.DeriveKeys([]byte(cfg.JWTSecret))
+	keys := prefixhash.DeriveKeys(prefixHashSecret(cfg))
 	if salter != nil {
 		keys = keys.WithAnchorSecret(salter.SubKey(prefixAnchorLabel))
 	}

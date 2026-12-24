@@ -156,6 +156,10 @@ type RouterMetrics struct {
 	// cache-salt secret differs from this router's (SetCacheSaltSecretMismatch).
 	cacheSaltSecretMismatch prometheus.Gauge
 
+	// agentAuthRefused counts agents refused with a signed agent token, by
+	// reason (AgentAuthRefused).
+	agentAuthRefused *prometheus.CounterVec
+
 	// tenantQuotaRPMLimit exposes the configured RPM limit per tenant (0 = unlimited).
 	// Populated only for keys on the legacy flat quota shape. Per-model keys
 	// leave this series at its seeded 0 value — see tenantPerModelQuotaRPMLimit
@@ -548,6 +552,10 @@ func NewRouterMetrics() *RouterMetrics {
 			Name: "hivenet_cache_isolation_enabled",
 			Help: "1 when the router isolates tenants' prefix caches on the engines that support it (cache salt on), else 0.",
 		}),
+		agentAuthRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hivenet_agent_auth_refused_total",
+			Help: "Agents refused with signed agent tokens, by reason: malformed, signature, expired, audience, claims, claim_mismatch (declared model, reservation or country differs from the token), replica_mismatch (registered replica differs from the token), duplicate_replica (another connected agent has the replica), revoked (session ended by a removed public key).",
+		}, []string{"reason"}),
 		cacheSaltSecretMismatch: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "hivenet_cache_salt_secret_mismatch",
 			Help: "Live routers of the site whose cache-salt setting differs from this router's: another secret, or the salt off where this one has it on (and the reverse); compared through the shared store.",
@@ -1113,6 +1121,7 @@ func NewRouterMetrics() *RouterMetrics {
 		m.tenantRateLimited,
 		m.cacheIsolationEnabled,
 		m.cacheSaltSecretMismatch,
+		m.agentAuthRefused,
 		m.tenantQuotaRPMLimit,
 		m.tenantQuotaTPDLimit,
 		m.tenantPerModelQuotaRPMLimit,
@@ -2413,6 +2422,26 @@ func (m *RouterMetrics) RegisterTLSCertReloadFailures(listener string, failures 
 // (the HTTP API's own handlers).
 func (m *RouterMetrics) SetHealthHandler(h http.Handler) { m.health.Store(&h) }
 
+// RegisterGRPCTLSCertExpiry registers
+// hivenet_grpc_tls_cert_expiry_timestamp_seconds: the expiry of the
+// certificate the agents' gRPC endpoint serves from files, read at every
+// scrape. Call once, at startup, only with --grpc-tls-cert-file.
+func (m *RouterMetrics) RegisterGRPCTLSCertExpiry(notAfter func() time.Time) {
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "hivenet_grpc_tls_cert_expiry_timestamp_seconds",
+		Help: "Unix time at which the certificate the agents' gRPC endpoint serves expires.",
+	}, func() float64 { return float64(notAfter().Unix()) }))
+}
+
+// AgentAuthRefused counts an agent refused with a signed agent token
+// (hivenet_agent_auth_refused_total).
+func (m *RouterMetrics) AgentAuthRefused(reason string) {
+	if m == nil || reason == "" {
+		return
+	}
+	m.agentAuthRefused.WithLabelValues(reason).Inc()
+}
+
 // SetCacheSaltSecretMismatch sets hivenet_cache_salt_secret_mismatch.
 func (m *RouterMetrics) SetCacheSaltSecretMismatch(n int) {
 	m.cacheSaltSecretMismatch.Set(float64(n))
@@ -2539,6 +2568,48 @@ func (m *RouterMetrics) MetricsTokens() int {
 		return len(*d)
 	}
 	return 0
+}
+
+// RegisterAgentTokenSessions exports, for the agents registered with a signed
+// agent token, how many sessions each public key verified
+// (hivenet_agent_sessions{key_id}) and when the first of their agent tokens
+// expires (hivenet_agent_token_earliest_expiry_timestamp_seconds, 0 with no
+// such agent). sample is read at every scrape.
+//
+// The first tells when a key can be removed after a rotation: once no session
+// is left on it. The second tells hours ahead that the signer stopped
+// renewing the tokens: agents renew at half of a token's life, so an expiry
+// that comes closer than that means a renewal was missed. Suggested alert:
+// hivenet_agent_token_earliest_expiry_timestamp_seconds > 0 and
+// hivenet_agent_token_earliest_expiry_timestamp_seconds - time() < 6 * 3600.
+func (m *RouterMetrics) RegisterAgentTokenSessions(sample func() (byKey map[string]int, earliest time.Time)) {
+	m.registry.MustRegister(&agentTokenSessionsCollector{
+		sample:   sample,
+		sessions: prometheus.NewDesc("hivenet_agent_sessions", "Sessions of registered agents opened with a signed agent token, by the public key that verified the token. 0 on a key: it can be removed.", []string{"key_id"}, nil),
+		earliest: prometheus.NewDesc("hivenet_agent_token_earliest_expiry_timestamp_seconds", "Unix time at which the first agent token among the registered agents expires; 0 when no agent is registered with a signed token. Closer than half a token's life: the signer missed a renewal.", nil, nil),
+	})
+}
+
+type agentTokenSessionsCollector struct {
+	sample             func() (map[string]int, time.Time)
+	sessions, earliest *prometheus.Desc
+}
+
+func (c *agentTokenSessionsCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.sessions
+	ch <- c.earliest
+}
+
+func (c *agentTokenSessionsCollector) Collect(ch chan<- prometheus.Metric) {
+	byKey, earliest := c.sample()
+	for key, n := range byKey {
+		ch <- prometheus.MustNewConstMetric(c.sessions, prometheus.GaugeValue, float64(n), key)
+	}
+	at := 0.0
+	if !earliest.IsZero() {
+		at = float64(earliest.Unix())
+	}
+	ch <- prometheus.MustNewConstMetric(c.earliest, prometheus.GaugeValue, at)
 }
 
 // CredentialFileSample is what a router holds of a credential file it

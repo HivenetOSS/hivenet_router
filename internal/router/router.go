@@ -174,12 +174,24 @@ type Router struct {
 	storage        storage.RoutingStorage
 	sessionManager *auth.SessionManager
 	jwtValidator   *auth.JWTValidator
-	grpcTLSCert    tls.Certificate
+	// grpcCert returns the certificate of the agents' gRPC endpoint;
+	// grpcCerts reloads it from files (nil when derived from the JWT secret).
+	grpcCert  func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	grpcCerts *api.CertReloader
+	// agentTokens verifies signed agent tokens (nil: the JWT secret).
+	agentTokens *auth.AgentTokenVerifier
+	// agentKeysMu orders the reloads of the agent token keys (ticker and
+	// SIGHUP), so the session manager always ends with the latest keys.
+	agentKeysMu sync.Mutex
 	// adminCerts serves HTTPS on the admin listener (nil = no admin TLS).
 	adminCerts *api.CertReloader
 	// readyWaiting is what syncReadiness said at the last /ready probe ("" =
 	// nothing), readyAgentsMissing the agents missing then; both exported
 	// as metrics, registered once (readyMetrics).
+	// agentKeysRead is when the agent token public keys file was last read
+	// and found valid, agentKeysFailed the reads that were not.
+	agentKeysRead   atomic.Value // time.Time
+	agentKeysFailed atomic.Uint64
 	// metricsTokenRead is when the /metrics token file was last read and
 	// found valid, metricsTokenFailed the reads that were not.
 	metricsTokenRead   atomic.Value // time.Time
@@ -404,6 +416,8 @@ func validateKeyStoreConfig(cfg *config.Config, keyRegistry *auth.DynamicKeyProv
 		return fmt.Errorf("key store: key-store secret too short (%d bytes): minimum %d", len(cfg.KeyStoreSecret), keyStoreSecretMinLen)
 	case cfg.KeyStoreSecret == cfg.JWTSecret:
 		return fmt.Errorf("key store: the key-store secret must differ from the JWT secret (agents hold the JWT secret)")
+	case cfg.KeyStoreSecret == cfg.PrefixHashKey:
+		return fmt.Errorf("key store: the key-store secret must differ from the prefix-hash key (agents hold the prefix-hash key)")
 	}
 	return nil
 }
@@ -437,6 +451,23 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := ValidateAdminListener(cfg); err != nil {
 		return nil, err
 	}
+	if err := ValidateAgentAuth(cfg); err != nil {
+		return nil, err
+	}
+	var agentTokens *auth.AgentTokenVerifier
+	if cfg.SignedAgentTokens() {
+		var err error
+		if agentTokens, err = auth.NewAgentTokenVerifier(cfg.AgentTokenPublicKeysFile, cfg.AgentTokenAudience); err != nil {
+			return nil, err
+		}
+	}
+	grpcCert, grpcCerts, err := grpcCertificate(cfg)
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range AgentTokenWarnings(cfg, grpcCerts) {
+		log.Warn(w)
+	}
 	adminCerts, err := loadAdminCerts(cfg)
 	if err != nil {
 		return nil, err
@@ -462,12 +493,6 @@ func New(cfg *config.Config) (*Router, error) {
 			return nil, fmt.Errorf("--multi-tenant refuses to write audit lines, which name every tenant and key, to stdout with the application output: %w", err)
 		}
 		log.Errorf("%v: audit lines, which name every tenant and key, go to stdout with the application output", err)
-	}
-	if cfg.JWTSecret == "" {
-		return nil, fmt.Errorf("JWT secret is not configured — set --jwt-secret or HIVENET_ROUTER_JWT_SECRET")
-	}
-	if len(cfg.JWTSecret) < 32 {
-		return nil, fmt.Errorf("JWT secret too short (%d bytes): minimum 32 bytes required for HS256 (RFC 7518 §3.2)", len(cfg.JWTSecret))
 	}
 	// Build HTTP auth providers from config (or defaults if AuthConfigFile is empty).
 	apiProv, adminProv, keyRegistry, err := auth.ProvidersFromConfig(cfg)
@@ -514,13 +539,11 @@ func New(cfg *config.Config) (*Router, error) {
 		return nil, fmt.Errorf("failed to initialize storage: %w", err)
 	}
 
-	tlsCert, _, err := auth.DeriveGRPCCredentials([]byte(cfg.JWTSecret))
-	if err != nil {
-		store.Close() //nolint:errcheck
-		return nil, fmt.Errorf("derive gRPC TLS credentials: %w", err)
-	}
-
 	sessionManager := auth.NewSessionManager(cfg.SessionTTL)
+	if agentTokens != nil {
+		sessionManager.SetAgentKeys(agentTokens.KeyIDs())
+		sessionManager.SetRetireGrace(expiryGrace(cfg))
+	}
 	jwtValidator := auth.NewJWTValidator([]byte(cfg.JWTSecret))
 	agents := NewAgentRegistry()
 	registrationNotifier := NewRegistrationNotifier()
@@ -536,6 +559,9 @@ func New(cfg *config.Config) (*Router, error) {
 	if httpCerts != nil {
 		routerMetrics.RegisterHTTPTLSCertExpiry(httpCerts.NotAfter)
 		routerMetrics.RegisterTLSCertReloadFailures("http", httpCerts.Failures)
+	}
+	if grpcCerts != nil {
+		routerMetrics.RegisterGRPCTLSCertExpiry(grpcCerts.NotAfter)
 	}
 	counters := metrics.NewUniversalCounterStore(store, routerMetrics)
 	hardwareStore := metrics.NewHardwareStore(store, routerMetrics)
@@ -675,7 +701,9 @@ func New(cfg *config.Config) (*Router, error) {
 		storage:              store,
 		sessionManager:       sessionManager,
 		jwtValidator:         jwtValidator,
-		grpcTLSCert:          tlsCert,
+		grpcCert:             grpcCert,
+		grpcCerts:            grpcCerts,
+		agentTokens:          agentTokens,
 		adminCerts:           adminCerts,
 		httpCerts:            httpCerts,
 		agents:               agents,
@@ -967,6 +995,12 @@ func (r *Router) Start() (err error) {
 		// No digest: this file holds the tokens themselves.
 		return metrics.CredentialFileSample{Loaded: true, Entries: r.metrics.MetricsTokens(), LastRead: last, Failures: r.metricsTokenFailed.Load()}
 	})
+	go r.watchAgentTokens(processorCtx)
+	go r.renewReplicaClaims(processorCtx)
+	r.registerAgentTokenMetrics()
+	if r.grpcCerts != nil {
+		go r.grpcCerts.Run(api.CertReloadInterval, processorCtx.Done())
+	}
 	// A reservation an exit path forgot to release would hold its budget
 	// forever, with or without a shared store.
 	go r.reapLeakedReservations(processorCtx)
@@ -1189,7 +1223,10 @@ func (r *Router) startGRPCServer() {
 		r.p2pHost,
 	)
 	authServer.SetSiteRouters(r.siteRouters)
-	if err := grpc.StartServer(r.cfg.GRPCPort, authServer, r.grpcTLSCert); err != nil {
+	if r.agentTokens != nil {
+		authServer.SetAgentTokens(r.agentTokens, r.metrics.AgentAuthRefused)
+	}
+	if err := grpc.StartServer(r.cfg.GRPCPort, authServer, r.grpcCert); err != nil {
 		log.Errorf("gRPC server error: %v", err)
 	}
 }
@@ -1497,10 +1534,14 @@ func (r *Router) watchPolicyReload() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGHUP)
 	for range sigCh {
-		if r.cfg.PolicyFile == "" && r.cfg.PolicyModelDir == "" && r.cfg.AuthConfigFile == "" && r.cfg.AdminTokensFile == "" {
-			log.Info("SIGHUP received but none of --policy-file, --policy-model-dir, --auth-config-file or --admin-tokens-file is configured — ignoring")
+		if r.cfg.PolicyFile == "" && r.cfg.PolicyModelDir == "" && r.cfg.AuthConfigFile == "" && r.cfg.AdminTokensFile == "" && r.cfg.AgentTokenPublicKeysFile == "" {
+			log.Info("SIGHUP received but none of --policy-file, --policy-model-dir, --auth-config-file, --admin-tokens-file or --agent-token-public-keys-file is configured — ignoring")
 			continue
 		}
+		// The agent token public keys (a removed key ends its agents'
+		// sessions), and the gRPC certificate they verify the router with.
+		r.ReloadAgentTokenKeys()
+		r.ReloadGRPCCertificate()
 
 		// Reload auth providers on every SIGHUP. When --auth-config-file is set this
 		// re-parses the file and re-reads HIVENET_ROUTER_ADMIN_API_KEYS from ENV, enabling
@@ -2407,12 +2448,28 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// An agent with a signed agent token registers as the replica its token
+	// names, never as another.
+	if err := r.checkSignedRegistration(session, payload.ReplicaID); err != nil {
+		log.Warnf("handleAgentRegister: agent %s refused: %v", shortID(peerID), err)
+		r.sessionManager.DeleteSession(payload.SessionToken)
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+
 	// Bind the peer ID to the session so that heartbeat and routing-signal
 	// handlers can resolve the agent in O(1) via session.PeerID instead of
 	// scanning the full agent registry with ForEach. A session can be bound to
 	// one peer only.
 	if !r.sessionManager.LinkPeerID(payload.SessionToken, peerID) {
 		http.Error(w, "session already bound to another peer", http.StatusForbidden)
+		return
+	}
+	// From here on the session is the one the registration created: its
+	// peer, and its own expiry (the token only said until when it could be
+	// used to register).
+	if session, valid = r.sessionManager.ValidateSession(payload.SessionToken); !valid {
+		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
 		return
 	}
 
@@ -2454,16 +2511,59 @@ func (r *Router) handleAgentRegister(w http.ResponseWriter, req *http.Request) {
 	// Delete it after the new agent is fully registered to avoid a window
 	// where neither token is valid (re-auth path).
 	var oldToken string
+	// staleSeries are the metric labels of the agent's previous registration
+	// when this one declares others: its series are dropped once the new
+	// registration is in, or each change of a declared label (organization,
+	// machine, region) would leave a set of series behind for ever.
+	var staleSeries *domain.AgentMetadata
 	if existing := r.agents.Get(peerID); existing != nil {
+		existing.RLock()
 		oldToken = existing.SessionToken
+		old := existing.Metadata
+		existing.RUnlock()
+		if old.Region != metadata.Region || old.Engine != metadata.Engine || old.Model != metadata.Model ||
+			old.Capacity != metadata.Capacity || old.Organization != metadata.Organization || old.Machine != metadata.Machine {
+			staleSeries = &old
+		}
 	}
 
 	agent := domain.NewAgent(peerID, metadata, payload.SessionToken)
-	connected := r.installAgent(agent)
+	var connected bool
+	if session.Replica != "" {
+		// One agent per replica in the whole site, when the site can be
+		// asked (a shared store): an agent with another identity holds it.
+		if other := r.claimReplica(session.Replica, peerID); other != "" {
+			r.metrics.AgentAuthRefused(auth.RefusedDuplicateReplica)
+			r.refuseRegistration(peerID, payload.SessionToken)
+			log.Warnf("handleAgentRegister: agent %s refused: replica %s is served by another agent of the site (%.16s)", shortID(peerID), session.Replica, other)
+			http.Error(w, errDuplicateReplica.Error()+" of the site", http.StatusConflict)
+			return
+		}
+		var err error
+		if connected, err = r.installSignedAgent(agent); err != nil {
+			r.refuseRegistration(peerID, payload.SessionToken)
+			log.Warnf("handleAgentRegister: agent %s refused: %v", shortID(peerID), err)
+			code := http.StatusConflict
+			if errors.Is(err, errSessionEnded) {
+				code = http.StatusUnauthorized
+			}
+			http.Error(w, err.Error(), code)
+			return
+		}
+		r.retireAtExpiry(peerID, payload.SessionToken, session.ExpiresAt)
+	} else {
+		connected = r.installAgent(agent)
+	}
 	r.storage.RegisterAgent(peerID, metadata, payload.SessionToken) //nolint:errcheck // best-effort persistence; in-memory registry is authoritative
 	if !connected {
 		r.storage.UpdateAgentStatus(peerID, false, time.Now()) //nolint:errcheck // best-effort, as above
 		log.Warnf("Agent %s registered after its connection closed — out of the routing pool until it reconnects", shortID(peerID))
+	}
+	if staleSeries != nil {
+		r.metrics.AgentUnregistered(peerID.String(), staleSeries.Region, staleSeries.Engine, staleSeries.Model,
+			strconv.Itoa(staleSeries.Capacity), staleSeries.Organization, staleSeries.Machine)
+		r.hardware.Unregister(peerID, staleSeries.Region, staleSeries.Model, staleSeries.Engine, staleSeries.Organization, staleSeries.Machine)
+		r.enginePunctual.Unregister(peerID, staleSeries.Model, staleSeries.Engine, staleSeries.Organization, staleSeries.Machine)
 	}
 	r.counters.Bootstrap(peerID, metadata.Model, metadata.Engine, metadata.Organization, metadata.Machine)
 	r.metrics.AgentRegistered(peerID.String(), metadata.Region, metadata.Engine, metadata.Model, strconv.Itoa(metadata.Capacity), metadata.Organization, metadata.Machine)
@@ -2526,10 +2626,14 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
-	session, valid := r.sessionManager.ValidateSession(payload.SessionToken)
+	session, retiring, valid := r.controlSession(payload.SessionToken)
 	if !valid {
 		log.Warnf("handleAgentHeartbeat: invalid or expired session token from %s", req.RemoteAddr)
 		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
+		return
+	}
+	if !sessionOfCaller(session, req) {
+		http.Error(w, "session belongs to another peer", http.StatusForbidden)
 		return
 	}
 
@@ -2537,6 +2641,20 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 	a := r.agents.Get(session.PeerID)
 	if a == nil {
 		http.Error(w, "agent not found", http.StatusNotFound)
+		return
+	}
+	if retiring {
+		// The session ended and the agent is finishing its requests
+		// (retireAtExpiry). Answer, or the agent takes this router for lost
+		// and drops them; keep it registered until then (LastSeen), and
+		// change nothing else: above all not its health, which would send
+		// it new requests.
+		r.connHealthMu.Lock()
+		if _, still, ok := r.controlSession(payload.SessionToken); ok && still && r.peerConnected(session.PeerID) {
+			a.UpdateLastSeen()
+		}
+		r.connHealthMu.Unlock()
+		r.writeHeartbeatReply(w)
 		return
 	}
 
@@ -2561,6 +2679,14 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 		r.connHealthMu.Unlock()
 		log.Debugf("handleAgentHeartbeat: %s has no connection — heartbeat ignored", peerIDStr[:8])
 		http.Error(w, "agent not connected", http.StatusConflict)
+		return
+	}
+	// The session again, under connHealthMu: one revoked, ended or taken
+	// from a displaced agent since the check above must not mark the agent
+	// healthy (see takeOutOfPool, installSignedAgent).
+	if _, ok := r.sessionManager.ValidateSession(payload.SessionToken); !ok {
+		r.connHealthMu.Unlock()
+		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
 		return
 	}
 
@@ -2641,12 +2767,32 @@ func (r *Router) handleAgentHeartbeat(w http.ResponseWriter, req *http.Request) 
 		r.enginePunctual.Update(session.PeerID, model, engine, organization, machine, a.Metadata.DeploymentID, payload.BackendMetrics)
 	}
 
+	r.writeHeartbeatReply(w)
+}
+
+// writeHeartbeatReply answers a heartbeat with the site's live routers.
+func (r *Router) writeHeartbeatReply(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	reply := domain.HeartbeatReply{}
 	for _, sr := range r.siteRouters() {
 		reply.Routers = append(reply.Routers, domain.SiteRouter{GRPCAddr: sr.GetGrpcAddr(), PeerID: sr.GetPeerId()})
 	}
 	_ = json.NewEncoder(w).Encode(reply)
+}
+
+// controlSession returns the session that a control message of a registered
+// agent carries (heartbeat, routing signals, prefix state). retiring is true
+// for a session that has ended while its agent may still be finishing
+// requests (retireAtExpiry): the message is answered, so that the agent does
+// not take the router for lost and drop them, and it changes nothing.
+func (r *Router) controlSession(token string) (s *domain.Session, retiring, ok bool) {
+	if s, ok = r.sessionManager.ValidateSession(token); ok {
+		return s, false, true
+	}
+	if s, ok = r.sessionManager.RetiringSession(token); ok {
+		return s, true, true
+	}
+	return nil, false, false
 }
 
 // maxSiteRouters bounds the list handed to agents.
@@ -2726,6 +2872,11 @@ func (r *Router) agentDisconnected(peerID peer.ID) {
 func (r *Router) installAgent(a *domain.Agent) bool {
 	r.connHealthMu.Lock()
 	defer r.connHealthMu.Unlock()
+	return r.installAgentLocked(a)
+}
+
+// installAgentLocked is installAgent with connHealthMu held.
+func (r *Router) installAgentLocked(a *domain.Agent) bool {
 	connected := r.peerConnected(a.ID)
 	if !connected {
 		a.SetHealthy(false)
@@ -2753,6 +2904,30 @@ func (r *Router) agentJoined() {
 // heartbeat so the other routers know which agents to ask about it. An agent
 // whose backend is unhealthy is listed too: it may still be running this
 // router's requests.
+// sessionOfCaller reports whether the request comes from the libp2p peer the
+// session was registered by. A session token is a bearer secret: without this
+// check whoever got hold of one could, from another machine, report its agent
+// as unhealthy or send routing signals in its name. A session not registered
+// yet has no peer and is refused: only /register takes one.
+func sessionOfCaller(session *domain.Session, req *http.Request) bool {
+	return session.PeerID != "" && callerPeer(req) == session.PeerID
+}
+
+// callerKey carries the caller of a request that did not arrive over libp2p:
+// only the tests of the handlers, which call them without a stream, set it
+// (a client cannot put a value in a request's context).
+type callerKey struct{}
+
+// callerPeer returns the libp2p peer a request arrived from: the one the
+// Noise handshake authenticated.
+func callerPeer(req *http.Request) peer.ID {
+	if id := p2phttp.ClientPeerID(req); id != "" {
+		return id
+	}
+	id, _ := req.Context().Value(callerKey{}).(peer.ID)
+	return id
+}
+
 func (r *Router) servedAgents() []string {
 	var ids []string
 	for _, a := range r.agents.List() {
@@ -2783,10 +2958,20 @@ func (r *Router) handleRoutingSignals(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
-	session, valid := r.sessionManager.ValidateSession(payload.SessionToken)
+	session, retiring, valid := r.controlSession(payload.SessionToken)
 	if !valid {
 		log.Warnf("handleRoutingSignals: invalid or expired session token from %s", req.RemoteAddr)
 		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
+		return
+	}
+	if !sessionOfCaller(session, req) {
+		http.Error(w, "session belongs to another peer", http.StatusForbidden)
+		return
+	}
+	if retiring {
+		// Answered and ignored: the agent gets no new request (see
+		// handleAgentHeartbeat).
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 

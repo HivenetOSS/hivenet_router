@@ -524,3 +524,39 @@ func TestLoadFromEnv_AdminTokensAndProxies(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadFromEnv_AgentTokens(t *testing.T) {
+	c := config.LoadFromEnv()
+	if c.SignedAgentTokens() || c.AgentTokenAudience != "" || c.GRPCTLSCertFile != "" || c.PrefixHashKey != "" || c.AgentTokenReload != time.Minute {
+		t.Fatalf("defaults: %q %q %q %q %v", c.AgentTokenPublicKeysFile, c.AgentTokenAudience, c.GRPCTLSCertFile, c.PrefixHashKey, c.AgentTokenReload)
+	}
+	t.Setenv("HIVENET_ROUTER_AGENT_TOKEN_PUBLIC_KEYS_FILE", " /etc/router/agent-keys.pem ")
+	t.Setenv("HIVENET_ROUTER_AGENT_TOKEN_AUDIENCE", "pool-fr")
+	t.Setenv("HIVENET_ROUTER_GRPC_TLS_CERT_FILE", "/tls/tls.crt")
+	t.Setenv("HIVENET_ROUTER_GRPC_TLS_KEY_FILE", "/tls/tls.key")
+	t.Setenv("HIVENET_ROUTER_PREFIX_HASH_KEY", "k")
+	c = config.LoadFromEnv()
+	if !c.SignedAgentTokens() || c.AgentTokenPublicKeysFile != "/etc/router/agent-keys.pem" || c.AgentTokenAudience != "pool-fr" ||
+		c.GRPCTLSCertFile != "/tls/tls.crt" || c.GRPCTLSKeyFile != "/tls/tls.key" || c.PrefixHashKey != "k" {
+		t.Fatalf("from env: %+v", c)
+	}
+}
+
+func TestDefaultAgentConfig_AgentTokens(t *testing.T) {
+	if c := config.DefaultAgentConfig(); c.SignedAgentTokens() || c.RouterCAFile != "" {
+		t.Fatal("signed agent token on by default")
+	}
+	t.Setenv("HIVENET_AGENT_TOKEN_FILE", "/run/token")
+	t.Setenv("HIVENET_AGENT_ROUTER_CA_FILE", "/run/ca.pem")
+	t.Setenv("HIVENET_AGENT_ROUTER_TLS_SERVER_NAME", "router.pool")
+	t.Setenv("HIVENET_AGENT_PREFIX_HASH_KEY", "k")
+	c := config.DefaultAgentConfig()
+	if !c.SignedAgentTokens() || c.AgentTokenFile != "/run/token" || c.RouterCAFile != "/run/ca.pem" || c.RouterTLSServerName != "router.pool" || c.PrefixHashKey != "k" {
+		t.Fatalf("from env: %+v", c)
+	}
+	t.Setenv("HIVENET_AGENT_TOKEN_FILE", "")
+	t.Setenv("HIVENET_AGENT_TOKEN", "a.b.c")
+	if c := config.DefaultAgentConfig(); !c.SignedAgentTokens() || c.AgentToken != "a.b.c" {
+		t.Fatal("token from env not read")
+	}
+}

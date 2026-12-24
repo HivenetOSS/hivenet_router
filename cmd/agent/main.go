@@ -87,7 +87,11 @@ func main() {
 	kvEventsEndpoint := flag.String("kv-events-endpoint", os.Getenv("HIVENET_AGENT_KV_EVENTS_ENDPOINT"), "Local ZMQ address for the engine's KV-cache events (vLLM/SGLang --kv-events-config with the same endpoint), e.g. tcp://127.0.0.1:5557: the agent listens and the engine connects (or the agent connects to an engine bound to tcp://*). Empty disables. Local addresses only: the events carry prompt token IDs (env: HIVENET_AGENT_KV_EVENTS_ENDPOINT)")
 	kvEventsAllowRemote := flag.Bool("kv-events-allow-remote", os.Getenv("HIVENET_AGENT_KV_EVENTS_ALLOW_REMOTE") == "true", "Accept a --kv-events-endpoint that is not a loopback address or a Unix socket (ipc://) (e.g. a pod IP in a multi-container pod). Without it such an endpoint is refused: the events carry prompt token IDs and the ZMQ socket has no authentication (env: HIVENET_AGENT_KV_EVENTS_ALLOW_REMOTE)")
 	routingSignalInterval := flag.Duration("routing-signal-interval", cfg.RoutingSignalInterval, "How often the agent pushes fresh engine+hardware metrics to the router's /routing-signals endpoint (default 500ms)")
-	jwtSecretFile := flag.String("jwt-secret-file", "", "Path to file containing the HMAC-SHA256 secret (env: HIVENET_ROUTER_JWT_SECRET)")
+	jwtSecretFile := flag.String("jwt-secret-file", "", "Path to file containing the HMAC-SHA256 secret (env: HIVENET_ROUTER_JWT_SECRET); not with a signed agent token")
+	agentTokenFile := flag.String("agent-token-file", cfg.AgentTokenFile, "File holding a signed agent token, issued for this replica with its model, reservation and country; read at every authentication, so a renewed token is used without a restart. Replaces the JWT secret, which must then be unset (env: HIVENET_AGENT_TOKEN_FILE; or the token itself in HIVENET_AGENT_TOKEN)")
+	routerCAFile := flag.String("router-ca-file", cfg.RouterCAFile, "CA certificates (PEM) the routers' gRPC certificates must chain to; only these are trusted. Required with a signed agent token (env: HIVENET_AGENT_ROUTER_CA_FILE)")
+	routerTLSServerName := flag.String("router-tls-server-name", cfg.RouterTLSServerName, "Name the routers' gRPC certificates must carry, instead of each router address's host (for addresses that are IPs) (env: HIVENET_AGENT_ROUTER_TLS_SERVER_NAME)")
+	prefixHashKeyFile := flag.String("prefix-hash-key-file", "", "File holding the key of the prompt prefix hashes, the same as the routers'; not a credential. Unset: derived from the JWT secret; with a signed agent token, no prefix is reported (env: HIVENET_AGENT_PREFIX_HASH_KEY)")
 	backendAPIKeyFile := flag.String("backend-api-key-file", "", "Path to file containing an API key sent as 'Authorization: Bearer' on every backend request, replacing the client's credentials (env: HIVENET_ROUTER_BACKEND_API_KEY)")
 	gpuDevicesFile := flag.String("gpu-devices-file", "", "Path to a file containing the GPU UUIDs assigned to the engine (NVIDIA_VISIBLE_DEVICES format). When set, hardware metrics are restricted to those GPUs only.")
 	gpuModel := flag.String("gpu-model", os.Getenv("HIVENET_ROUTER_GPU_MODEL"), "Hardware identifier used as routing metadata (e.g. RTX4090, RTX5090). Unset: the GPU model NVML reports when all the agent's GPUs are one model. Env: HIVENET_ROUTER_GPU_MODEL")
@@ -173,8 +177,28 @@ func main() {
 		}
 		cfg.JWTSecret = strings.TrimSpace(string(data))
 	}
-	if cfg.JWTSecret == "" {
-		log.Fatal("JWT secret is required — set HIVENET_ROUTER_JWT_SECRET or use --jwt-secret-file")
+	cfg.AgentTokenFile = strings.TrimSpace(*agentTokenFile)
+	cfg.RouterCAFile = strings.TrimSpace(*routerCAFile)
+	cfg.RouterTLSServerName = strings.TrimSpace(*routerTLSServerName)
+	if *prefixHashKeyFile != "" {
+		data, err := os.ReadFile(*prefixHashKeyFile)
+		if err != nil {
+			log.Fatalf("cannot read --prefix-hash-key-file %q: %v", *prefixHashKeyFile, err)
+		}
+		cfg.PrefixHashKey = strings.TrimSpace(string(data))
+		if cfg.PrefixHashKey == "" {
+			log.Fatalf("--prefix-hash-key-file %q is empty", *prefixHashKeyFile)
+		}
+	}
+	authWarnings, err := agent.CheckAgentAuth(cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, w := range authWarnings {
+		log.Warn(w)
+	}
+	if cfg.SignedAgentTokens() {
+		log.Infof("Signed agent token: replica %s, reserved for %q, country %q; router certificates checked against %s", cfg.ReplicaID, cfg.ReservedFor, cfg.Country, cfg.RouterCAFile)
 	}
 	if *backendAPIKeyFile != "" {
 		data, err := os.ReadFile(*backendAPIKeyFile)

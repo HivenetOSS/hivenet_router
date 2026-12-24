@@ -104,9 +104,19 @@ func (r *Router) handlePrefixState(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "missing session token", http.StatusUnauthorized)
 		return
 	}
-	session, valid := r.sessionManager.ValidateSession(token)
+	session, retiring, valid := r.controlSession(token)
 	if !valid {
 		http.Error(w, "invalid or expired session token", http.StatusUnauthorized)
+		return
+	}
+	if !sessionOfCaller(session, req) {
+		http.Error(w, "session belongs to another peer", http.StatusForbidden)
+		return
+	}
+	if retiring {
+		// Answered and ignored: the agent gets no new request (see
+		// handleAgentHeartbeat).
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	a := r.agents.Get(session.PeerID)

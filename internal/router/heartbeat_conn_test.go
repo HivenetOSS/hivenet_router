@@ -56,7 +56,7 @@ func TestHeartbeat_DisconnectedAgentStaysUnhealthy(t *testing.T) {
 	// Its last heartbeat is handled only now.
 	rec := httptest.NewRecorder()
 	body := fmt.Sprintf(`{"session_token":%q,"backend_healthy":true}`, token)
-	r.handleAgentHeartbeat(rec, httptest.NewRequest(http.MethodPost, "/heartbeat", strings.NewReader(body)))
+	r.handleAgentHeartbeat(rec, from(agentHost.ID(), httptest.NewRequest(http.MethodPost, "/heartbeat", strings.NewReader(body))))
 
 	if rec.Code != http.StatusConflict {
 		t.Errorf("status %d, want 409", rec.Code)

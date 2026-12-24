@@ -36,6 +36,7 @@ import (
 	"hivenet_router/internal/metrics"
 	"hivenet_router/internal/redirect"
 	"hivenet_router/internal/router"
+	"hivenet_router/internal/tokencmd"
 	"hivenet_router/internal/tracing"
 )
 
@@ -47,6 +48,11 @@ func main() {
 	// anything else: no logging, no flag parsing, no listeners.
 	if len(os.Args) > 1 && os.Args[1] == diskkv.HelperCommand {
 		os.Exit(diskkv.RunHelper(os.Args[2:]))
+	}
+
+	// "token create" signs a signed agent token, before any other setup.
+	if len(os.Args) > 1 && os.Args[1] == "token" {
+		os.Exit(tokencmd.Run(os.Args[2:], os.Stdout, os.Stderr))
 	}
 
 	// Handle "keygen" subcommand before any other setup.
@@ -117,7 +123,12 @@ func main() {
 	defaultQueueDepth := flag.Int("queue-depth", cfg.QueueDepth, "Max concurrent waiters per model in the capacity wait queue; 0 disables the queue")
 	admissionQueueDepth := flag.Int("admission-queue-depth", cfg.AdmissionQueueDepth, "Max requests per model waiting for room in the occupancy budget; 0 disables the queue, -1 uses --queue-depth (env: HIVENET_ROUTER_ADMISSION_QUEUE_DEPTH)")
 	sessionTTL := flag.Duration("session-ttl", cfg.SessionTTL, "Session token TTL (must be > 5m; env: HIVENET_ROUTER_SESSION_TTL)")
-	jwtSecretFile := flag.String("jwt-secret-file", "", "Path to file containing the HMAC-SHA256 secret (env: HIVENET_ROUTER_JWT_SECRET)")
+	jwtSecretFile := flag.String("jwt-secret-file", "", "Path to file containing the HMAC-SHA256 secret (env: HIVENET_ROUTER_JWT_SECRET); not needed with --agent-token-public-keys-file")
+	agentTokenPublicKeysFile := flag.String("agent-token-public-keys-file", cfg.AgentTokenPublicKeysFile, "Signed agent tokens: Ed25519 public keys (PEM, or base64 lines; one, or two during a rotation) that verify the agents' tokens; the model, reservation and country an agent declares must be its token's; tokens signed with the JWT secret are refused. Re-read every minute and on SIGHUP; a removed key ends its agents' sessions. Needs --agent-token-audience and --grpc-tls-cert-file (env: HIVENET_ROUTER_AGENT_TOKEN_PUBLIC_KEYS_FILE)")
+	agentTokenAudience := flag.String("agent-token-audience", cfg.AgentTokenAudience, "Name the signed agent tokens must be issued for (the router pool); a token for another pool is refused (env: HIVENET_ROUTER_AGENT_TOKEN_AUDIENCE)")
+	grpcTLSCertFile := flag.String("grpc-tls-cert-file", cfg.GRPCTLSCertFile, "Certificate (PEM) the agents' gRPC endpoint serves, re-read every minute; agents check it against --router-ca-file. Unset: a certificate derived from the JWT secret (env: HIVENET_ROUTER_GRPC_TLS_CERT_FILE)")
+	grpcTLSKeyFile := flag.String("grpc-tls-key-file", cfg.GRPCTLSKeyFile, "Private key of --grpc-tls-cert-file (env: HIVENET_ROUTER_GRPC_TLS_KEY_FILE)")
+	prefixHashKeyFile := flag.String("prefix-hash-key-file", "", "File holding the key of the prompt prefix hashes agents report, the same on routers and agents; not a credential, >= 32 bytes. Unset: derived from the JWT secret; with signed agent tokens, prefix-aware routing is off (env: HIVENET_ROUTER_PREFIX_HASH_KEY)")
 	authConfigFile := flag.String("auth-config-file", cfg.AuthConfigFile, "Path to auth.yaml (env: HIVENET_ROUTER_AUTH_CONFIG)")
 	adminTokensFile := flag.String("admin-tokens-file", cfg.AdminTokensFile, "Admin tokens file: each token's name, SHA-256 and scopes (keys, read, policy, map, relay, ops, all); re-read every minute; not with HIVENET_ROUTER_ADMIN_API_KEYS (env: HIVENET_ROUTER_ADMIN_TOKENS_FILE)")
 	trustedProxies := flag.String("trusted-proxies", strings.Join(cfg.TrustedProxies, ","), "Comma-separated proxies (IP addresses or CIDRs) whose X-Forwarded-For and X-Real-IP give the client's address in the audit and access logs; empty: no proxy is trusted (env: HIVENET_ROUTER_TRUSTED_PROXIES)")
@@ -231,8 +242,22 @@ func main() {
 		}
 		cfg.JWTSecret = strings.TrimSpace(string(data))
 	}
-	if cfg.JWTSecret == "" {
-		log.Fatal("JWT secret is required — set HIVENET_ROUTER_JWT_SECRET or use --jwt-secret-file")
+	cfg.AgentTokenPublicKeysFile = strings.TrimSpace(*agentTokenPublicKeysFile)
+	cfg.AgentTokenAudience = strings.TrimSpace(*agentTokenAudience)
+	cfg.GRPCTLSCertFile = strings.TrimSpace(*grpcTLSCertFile)
+	cfg.GRPCTLSKeyFile = strings.TrimSpace(*grpcTLSKeyFile)
+	if *prefixHashKeyFile != "" {
+		data, err := os.ReadFile(*prefixHashKeyFile)
+		if err != nil {
+			log.Fatalf("cannot read --prefix-hash-key-file %q: %v", *prefixHashKeyFile, err)
+		}
+		cfg.PrefixHashKey = strings.TrimSpace(string(data))
+		if cfg.PrefixHashKey == "" {
+			log.Fatalf("--prefix-hash-key-file %q is empty", *prefixHashKeyFile)
+		}
+	}
+	if err := router.ValidateAgentAuth(cfg); err != nil {
+		log.Fatal(err)
 	}
 	if *keyStoreSecretFile != "" {
 		data, err := os.ReadFile(*keyStoreSecretFile)
@@ -503,6 +528,11 @@ func main() {
 		log.Infof("  Auth config file:    %s", cfg.AuthConfigFile)
 	} else {
 		log.Info("  Auth config file:    (not configured — /v1/* defaults to mode: none)")
+	}
+	if cfg.SignedAgentTokens() {
+		log.Infof("  Agent tokens:        signed, public keys %s (re-read every %v), audience %q; gRPC certificate %s", cfg.AgentTokenPublicKeysFile, cfg.AgentTokenReload, cfg.AgentTokenAudience, cfg.GRPCTLSCertFile)
+	} else {
+		log.Info("  Agent tokens:        JWT secret shared with the agents")
 	}
 	if cfg.AdminTokensFile != "" {
 		log.Infof("  Admin tokens file:   %s (scoped tokens, re-read every %v)", cfg.AdminTokensFile, cfg.AdminTokensReload)

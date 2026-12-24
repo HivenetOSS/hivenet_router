@@ -48,7 +48,7 @@ The router refuses to start in multi-tenant mode when:
 - `/metrics` has no bearer token and listens on anything but a loopback address, `localhost` or a private IP: every interface, a public IP and any other hostname are refused (see [Prometheus metrics](/observability/prometheus-metrics))
 - `--sync-store=valkey` is not set
 - the Valkey has no password (`--sync-valkey-password-file` or `HIVENET_ROUTER_SYNC_VALKEY_PASSWORD`): the store holds every tenant's usage
-- the cache-salt secret is missing, shorter than 32 bytes, or equal to another router secret: the JWT secret, the key-store secret, a redirect secret, the Valkey password or the `/metrics` bearer token
+- the cache-salt secret is missing, shorter than 32 bytes, or equal to another router secret: the JWT secret, the prefix-hash key, the key-store secret, a redirect secret, the Valkey password or the `/metrics` bearer token
 - the audit log (`HIVENET_ROUTER_AUDIT_LOG_PATH`) cannot be opened, because its lines, which name every tenant and key, would otherwise go to standard output with the application logs
 
 These rules are checked before anything else at startup, so a refused start changes nothing, even with `--reset-disk-db`.
@@ -56,6 +56,8 @@ These rules are checked before anything else at startup, so a refused start chan
 The router starts but logs a warning when a Valkey address is neither loopback nor `localhost` and `--sync-valkey-tls` is off: the Valkey password and every tenant's usage then cross the network in clear.
 
 It also logs a warning when the admin API is served without TLS on an address that is not loopback: on the HTTP API port, or on an `--admin-addr` without `--admin-tls-cert-file` and `--admin-tls-key-file`. One admin key reaches every tenant's keys, so serve the admin API on its own listener over HTTPS (see [Admin listener](/reference/configuration-reference#admin-listener)).
+
+It also logs a warning without `--agent-token-public-keys-file`: every agent then holds the shared JWT secret and declares its own reservation and country, so whoever controls one agent can register as another tenant's dedicated replica and receive its requests. Give each agent a [signed agent token](/security/agent-tokens) instead.
 
 It also logs a warning without `--admin-tokens-file`: each key of `HIVENET_ROUTER_ADMIN_API_KEYS` then reaches every admin route, so a key taken from a read-only job could change every tenant's keys. Give each job its own [scoped admin token](/use-the-api/admin-endpoints#scoped-admin-tokens) instead.
 
@@ -95,6 +97,10 @@ Engines share cached prompt blocks between requests with the same prefix, so a f
 - A backend error body, which often repeats the input, is returned to the client but kept out of every log line and span.
 - No log line or span carries customer content, by construction rather than by care: request and response bodies and backend and provider error messages are held in types that print only `[redacted N bytes]` with every format verb, and that refuse to be encoded as JSON (a body is sent from its bytes, never by encoding the type, so a mistake fails instead of sending the placeholder), and the structs that carry prompts and completions, or their token IDs, print only their type name. Logs are written printf-style only, never as structured fields that would encode a value as JSON. A request that does not decode gets an error naming the field and the expected type, never the value sent, and the router's other refusals say what is wrong without repeating text the client chose: a duplicated field name, a model name the key may not use, a scope or routing-strategy header value. A model name is at most 256 bytes and has no control character. Tests fail when a new content field (or a list of token IDs) is added as plain text, when content, or a copy of it under another name, is handed to a log call, an error, a router error message, a span or a standard stream, and when any request path (chat, streaming, `/v1/messages`, count_tokens, embeddings, rerank, retries, backend errors before and during a stream, held requests, alias decisions) puts a marker prompt in a log or a span.
 - Tenant metrics carry `tenant_id` and `key_id` labels. Require a bearer token on `/metrics`, or bind it to a loopback or private address. See [Prometheus metrics](/observability/prometheus-metrics).
+
+### An agent cannot claim another tenant's replicas
+
+With [signed agent tokens](/security/agent-tokens), each agent presents a token signed for its replica, with the reservation, model and country inside, and holds no secret that signs one. The router refuses an agent that declares another reservation, model or country than its token's, that registers as another replica, or that copies the token of a replica still connected; and a token signed with the old shared secret. Removing a public key ends at once the sessions its tokens opened. Without signed tokens, the reservation is what each agent declares, which is enough only when one tenant controls every agent.
 
 ### The admin API stays with the operator
 

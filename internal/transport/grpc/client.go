@@ -89,6 +89,26 @@ func NewClient(addr string, expectedServerKey ed25519.PublicKey) (*Client, error
 		},
 	}
 
+	return dial(addr, tlsCfg)
+}
+
+// NewClientCA creates a client that verifies the router's certificate
+// against roots only (never the system's CAs), for routers serving a
+// certificate from files (--grpc-tls-cert-file). serverName, when set, is
+// the name the certificate must carry instead of the host of addr (for an
+// address that is an IP).
+func NewClientCA(addr string, roots *x509.CertPool, serverName string) (*Client, error) {
+	if roots == nil {
+		return nil, fmt.Errorf("no CA to verify the router's certificate")
+	}
+	return dial(addr, &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		RootCAs:    roots,
+		ServerName: serverName,
+	})
+}
+
+func dial(addr string, tlsCfg *tls.Config) (*Client, error) {
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)),
 		grpc.WithConnectParams(grpc.ConnectParams{Backoff: backoff.DefaultConfig, MinConnectTimeout: currentConnectTimeout()}),

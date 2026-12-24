@@ -617,14 +617,14 @@ Exported only with `--sync-store=valkey`. See [Run several routers](/deploy/mult
 
 ## Credential files
 
-The state of the credential files a router re-reads while it runs: the [admin tokens file](/use-the-api/admin-endpoints#scoped-admin-tokens) (`file="admin_tokens"`) and the `/metrics` token file (`file="metrics_token"`). Exported only for a file the router uses.
+The state of the credential files a router re-reads while it runs: the [admin tokens file](/use-the-api/admin-endpoints#scoped-admin-tokens) (`file="admin_tokens"`), the `/metrics` token file (`file="metrics_token"`) and the public keys of [signed agent tokens](/security/agent-tokens) (`file="agent_token_keys"`). Exported only for a file the router uses.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `hivenet_credential_file_entries{file}` | gauge | Credentials of the file in use: admin tokens by name, or `/metrics` tokens (`2` while one is being changed) |
 | `hivenet_credential_file_last_read_timestamp_seconds{file}` | gauge | Unix time of the last read that found the file valid, changed or not. It stops moving while the file cannot be read or is refused |
 | `hivenet_credential_file_read_failures_total{file}` | counter | Reads that failed or found the file not valid. The credentials in use stayed |
-| `hivenet_credential_file_info{file, digest}` | gauge | `1`, with the first 12 hex digits of the SHA-256 of the file in use. Only for the admin tokens file, which holds hashes and no secret |
+| `hivenet_credential_file_info{file, digest}` | gauge | `1`, with a digest (12 hex digits) of what is in use: of the file for the admin tokens (it holds hashes and no secret), of the key fingerprints for the agent token public keys. Not exported for the `/metrics` token file |
 
 A router that could not re-read a file keeps the credentials it has, so a token removed from the file is still accepted there. These alerts show it:
 
@@ -715,6 +715,56 @@ Reads of a listener's certificate files (`listener` is `admin` or `http`) that g
 ```
 
 `http_server_request_duration_seconds` and `http_server_active_requests` label a request with its HTTP method when it is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`, and with `OTHER` for anything else.
+
+## Signed agent tokens
+
+Exported with [signed agent tokens](/security/agent-tokens) (`--agent-token-public-keys-file`).
+
+```promql
+hivenet_agent_auth_refused_total{reason}
+hivenet_agent_sessions{key_id}
+hivenet_agent_token_earliest_expiry_timestamp_seconds
+hivenet_grpc_tls_cert_expiry_timestamp_seconds
+```
+
+`hivenet_agent_auth_refused_total` counts the agents refused, by `reason`:
+
+| Reason | The agent |
+| --- | --- |
+| `malformed` | sent something that is not a token, or one longer than 8 KiB |
+| `signature` | sent a token no public key in use verifies, or not signed with `EdDSA` (a token signed with the old JWT secret, a modified token) |
+| `expired` | sent an expired token, or one with less than 10 minutes left |
+| `audience` | sent a token for another router pool |
+| `claims` | sent a token with a claim missing, of the wrong type or format, present and empty, not valid yet, or valid for more than 25 hours |
+| `claim_mismatch` | declared another model, reservation or country than its token's |
+| `metadata` | sent a valid token with metadata the router refuses (a required field missing, a malformed country or reservation) |
+| `replica_mismatch` | registered as another replica than its token's |
+| `duplicate_replica` | registered as a replica another agent already serves: connected to this router, or, with a shared store, to any router of the site (a copied token, the real replica coming back while a copy serves, or a replica recreated with a new identity while the old one's claim still lives). Also counted, once per renewal, by a router that serves a replica whose claim another agent holds |
+| `revoked` | had its session ended, or refused, because the public key that verified its token was removed |
+
+Outside a planned key change, any of these is worth a look; `claim_mismatch`, `replica_mismatch`, `duplicate_replica` and `signature` are what an agent trying to take another tenant's replicas produces:
+
+```yaml
+- alert: HivenetAgentRefused
+  expr: sum by (reason) (increase(hivenet_agent_auth_refused_total{reason=~"signature|claim_mismatch|replica_mismatch"}[10m])) > 0
+  labels: {severity: warning}
+# A replica recreated with a new identity is refused for up to a minute:
+# alert only when it lasts.
+- alert: HivenetAgentDuplicateReplica
+  expr: sum(increase(hivenet_agent_auth_refused_total{reason="duplicate_replica"}[5m])) > 0
+  for: 2m
+  labels: {severity: warning}
+# The signer stopped renewing the tokens: hours before any agent leaves.
+- alert: HivenetAgentTokensNotRenewed
+  expr: hivenet_agent_token_earliest_expiry_timestamp_seconds > 0 and hivenet_agent_token_earliest_expiry_timestamp_seconds - time() < 6 * 3600
+  labels: {severity: warning}
+```
+
+`hivenet_agent_sessions{key_id}` is the number of sessions of registered agents each public key verified. After a key rotation, the old key can be removed once it is `0` on every router. `hivenet_agent_token_earliest_expiry_timestamp_seconds` is the expiry of the first agent token among the registered agents (`0` with none). Tokens are renewed at half of their life, 12 hours by default, so the alert above fires when a renewal was missed by 6 hours.
+
+The public keys file is one of the [credential files](#credential-files) (`file="agent_token_keys"`): routers that accept the same keys show the same digest.
+
+`hivenet_grpc_tls_cert_expiry_timestamp_seconds` is the expiry of the certificate the agents' gRPC endpoint serves from `--grpc-tls-cert-file`, re-read every minute and on `SIGHUP`. Alert on it as on the admin listener certificate.
 
 ## Dynamic key pushes
 

@@ -38,6 +38,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"hivenet_router/internal/auth"
 	"hivenet_router/internal/config"
@@ -319,6 +320,7 @@ func (a *Agent) Run() error {
 	}
 	a.cfg.Model = model
 	log.Infof("Model ready: %s", a.cfg.Model)
+	a.warnTokenModel()
 	a.detectGPUModel()
 	a.initPrefix()
 
@@ -638,7 +640,7 @@ func (a *Agent) registerWithRouter(ctx context.Context, routerClient *http.Clien
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("router rejected registration: HTTP %d", resp.StatusCode)
+		return fmt.Errorf("router rejected registration: HTTP %d: %s", resp.StatusCode, refusalReason(resp.Body))
 	}
 
 	return nil
@@ -1416,6 +1418,9 @@ func (a *Agent) EngineVersion() string {
 
 // authenticate performs gRPC authentication with the router.
 func (a *Agent) authenticate(routerAddr string, peerID peer.ID) (*pb.AuthResponse, error) {
+	if a.cfg.SignedAgentTokens() {
+		return a.authenticateSigned(routerAddr)
+	}
 	if a.cfg.JWTSecret == "" {
 		return nil, fmt.Errorf("JWT secret is not configured — set --jwt-secret-file or HIVENET_ROUTER_JWT_SECRET")
 	}
@@ -1444,7 +1449,33 @@ func (a *Agent) authenticate(routerAddr string, peerID peer.ID) (*pb.AuthRespons
 		return nil, fmt.Errorf("failed to create JWT: %w", err)
 	}
 
-	authResp, err := client.AuthenticateWithTimeout(jwtToken, &pb.AgentMetadata{
+	return a.sendAuth(client, jwtToken)
+}
+
+// authenticateSigned authenticates with the signed agent token, read again
+// from its file each time so a renewed token is used without a restart, over
+// a connection whose certificate must chain to the CAs of RouterCAFile (also
+// read again, for a renewed CA).
+func (a *Agent) authenticateSigned(routerAddr string) (*pb.AuthResponse, error) {
+	token, err := ReadAgentToken(a.cfg)
+	if err != nil {
+		return nil, err
+	}
+	roots, err := ReadRouterCA(a.cfg.RouterCAFile)
+	if err != nil {
+		return nil, err
+	}
+	client, err := rpcClient.NewClientCA(routerAddr, roots, a.cfg.RouterTLSServerName)
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+	return a.sendAuth(client, token)
+}
+
+// sendAuth sends the credentials and the agent's metadata to a router.
+func (a *Agent) sendAuth(client *rpcClient.Client, credentials string) (*pb.AuthResponse, error) {
+	authResp, err := client.AuthenticateWithTimeout(credentials, &pb.AgentMetadata{
 		Model:         a.cfg.Model,
 		Capacity:      int32(a.cfg.Capacity),
 		Version:       a.cfg.Version,
@@ -1672,5 +1703,34 @@ func (a *Agent) detectGPUModel() {
 		log.Infof("GPU model %q detected (--gpu-model overrides it)", name)
 	} else {
 		log.Warnf("GPU model not detected (%s): routers pool this replica's learned speeds with every replica of model %s on %s; on a host with GPUs of several models, set --gpu-model", why, a.cfg.Model, a.engine.Name())
+	}
+}
+
+// refusalReason is the first line of the router's refusal, bounded and with
+// control characters dropped, for the agent's log.
+func refusalReason(body io.Reader) string {
+	b, _ := io.ReadAll(io.LimitReader(body, 200))
+	line, _, _ := strings.Cut(string(b), "\n")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(line))
+}
+
+// warnTokenModel warns when the backend serves another model than the one
+// the signed agent token names: the router refuses the agent until the
+// token or the backend changes.
+func (a *Agent) warnTokenModel() {
+	if !a.cfg.SignedAgentTokens() {
+		return
+	}
+	token, err := ReadAgentToken(a.cfg)
+	if err != nil {
+		return // the authentication reports it
+	}
+	if c, err := auth.PeekAgentClaims(token); err == nil && c.Model != a.cfg.Model {
+		log.Warnf("the backend serves model %q but the agent token is for %q: the router will refuse this agent (set --model, or issue a token for this model)", a.cfg.Model, c.Model)
 	}
 }

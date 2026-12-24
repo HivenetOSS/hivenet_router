@@ -81,14 +81,28 @@ const (
 	prefixBgTimeout    = 30 * time.Second
 )
 
+// prefixHashSecret is the key of the block hashes, the router's: the
+// prefix-hash key, or the JWT secret as before. Nil with a signed agent
+// token and no prefix-hash key: the agent then reports no prefix.
+func (a *Agent) prefixHashSecret() []byte {
+	switch {
+	case a.cfg.PrefixHashKey != "":
+		return []byte(a.cfg.PrefixHashKey)
+	case a.cfg.SignedAgentTokens():
+		return nil
+	}
+	return []byte(a.cfg.JWTSecret)
+}
+
 // initPrefix sets up prefix reporting for a chat agent: how it learns the
 // prompts' tokens, and the model's message-start token. It also starts the
 // KV-event subscriber when an endpoint is configured.
 func (a *Agent) initPrefix() {
-	if len(a.cfg.JWTSecret) == 0 || !a.servesChat() {
+	secret := a.prefixHashSecret()
+	if len(secret) == 0 || !a.servesChat() {
 		return
 	}
-	st := &prefixState{keys: prefixhash.DeriveKeys([]byte(a.cfg.JWTSecret)), startToken: -1, source: sourceText, bgSlots: make(chan struct{}, prefixBgTokenize)}
+	st := &prefixState{keys: prefixhash.DeriveKeys(secret), startToken: -1, source: sourceText, bgSlots: make(chan struct{}, prefixBgTokenize)}
 	_, inResponse := a.engine.(responseTokenEngine)
 	_, tokenizer := a.engine.(chatTokenizer)
 	switch {
