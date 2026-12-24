@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -158,6 +159,14 @@ type RegistrationFeed interface {
 // Handlers contains all dependencies required by HTTP handlers.
 // This struct is injected into the API server and reused across requests.
 type Handlers struct {
+
+	// forceClosedAt is the time (unix nanoseconds) this server's Shutdown
+	// force-closed the remaining connections, 0 until then. A request whose
+	// context ended at or after it was cut by the shutdown; one that ended
+	// earlier, during the grace, was a client leaving. It belongs to the
+	// server, not to the process: several routers in one process (tests)
+	// must not read each other's shutdown.
+	forceClosedAt atomic.Int64
 
 	// storage provides access to routing and agent state.
 	// It is an interface, allowing different implementations (in-memory, DB, etc.).

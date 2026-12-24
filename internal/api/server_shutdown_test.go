@@ -17,9 +17,6 @@ import (
 // still running: billing tells that apart from a client leaving. Without the
 // marker a deploy mid-stream would bill every cut stream as client_gone.
 func TestShutdownForceCloseSetsMarker(t *testing.T) {
-	forceClosedAt.Store(0)
-	t.Cleanup(func() { forceClosedAt.Store(0) })
-
 	srv := NewServer(&Handlers{}, "0", nil, nil, nil, metrics.NewRouterMetrics(), nil, 0)
 	started := make(chan struct{})
 	srv.httpServer.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,15 +46,13 @@ func TestShutdownForceCloseSetsMarker(t *testing.T) {
 	if err := srv.Shutdown(ctx); err == nil {
 		t.Fatal("Shutdown returned nil with a request still running")
 	}
-	if at := forceClosedAt.Load(); at < before {
+	if at := srv.handlers.forceClosedAt.Load(); at < before {
 		t.Fatalf("forceClosedAt = %d, want a time at or after %d: the shutdown marker was not set", at, before)
 	}
 }
 
 // A shutdown that drains cleanly leaves the marker unset.
 func TestShutdownCleanDrainLeavesMarkerUnset(t *testing.T) {
-	forceClosedAt.Store(0)
-	t.Cleanup(func() { forceClosedAt.Store(0) })
 	srv := NewServer(&Handlers{}, "0", nil, nil, nil, metrics.NewRouterMetrics(), nil, 0)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -69,7 +64,7 @@ func TestShutdownCleanDrainLeavesMarkerUnset(t *testing.T) {
 	if err := srv.Shutdown(ctx); err != nil {
 		t.Fatalf("clean Shutdown: %v", err)
 	}
-	if at := forceClosedAt.Load(); at != 0 {
+	if at := srv.handlers.forceClosedAt.Load(); at != 0 {
 		t.Fatalf("forceClosedAt = %d after a clean drain, want 0", at)
 	}
 }

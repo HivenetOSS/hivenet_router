@@ -32,11 +32,6 @@ var log = logging.Logger("api")
 // reads the access log. Each Server also owns its writer and closes it.
 var lastAccessWriter atomic.Pointer[bounded.BoundedWriter]
 
-// forceClosedAt is the time (unix nanoseconds) Shutdown force-closed the remaining
-// connections, 0 until then. A request whose context ended at or after it was cut
-// by the shutdown; one that ended earlier, during the grace, was a client leaving.
-var forceClosedAt atomic.Int64
-
 // accessLogSink returns the io.Writer the gin access logger writes to.
 // It is a bounded, non-blocking writer around gin.DefaultWriter:
 // when the container's stdout stops draining (a storage hang can stall the
@@ -871,7 +866,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if err != nil {
 		// The client connections still open are force-closed below: mark
 		// the time first, so their requests are billed as shutdown cuts.
-		forceClosedAt.Store(time.Now().UnixNano())
+		if s.handlers != nil {
+			s.handlers.forceClosedAt.Store(time.Now().UnixNano())
+		}
 	}
 	wg.Wait()
 	// Listeners bound by Listen but never served are not closed by Shutdown.

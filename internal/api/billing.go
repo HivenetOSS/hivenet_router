@@ -42,6 +42,10 @@ const ctxKeyUnservedResponse = "billing_unserved_response"
 // ctxKeyCtxEnded carries the *atomic.Int64 holding when the request's context ended.
 const ctxKeyCtxEnded = "billing_ctx_ended"
 
+// ctxKeyForceClosedAt carries the *atomic.Int64 holding when the request's
+// own server force-closed its connections (Handlers.forceClosedAt).
+const ctxKeyForceClosedAt = "billing_force_closed_at"
+
 // streamCutByDeadline is the router's StreamTruncated reason for a stream the
 // request deadline cut. It must match the router package's truncDeadline.
 const streamCutByDeadline = "deadline"
@@ -116,6 +120,7 @@ func (h *Handlers) BillingAdmit() gin.HandlerFunc {
 		// grace is told apart from the force-close that follows it.
 		ended := &atomic.Int64{}
 		c.Set(ctxKeyCtxEnded, ended)
+		c.Set(ctxKeyForceClosedAt, &h.forceClosedAt)
 		stopWatch := context.AfterFunc(c.Request.Context(), func() { ended.Store(time.Now().UnixNano()) })
 		defer stopWatch()
 		defer finishBilling(c, t)
@@ -192,7 +197,11 @@ func finishBilling(c *gin.Context, t *billing.Ticket) {
 // ended earlier, while the grace was still running, was a client leaving. A context
 // whose end was not recorded yet ended just now, so it counts as after.
 func cutByShutdown(c *gin.Context) bool {
-	at := forceClosedAt.Load()
+	mark, ok := c.Value(ctxKeyForceClosedAt).(*atomic.Int64)
+	if !ok {
+		return false
+	}
+	at := mark.Load()
 	if at == 0 {
 		return false
 	}
