@@ -1413,6 +1413,25 @@ func (m *RouterMetrics) TenantSetPerModelQuotaLimit(tenantID, model string, rpm 
 	m.tenantPerModelQuotaRPMLimit.With(prometheus.Labels{"tenant_id": tenantID, "model": model}).Set(float64(rpm))
 }
 
+// TenantForgetQuotaLimits removes a tenant's quota gauges (flat and per
+// model): its keys are gone, or its per-model set is about to be rewritten.
+func (m *RouterMetrics) TenantForgetQuotaLimits(tenantID string) {
+	l := prometheus.Labels{"tenant_id": tenantID}
+	m.tenantQuotaRPMLimit.DeletePartialMatch(l)
+	m.tenantQuotaTPDLimit.DeletePartialMatch(l)
+	m.tenantPerModelQuotaRPMLimit.DeletePartialMatch(l)
+	m.tenantPerModelQuotaTPDLimit.DeletePartialMatch(l)
+}
+
+// TenantResetQuotaLimits removes every tenant's quota gauges, before they are
+// all published again from a registry that was replaced as a whole.
+func (m *RouterMetrics) TenantResetQuotaLimits() {
+	m.tenantQuotaRPMLimit.Reset()
+	m.tenantQuotaTPDLimit.Reset()
+	m.tenantPerModelQuotaRPMLimit.Reset()
+	m.tenantPerModelQuotaTPDLimit.Reset()
+}
+
 // TenantSetPerModelTPDLimit records the configured tokens-per-day budget for a
 // (tenant, model) pair on a per-model quota key. Idempotent on every request.
 func (m *RouterMetrics) TenantSetPerModelTPDLimit(tenantID, model string, tpd int) {
@@ -2075,7 +2094,7 @@ func (m *RouterMetrics) RegisterKeyStore(sample func() KeyStoreSample) {
 		}, func() float64 { return sample().RestoredSnapshotAge.Seconds() }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "hivenet_keystore_confirmed",
-			Help: "1 once the upstream key-sync service has sent a full replace since startup.",
+			Help: "1 once the upstream key-sync service has sent a full replace since startup (multi-tenant: a replace, and every owner restored with keys replaced since).",
 		}, func() float64 { return b(sample().Confirmed) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "hivenet_keystore_skipped_entries_total",

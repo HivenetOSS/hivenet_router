@@ -269,6 +269,17 @@ type Router struct {
 	salter *cachesalt.Salter
 }
 
+// applyKeyVersioning turns on per-owner versions in the dynamic key registry
+// of a multi-tenant router: it receives every tenant's keys, each from its own
+// revision sequence, and one registry-wide version would reject one tenant's
+// writes as stale against another's. Must run before the key store is loaded,
+// so the persisted per-owner versions come back.
+func applyKeyVersioning(cfg *config.Config, keyRegistry *auth.DynamicKeyProvider) {
+	if keyRegistry != nil && cfg.MultiTenant {
+		keyRegistry.SetPerOwnerVersions(true)
+	}
+}
+
 // wireKeyStore wires the optional persistent dynamic key registry
 // (KeyStoreBackend "badger") and validates the backend configuration.
 //
@@ -328,9 +339,16 @@ func wireKeyStore(cfg *config.Config, keyRegistry *auth.DynamicKeyProvider, admi
 		for id, reason := range rep.SkippedReasons {
 			log.Warnf("Key store: skipped persisted key %q: %s", id, reason)
 		}
+		for owner, n := range rep.StaleOwners {
+			log.Warnf("Key store: dropped %d persisted key(s) of owner %q: its last replace from the upstream key-sync service is older than --key-store-max-age %s, or it was never replaced", n, owner, cfg.KeyStoreMaxAge)
+		}
 		switch {
 		case rep.Discarded != "":
-			log.Warnf("Key store: persisted registry at %s discarded (%s) — starting empty, awaiting bootstrap from the upstream key-sync service", cfg.KeyStorePath, rep.Discarded)
+			log.Warnf("Key store: persisted registry at %s discarded (%s) — starting empty; keys come back with the next pushes from the upstream key-sync service", cfg.KeyStorePath, rep.Discarded)
+		case rep.PerOwner && (rep.Owners > 0 || rep.Restored > 0):
+			// Per-owner versions: there is no registry version to report.
+			log.Infof("Key store: restored %d dynamic API key(s) of %d owner(s) from %s (per-owner versions, snapshot age %s, %d skipped) — each owner unconfirmed until the upstream key-sync service replaces it",
+				rep.Restored, rep.Owners, cfg.KeyStorePath, rep.SnapshotAge.Round(time.Second), rep.Skipped)
 		case rep.Version != "" || rep.Restored > 0:
 			log.Infof("Key store: restored %d dynamic API key(s) from %s (registry version %q, snapshot age %s, %d skipped) — unconfirmed until the upstream key-sync service sends a full replace",
 				rep.Restored, cfg.KeyStorePath, rep.Version, rep.SnapshotAge.Round(time.Second), rep.Skipped)
@@ -422,6 +440,7 @@ func New(cfg *config.Config) (*Router, error) {
 	if err := ValidateIsolationProviders(cfg, apiProv, adminProv); err != nil {
 		return nil, err
 	}
+	applyKeyVersioning(cfg, keyRegistry) // before the key store is loaded
 	salter, err := newCacheSalter(cfg)
 	if err != nil {
 		return nil, err
@@ -651,7 +670,7 @@ func New(cfg *config.Config) (*Router, error) {
 		// Seed the gauges once for keys restored from the key store: wireKeyStore
 		// ran before this wiring existed, so the restore's onChange fired nil.
 		if _, entries := r.keyRegistry.Snapshot(); len(entries) > 0 {
-			r.keysChanged()
+			r.keysChanged(nil)
 		}
 	}
 	// Open the semantic decision log here, before Start launches any goroutine,
@@ -848,7 +867,7 @@ func (r *Router) Start() error {
 	// forever, with or without a shared store.
 	go r.reapLeakedReservations(processorCtx)
 	r.metrics.ServeMetrics(r.cfg.MetricsPort, r.cfg.MetricsBearerToken)
-	r.keysChanged()
+	r.keysChanged(nil)
 	go r.startGRPCServer()
 	go r.healthMonitor(processorCtx)
 	go r.processor.Start(processorCtx)
@@ -1302,9 +1321,35 @@ func (r *Router) publishTenantUsageOnce(tenants []string, usageOf func(string) (
 // keysChanged runs whenever the API keys may have changed: at startup, after
 // SIGHUP and after every key push. It republishes the tenant quota gauges and
 // warns about keys a required model allowlist refuses on every model.
-func (r *Router) keysChanged() {
-	r.publishTenantQuotas()
+// keysChanged refreshes what depends on the keys after a registry write:
+// the quota gauges of the owners it touched (owners), or of every tenant when
+// owners is nil (the registry was replaced as a whole). A write then costs
+// the size of the owners it touched, not of the registry.
+func (r *Router) keysChanged(owners []string) {
+	if owners == nil {
+		r.metrics.TenantResetQuotaLimits()
+		r.publishTenantQuotas()
+	} else {
+		r.publishOwnerQuotas(owners)
+	}
 	r.warnKeysWithoutAllowlist()
+}
+
+// publishOwnerQuotas rewrites the quota gauges of owners from their keys,
+// and removes those of an owner left with no key.
+func (r *Router) publishOwnerQuotas(owners []string) {
+	lister, ok := r.apiAuth.Load().(interface {
+		TenantLimits(owner string) (auth.QuotaLimits, bool)
+	})
+	if !ok {
+		return
+	}
+	for _, owner := range owners {
+		r.metrics.TenantForgetQuotaLimits(owner)
+		if limits, ok := lister.TenantLimits(owner); ok {
+			r.setTenantQuotaGauges(owner, limits)
+		}
+	}
 }
 
 // warnKeysWithoutAllowlist logs how many API keys have no model allowlist
@@ -1337,25 +1382,30 @@ func (r *Router) publishTenantQuotas() {
 		return
 	}
 	for tenantID, limits := range lister.Tenants() {
-		// Always emit the flat-shape gauges. For per-model keys both values
-		// are 0 (the QuotaConfig loader leaves RequestsPerMinute and
-		// TokensPerDay at zero when per_model is set), so the gauge correctly
-		// reads as "this tenant has no flat ceiling — look at the per-model
-		// series instead."
-		r.metrics.TenantSetQuotaLimit(tenantID, limits.RequestsPerMinute)
-		// Capped by the tenant's own daily budget, when it has one.
-		r.metrics.TenantSetTPDLimit(tenantID, limits.DailyTokenCeiling())
-		// Seed per-model gauges so the Grafana (tenant_id, model) variable
-		// populates within the first scrape. The RPM seed is per_replica
-		// directly — at startup the live replica count is unknown — and the
-		// QuotaMiddleware overwrites it with per_replica × live_replicas on
-		// the first admission. The TPD seed is the configured absolute value.
-		for model, entry := range limits.PerModel {
-			r.metrics.TenantSetPerModelQuotaLimit(tenantID, model, entry.RequestsPerMinutePerReplica)
-			r.metrics.TenantSetPerModelTPDLimit(tenantID, model, entry.TokensPerDay)
-		}
-		r.metrics.TenantInitCounters(tenantID)
+		r.setTenantQuotaGauges(tenantID, limits)
 	}
+}
+
+// setTenantQuotaGauges sets one tenant's quota gauges from its limits.
+func (r *Router) setTenantQuotaGauges(tenantID string, limits auth.QuotaLimits) {
+	// Always emit the flat-shape gauges. For per-model keys both values
+	// are 0 (the QuotaConfig loader leaves RequestsPerMinute and
+	// TokensPerDay at zero when per_model is set), so the gauge correctly
+	// reads as "this tenant has no flat ceiling — look at the per-model
+	// series instead."
+	r.metrics.TenantSetQuotaLimit(tenantID, limits.RequestsPerMinute)
+	// Capped by the tenant's own daily budget, when it has one.
+	r.metrics.TenantSetTPDLimit(tenantID, limits.DailyTokenCeiling())
+	// Seed per-model gauges so the Grafana (tenant_id, model) variable
+	// populates within the first scrape. The RPM seed is per_replica
+	// directly — at startup the live replica count is unknown — and the
+	// QuotaMiddleware overwrites it with per_replica × live_replicas on
+	// the first admission. The TPD seed is the configured absolute value.
+	for model, entry := range limits.PerModel {
+		r.metrics.TenantSetPerModelQuotaLimit(tenantID, model, entry.RequestsPerMinutePerReplica)
+		r.metrics.TenantSetPerModelTPDLimit(tenantID, model, entry.TokensPerDay)
+	}
+	r.metrics.TenantInitCounters(tenantID)
 }
 
 // reloadAuthProviders reloads auth providers from the configured auth config file.
@@ -1411,7 +1461,7 @@ func (r *Router) reloadAuthProviders() {
 	r.adminAuth.Swap(adminProv)
 	r.rateLimiter.Reset()
 	r.minuteLimiter.Reset()
-	r.keysChanged()
+	r.keysChanged(nil)
 	if r.cfg.AuthConfigFile != "" {
 		log.Infof("SIGHUP: auth providers reloaded from %s", r.cfg.AuthConfigFile)
 	} else {

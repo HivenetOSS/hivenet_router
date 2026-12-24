@@ -30,6 +30,9 @@ var (
 	ErrNotFound = errors.New("diskkv: key not found")
 	// ErrNoRewrite is returned by RunGC when there was nothing to reclaim.
 	ErrNoRewrite = errors.New("diskkv: no value-log rewrite needed")
+	// ErrTooLarge is returned by an atomic Apply whose batch does not fit one
+	// transaction of the engine; nothing was written.
+	ErrTooLarge = errors.New("diskkv: batch too large for one transaction")
 	// ErrClosed is returned once the store has been closed.
 	ErrClosed = errors.New("diskkv: store closed")
 	// ErrUnavailable is returned by the Remote store when the storage process
@@ -65,8 +68,8 @@ type Store interface {
 	// Count returns the number of keys with the prefix.
 	Count(ctx context.Context, prefix []byte) (int64, error)
 	// Apply writes ops. With atomic the whole batch commits in one
-	// transaction (or none of it does) and is subject to the engine's
-	// transaction size limit; without it the batch is split as needed and a
+	// transaction (or none of it does); a batch over the engine's transaction
+	// size limit returns ErrTooLarge. Without it the batch is split as needed and a
 	// failure may leave a prefix of it applied.
 	Apply(ctx context.Context, ops []Op, atomic bool) error
 	// DropPrefix deletes every key with the prefix.

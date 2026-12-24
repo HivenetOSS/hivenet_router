@@ -33,8 +33,11 @@ import (
 //	keyStore:v1:g<gen>:key:<id>          → MAC ‖ JSON keyStoreEntry
 //
 // One record per key keeps Upsert/Delete O(1) in registry size: a single
-// small transaction writes that key's record plus the meta record. ReplaceAll
-// writes a whole new generation with a WriteBatch (not bounded by badger's
+// small transaction writes that key's record plus the meta record. An
+// owner-scoped change (multi-tenant replace of one owner, owner reconcile)
+// is one transaction too (Apply), sized by that owner's changed keys; when it
+// does not fit one transaction the provider falls back to ReplaceAll.
+// ReplaceAll writes a whole new generation with a WriteBatch (not bounded by badger's
 // per-transaction size limit), flips meta.gen to it in one transaction, then
 // deletes the previous generation. A crash before the flip leaves meta on the
 // previous generation; orphaned generations are removed on the next Load.
@@ -47,6 +50,9 @@ const (
 	keyStoreKeyPrefix = "keyStore:v1:"
 	keyStoreMetaKey   = keyStoreKeyPrefix + "meta"
 	keyStoreGenPrefix = keyStoreKeyPrefix + "g"
+	// keyStoreOwnerPrefix holds the owner records ("o<gen>:<owner>"), outside
+	// the generation prefix so an older router leaves them alone.
+	keyStoreOwnerPrefix = keyStoreKeyPrefix + "o"
 )
 
 // keyStoreSchema is the on-disk schema version (meta.schema). Load reports any
@@ -81,6 +87,21 @@ type keyStoreMeta struct {
 	// key-sync service (zero = never). Incremental writes keep it, so the
 	// max age can be applied to the older of SavedAt and ConfirmedAt.
 	ConfirmedAt time.Time `json:"confirmed_at"`
+	// PerOwner marks a registry that keeps one version per owner
+	// (multi-tenant); each owner's state is in its own record
+	// (keyStoreOwner). Omitted on a single-tenant router, so its store reads
+	// and writes the same bytes as before the field existed; an older router
+	// ignores it (additive field, no schema bump).
+	PerOwner bool `json:"per_owner,omitempty"`
+}
+
+// keyStoreOwner is the on-disk shape of an owner record: one per owner of a
+// per-owner registry, written in the transaction that changes the owner, so
+// a write costs the same however many owners the router serves.
+type keyStoreOwner struct {
+	Owner       string    `json:"owner"`
+	Version     string    `json:"version"`      // last version applied
+	ConfirmedAt time.Time `json:"confirmed_at"` // last replace from key-sync (zero = never)
 }
 
 // keyStoreEntry is the explicit on-disk shape of a registry entry. The wire
@@ -153,9 +174,20 @@ type BadgerKeyStore struct {
 	// sealKey encrypts the credentials inside a record (AES-256-GCM).
 	sealKey []byte
 
-	mu          sync.Mutex // guards gen/confirmedAt; callers are already serialized, this is belt-and-braces
+	mu          sync.Mutex // guards gen/confirmedAt/owners; callers are already serialized, this is belt-and-braces
 	gen         uint64     // live generation (0 = nothing written yet)
 	confirmedAt time.Time  // meta.ConfirmedAt of the live generation
+	// owners is the per-owner state staged for the next write (see
+	// OwnerVersionStore); zero without per-owner versions.
+	owners OwnerState
+}
+
+// SetOwnerState implements OwnerVersionStore. The store takes ownership of
+// st's maps.
+func (b *BadgerKeyStore) SetOwnerState(st OwnerState) {
+	b.mu.Lock()
+	b.owners = st
+	b.mu.Unlock()
 }
 
 // DeriveKeyStoreMACKey derives the record-MAC key from the router-only
@@ -231,6 +263,10 @@ func (b *BadgerKeyStore) Close() error { return b.kv.Close() }
 
 func genPrefix(gen uint64) string { return fmt.Sprintf("%s%016x:key:", keyStoreGenPrefix, gen) }
 
+func ownerPrefix(gen uint64) string { return fmt.Sprintf("%s%016x:", keyStoreOwnerPrefix, gen) }
+
+func ownerKey(gen uint64, owner string) []byte { return []byte(ownerPrefix(gen) + owner) }
+
 func recordKey(gen uint64, id string) []byte { return []byte(genPrefix(gen) + id) }
 
 // seal returns MAC ‖ payload for the given record key.
@@ -259,7 +295,10 @@ func (b *BadgerKeyStore) open(key, val []byte) ([]byte, error) {
 }
 
 func (b *BadgerKeyStore) metaFor(gen uint64, version string, savedAt, confirmedAt time.Time) keyStoreMeta {
-	return keyStoreMeta{Schema: keyStoreSchema, Gen: gen, Version: version, SavedAt: savedAt.UTC(), ConfirmedAt: confirmedAt.UTC()}
+	return keyStoreMeta{
+		Schema: keyStoreSchema, Gen: gen, Version: version, SavedAt: savedAt.UTC(), ConfirmedAt: confirmedAt.UTC(),
+		PerOwner: b.owners.PerOwner,
+	}
 }
 
 func (b *BadgerKeyStore) sealMeta(meta keyStoreMeta) ([]byte, error) {
@@ -282,6 +321,91 @@ func (b *BadgerKeyStore) sealEntry(gen uint64, e DynamicKeyEntry) ([]byte, []byt
 	k := recordKey(gen, e.ID)
 	return k, b.seal(k, raw), nil
 }
+
+// ownerOps returns the writes that record the staged per-owner state in
+// generation gen. Caller holds b.mu.
+func (b *BadgerKeyStore) ownerOps(gen uint64) ([]diskkv.Op, error) {
+	if !b.owners.PerOwner {
+		return nil, nil
+	}
+	ops := make([]diskkv.Op, 0, len(b.owners.Versions)+len(b.owners.Removed))
+	for o, v := range b.owners.Versions {
+		raw, err := json.Marshal(keyStoreOwner{Owner: o, Version: v, ConfirmedAt: b.owners.ConfirmedAt[o].UTC()})
+		if err != nil {
+			return nil, fmt.Errorf("key store: encode owner %q: %w", o, err)
+		}
+		k := ownerKey(gen, o)
+		ops = append(ops, diskkv.Op{Key: k, Value: b.seal(k, raw)})
+	}
+	for _, o := range b.owners.Removed {
+		ops = append(ops, diskkv.Op{Key: ownerKey(gen, o), Delete: true})
+	}
+	return ops, nil
+}
+
+// commitLocked applies ops to the live generation in one transaction with
+// the staged owner records and the meta record. A zero confirmedAt keeps the
+// stored one. ErrKeyStoreBatchTooLarge means nothing was written.
+func (b *BadgerKeyStore) commitLocked(version string, ops []diskkv.Op, savedAt, confirmedAt time.Time) error {
+	conf := b.confirmedAt
+	if !confirmedAt.IsZero() {
+		conf = confirmedAt
+	}
+	owners, err := b.ownerOps(b.gen)
+	if err != nil {
+		return err
+	}
+	mv, err := b.sealMeta(b.metaFor(b.gen, version, savedAt, conf))
+	if err != nil {
+		return err
+	}
+	ops = append(append(ops, owners...), diskkv.Op{Key: []byte(keyStoreMetaKey), Value: mv})
+	if err := b.kv.Apply(context.Background(), ops, true); err != nil {
+		if errors.Is(err, diskkv.ErrTooLarge) {
+			return ErrKeyStoreBatchTooLarge
+		}
+		return err
+	}
+	b.confirmedAt = conf
+	return nil
+}
+
+// loadOwners reads the owner records of the live generation. Every other
+// owner record (another generation's, one that does not verify, any of them
+// when the meta record is not per-owner) is returned in drop.
+func (b *BadgerKeyStore) loadOwners(ctx context.Context, gen uint64, perOwner bool) (st OwnerState, drop [][]byte, err error) {
+	st.PerOwner = perOwner
+	if perOwner {
+		st.Versions, st.ConfirmedAt = make(map[string]string), make(map[string]time.Time)
+	}
+	records, err := b.kv.Scan(ctx, []byte(keyStoreOwnerPrefix), false)
+	if err != nil {
+		return st, nil, fmt.Errorf("key store: read owner records: %w", err)
+	}
+	live := []byte(ownerPrefix(gen))
+	for _, rec := range records {
+		var w keyStoreOwner
+		ok := perOwner && bytes.HasPrefix(rec.Key, live)
+		if ok {
+			payload, err := b.open(rec.Key, rec.Value)
+			ok = err == nil && json.Unmarshal(payload, &w) == nil && w.Owner == string(rec.Key[len(live):])
+		}
+		if !ok {
+			drop = append(drop, rec.Key)
+			continue
+		}
+		st.Versions[w.Owner] = w.Version
+		if !w.ConfirmedAt.IsZero() {
+			st.ConfirmedAt[w.Owner] = w.ConfirmedAt
+		}
+	}
+	return st, drop, nil
+}
+
+// errNoOwnerRecord marks a key of a per-owner snapshot whose owner has no
+// valid owner record: without the owner's version and confirmation time a
+// stale push could not be told from a new one, so the key is not restored.
+var errNoOwnerRecord = errors.New("its owner has no valid owner record")
 
 // Load implements KeyStore. A fresh store returns (nil, nil). Only a read
 // error from the DB itself is returned as an error. A meta record that fails
@@ -334,8 +458,14 @@ func (b *BadgerKeyStore) Load() (*PersistedRegistry, error) {
 			}
 			return unusable(fmt.Sprintf("snapshot schema %d is older than this router's %d", meta.Schema, keyStoreSchema))
 		}
+		owners, dropOwners, err := b.loadOwners(ctx, meta.Gen, meta.PerOwner)
+		if err != nil {
+			return err
+		}
+		orphans = append(orphans, dropOwners...)
 		b.gen, b.confirmedAt = meta.Gen, meta.ConfirmedAt
-		out = &PersistedRegistry{Version: meta.Version, SavedAt: meta.SavedAt, ConfirmedAt: meta.ConfirmedAt}
+		b.owners = OwnerState{PerOwner: meta.PerOwner} // nothing staged
+		out = &PersistedRegistry{Version: meta.Version, Owners: owners, SavedAt: meta.SavedAt, ConfirmedAt: meta.ConfirmedAt}
 
 		live := []byte(genPrefix(meta.Gen))
 		records, err := b.kv.Scan(ctx, []byte(keyStoreGenPrefix), false)
@@ -373,6 +503,11 @@ func (b *BadgerKeyStore) Load() (*PersistedRegistry, error) {
 				out.Keys = append(out.Keys, pk)
 				continue
 			}
+			if _, ok := owners.Versions[entry.Owner]; owners.PerOwner && !ok {
+				pk.Err = errNoOwnerRecord
+				out.Keys = append(out.Keys, pk)
+				continue
+			}
 			pk.Entry = entry
 			out.Keys = append(out.Keys, pk)
 		}
@@ -389,14 +524,14 @@ func (b *BadgerKeyStore) Load() (*PersistedRegistry, error) {
 	}
 	if len(orphans) > 0 {
 		if err := b.deleteKeys(orphans); err != nil {
-			out.CleanupErr = fmt.Errorf("key store: remove %d orphaned generation record(s): %w", len(orphans), err)
+			out.CleanupErr = fmt.Errorf("key store: remove %d orphaned record(s): %w", len(orphans), err)
 		}
 	}
 	return out, nil
 }
 
 // Upsert implements KeyStore: one transaction writing the key's record in the
-// live generation plus the meta record.
+// live generation plus its owner's record and the meta record.
 func (b *BadgerKeyStore) Upsert(version string, e DynamicKeyEntry, savedAt time.Time) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -409,11 +544,7 @@ func (b *BadgerKeyStore) Upsert(version string, e DynamicKeyEntry, savedAt time.
 	if err != nil {
 		return err
 	}
-	mv, err := b.sealMeta(b.metaFor(b.gen, version, savedAt, b.confirmedAt))
-	if err != nil {
-		return err
-	}
-	if err := b.kv.Apply(context.Background(), []diskkv.Op{{Key: k, Value: v}, {Key: []byte(keyStoreMetaKey), Value: mv}}, true); err != nil {
+	if err := b.commitLocked(version, []diskkv.Op{{Key: k, Value: v}}, savedAt, time.Time{}); err != nil {
 		return fmt.Errorf("key store: write key %q: %w", e.ID, err)
 	}
 	return nil
@@ -427,11 +558,7 @@ func (b *BadgerKeyStore) Delete(version, id string, savedAt time.Time) error {
 	if b.gen == 0 {
 		return b.writeGenerationLocked(version, nil, savedAt, time.Time{})
 	}
-	mv, err := b.sealMeta(b.metaFor(b.gen, version, savedAt, b.confirmedAt))
-	if err != nil {
-		return err
-	}
-	if err := b.kv.Apply(context.Background(), []diskkv.Op{{Key: recordKey(b.gen, id), Delete: true}, {Key: []byte(keyStoreMetaKey), Value: mv}}, true); err != nil {
+	if err := b.commitLocked(version, []diskkv.Op{{Key: recordKey(b.gen, id), Delete: true}}, savedAt, time.Time{}); err != nil {
 		return fmt.Errorf("key store: delete key %q: %w", id, err)
 	}
 	return nil
@@ -451,17 +578,46 @@ func (b *BadgerKeyStore) ReplaceAll(version string, entries []DynamicKeyEntry, s
 func (b *BadgerKeyStore) Reset(savedAt time.Time) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	prev := b.confirmedAt
-	b.confirmedAt = time.Time{}
+	prev, prevOwners := b.confirmedAt, b.owners
+	b.confirmedAt, b.owners = time.Time{}, OwnerState{}
 	if err := b.writeGenerationLocked("", nil, savedAt, time.Time{}); err != nil {
-		b.confirmedAt = prev
+		b.confirmedAt, b.owners = prev, prevOwners
 		return err
 	}
 	return nil
 }
 
+// Apply implements KeyStoreBatch: one transaction deleting del's records,
+// writing put's, the staged owner records and the meta record (version, saved_at and, when non-zero,
+// confirmed_at), so an owner-scoped change is all-or-nothing on disk without
+// rewriting a whole generation. A change too large for one
+// transaction returns ErrKeyStoreBatchTooLarge with nothing written.
+func (b *BadgerKeyStore) Apply(version string, put []DynamicKeyEntry, del []string, savedAt, confirmedAt time.Time) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.gen == 0 {
+		// Nothing written yet: start generation 1 with put, as Upsert does.
+		return b.writeGenerationLocked(version, put, savedAt, confirmedAt)
+	}
+	ops := make([]diskkv.Op, 0, len(del)+len(put)+2)
+	for _, id := range del {
+		ops = append(ops, diskkv.Op{Key: recordKey(b.gen, id), Delete: true})
+	}
+	for _, e := range put {
+		k, v, err := b.sealEntry(b.gen, e)
+		if err != nil {
+			return err
+		}
+		ops = append(ops, diskkv.Op{Key: k, Value: v})
+	}
+	if err := b.commitLocked(version, ops, savedAt, confirmedAt); err != nil {
+		return fmt.Errorf("key store: apply: %w", err)
+	}
+	return nil
+}
+
 // Touch implements KeyStore: rewrite only the meta record (version, saved_at
-// and, when non-zero, confirmed_at). Used for a full replace whose key set
+// and, when non-zero, confirmed_at) and the staged owner records. Used for a full replace whose key set
 // equals what is already stored.
 func (b *BadgerKeyStore) Touch(version string, savedAt, confirmedAt time.Time) error {
 	b.mu.Lock()
@@ -469,18 +625,9 @@ func (b *BadgerKeyStore) Touch(version string, savedAt, confirmedAt time.Time) e
 	if b.gen == 0 {
 		return b.writeGenerationLocked(version, nil, savedAt, confirmedAt)
 	}
-	conf := b.confirmedAt
-	if !confirmedAt.IsZero() {
-		conf = confirmedAt
-	}
-	mv, err := b.sealMeta(b.metaFor(b.gen, version, savedAt, conf))
-	if err != nil {
-		return err
-	}
-	if err := b.kv.Apply(context.Background(), []diskkv.Op{{Key: []byte(keyStoreMetaKey), Value: mv}}, true); err != nil {
+	if err := b.commitLocked(version, nil, savedAt, confirmedAt); err != nil {
 		return fmt.Errorf("key store: write meta: %w", err)
 	}
-	b.confirmedAt = conf
 	return nil
 }
 
@@ -494,14 +641,17 @@ func (b *BadgerKeyStore) writeGenerationLocked(version string, entries []Dynamic
 	// 0. The target generation must start empty. It normally is, but after an
 	//    untrusted meta record (whose generation could not be read) b.gen may
 	//    point below a generation that still holds stale records.
-	if err := b.deletePrefix([]byte(genPrefix(newGen))); err != nil {
+	if err := b.deleteGeneration(newGen); err != nil {
 		return fmt.Errorf("key store: clear generation %d: %w", newGen, err)
 	}
 
 	// 1. Write the new generation. WriteBatch splits into as many
 	//    transactions as needed, so a large registry cannot hit ErrTxnTooBig.
 	//    Until step 2 commits these records are invisible to Load (orphans).
-	ops := make([]diskkv.Op, 0, len(entries))
+	ops, err := b.ownerOps(newGen)
+	if err != nil {
+		return err
+	}
 	for _, e := range entries {
 		k, v, err := b.sealEntry(newGen, e)
 		if err != nil {
@@ -526,7 +676,7 @@ func (b *BadgerKeyStore) writeGenerationLocked(version string, entries []Dynamic
 	// 3. Drop the previous generation. A failure here is not a durability
 	//    problem (meta already points at newGen); Load removes leftovers.
 	if oldGen != 0 {
-		if err := b.deletePrefix([]byte(genPrefix(oldGen))); err != nil {
+		if err := b.deleteGeneration(oldGen); err != nil {
 			return fmt.Errorf("key store: generation %d committed, but removing generation %d failed: %w", newGen, oldGen, err)
 		}
 	}
@@ -546,6 +696,14 @@ func (b *BadgerKeyStore) DeleteRecords(ids []string) error {
 		keys = append(keys, recordKey(b.gen, id))
 	}
 	return b.deleteKeys(keys)
+}
+
+// deleteGeneration removes gen's key records and owner records.
+func (b *BadgerKeyStore) deleteGeneration(gen uint64) error {
+	if err := b.deletePrefix([]byte(genPrefix(gen))); err != nil {
+		return err
+	}
+	return b.deletePrefix([]byte(ownerPrefix(gen)))
 }
 
 func (b *BadgerKeyStore) deletePrefix(prefix []byte) error {
