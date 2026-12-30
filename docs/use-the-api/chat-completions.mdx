@@ -306,6 +306,36 @@ The exact event structure comes from the backend.
   `hivenet_stream_truncated_total` router metric.
 </Warning>
 
+<Warning>
+  If the router shuts down while a stream is active, it sends a terminal
+  `data: {"error":{"code":"server_shutting_down",…}}` frame and then `data: [DONE]` before it closes the connection. On the
+  Anthropic Messages endpoint it sends an `event: error` with an `overloaded_error` instead. Treat the frame as a retryable error.
+</Warning>
+
+### Streamed token usage
+
+On a streaming `/v1/chat/completions` request, Hivenet Router adds `"stream_options":{"include_usage":true}` to the body it
+forwards to the backend, and keeps the other `stream_options` members the client sent. The backend then reports exact token
+usage in a final usage-only chunk (`"choices":[]` with a `usage` object). If the client did not ask for usage itself, the
+router does not forward that chunk to the client. A chunk that carries both `choices` and `usage` is always forwarded.
+The router does not add `stream_options` to `/v1/completions` or `/v1/messages` requests.
+
+If the backend sends no usage, the router estimates the tokens for accounting and audit records:
+
+- The prompt is the same estimate that admission charged for the request. On a multimodal request it includes the
+  images' estimate, as admission does.
+- The completion is the streamed text length in bytes multiplied by the model's learned tokens-per-byte ratio, rounded up.
+  The router uses the cold-start ratio (1 token per 3.2 bytes) when it has not learned one yet, and never uses less than
+  1 token per 4 bytes. The same ratio grows the request's occupancy reservation while the stream runs.
+
+<Note>
+  The estimate is lower than the true count for digit-heavy or non-Latin output. Exact usage from the backend is the
+  accurate source. vLLM, SGLang and llama.cpp return usage when `include_usage` is set. Whether a given Ollama version
+  honours `stream_options` on its OpenAI-compatible endpoint is not verified by the router's tests. The router assumes
+  that Ollama accepts the field. If an Ollama version ignores it and sends no usage, its streams are billed from the
+  estimate. If a backend rejects the field, the request fails with the backend's `invalid_parameter` error.
+</Note>
+
 ## Anthropic Messages
 
 Send Anthropic-compatible requests to:

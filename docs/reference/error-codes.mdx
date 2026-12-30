@@ -141,6 +141,7 @@ Clients should therefore handle:
 | `backend_error` | `500` or `502` | `router` or `backend` | Unexpected internal, backend, provider, or response-format failure |
 | `request_timeout` | `504` | `router` | The router-side request deadline expired |
 | `stream_truncated` | `200` (in-stream frame) | `router` | An upstream stream was cut short mid-generation after the response started |
+| `server_shutting_down` | `200` (in-stream frame) | `router` | The router stopped an active stream during a graceful shutdown that did not drain in time |
 
 The status shown is the normal mapping. Some internal failures explicitly return HTTP `500` with `backend_error`, while forwarded backend or provider failures normally map it to HTTP `502`.
 
@@ -1239,6 +1240,31 @@ Treat the frame as a retryable error, not as a complete answer. Discard or flag 
 
 Hivenet Router counts each truncated stream in the [`hivenet_stream_truncated_total`](/observability/prometheus-metrics#truncated-streams) metric, labeled by `model` and `reason`. See [Streaming responses](/use-the-api/chat-completions#streaming-responses) for how the router relays SSE streams.
 
+### `server_shutting_down`
+
+```text
+HTTP 200, sent as the final SSE frame
+```
+
+Hivenet Router sends this frame when it shuts down while a stream is still active and the stream does not finish within the HTTP shutdown grace. The router writes the frame, waits up to 1 second for every active stream to receive it, and then closes the connections. Everything delivered before the frame is partial output.
+
+On OpenAI-compatible streams, such as `/v1/chat/completions`, the frame is followed by `data: [DONE]`:
+
+```text
+data: {"error":{"code":"server_shutting_down","message":"router shutting down; retry the request","type":"server_error"}}
+
+data: [DONE]
+```
+
+On the Anthropic Messages endpoint, `/v1/messages`, the frame is an Anthropic `error` event with an `overloaded_error` and no `[DONE]`:
+
+```text
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"server_shutting_down: router shutting down; retry the request"}}
+```
+
+The request is recorded as interrupted with reason `shutdown`, and a shutdown cut is not billed. Retry the request on another router instance.
+
 ## Error response headers
 
 Hivenet Router can add the following headers.
@@ -1415,6 +1441,7 @@ Before retrying, determine both:
 | `backend_error` | Retry at most selectively and investigate repeated failures |
 | `request_timeout` | Retry only when duplicate execution is acceptable |
 | `stream_truncated` | Discard the partial output and retry when duplicate execution is acceptable |
+| `server_shutting_down` | Discard the partial output and retry when duplicate execution is acceptable |
 
 <Warning>
   Hivenet Router does not use `X-Request-ID` as an idempotency key.
