@@ -26,6 +26,9 @@ const (
 	ErrCodeTokenLimitExceeded    ErrorCode = "token_limit_exceeded"
 	ErrCodeInputTooLong          ErrorCode = "input_too_long"
 	ErrCodeConcurrencyLimit      ErrorCode = "concurrency_limit_exceeded"
+	// ErrCodeServerShuttingDown ends a stream the router stopped because it
+	// is shutting down: the client should retry the request.
+	ErrCodeServerShuttingDown ErrorCode = "server_shutting_down"
 	// ErrCodeModelRedirected is the body of a 307 to a sibling site
 	// (internal/redirect); clients that follow redirects never see it.
 	ErrCodeModelRedirected ErrorCode = "model_redirected"

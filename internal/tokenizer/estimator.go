@@ -51,6 +51,34 @@ const (
 // teach the estimator; short prompts are still estimated, just not learned from.
 const MinLearnBytes = 4096
 
+// ColdStartTokensPerByte is the tokens-per-byte ratio the estimator assumes
+// for a model with no sample yet.
+const ColdStartTokensPerByte = 1.0 / coldStartCharsPerToken
+
+// legacyTokensPerByte is the old fixed len/4 density. A completion is never
+// estimated below it: a ratio learned from prose prompts must not bill dense
+// output (digits, code) for less than the legacy estimate did.
+const legacyTokensPerByte = 0.25
+
+// TokensForBytes returns the tokens n bytes of text count for at ratio
+// tokens per byte, rounded up like Estimate. 0 for n <= 0.
+func TokensForBytes(n int, ratio float64) int {
+	if n <= 0 {
+		return 0
+	}
+	return int(math.Ceil(float64(n) * ratio))
+}
+
+// CompletionRatio returns the tokens-per-byte ratio streamed output is
+// estimated at, from a model's admission ratio r: the cold-start ratio when r
+// is unknown (<= 0), and never below the legacy 1/4.
+func CompletionRatio(r float64) float64 {
+	if r <= 0 {
+		return ColdStartTokensPerByte
+	}
+	return max(r, legacyTokensPerByte)
+}
+
 // Estimator holds a per-model tokens-per-byte ratio, learned from backend usage.
 // It is safe for concurrent use.
 type Estimator struct {
@@ -66,7 +94,7 @@ type Estimator struct {
 func NewEstimator() *Estimator {
 	return &Estimator{
 		alpha: defaultAlpha,
-		cold:  1.0 / coldStartCharsPerToken,
+		cold:  ColdStartTokensPerByte,
 		ratio: make(map[string]float64),
 	}
 }

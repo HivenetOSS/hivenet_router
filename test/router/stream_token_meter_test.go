@@ -8,6 +8,7 @@
 package router_test
 
 import (
+	"strings"
 	"testing"
 
 	"hivenet_router/internal/domain"
@@ -110,20 +111,72 @@ func (c *countingReservation) Grow(tokens int) { c.grown += tokens }
 func (c *countingReservation) Adjust(int)      {}
 func (c *countingReservation) Release()        {}
 
-// TestGrowthObserver_ChargesFloorOfCumulativeBytes verifies growth charges
-// floor(totalBytes/4) across many small deltas, not the sum of per-chunk floors
-// (which would round each tiny delta down to zero and badly under-count).
+// TestGrowthObserver_ChargesFloorOfCumulativeBytes verifies growth charges the
+// calibrated estimate of the cumulative bytes across many small deltas, not the
+// sum of per-chunk estimates.
 func TestGrowthObserver_ChargesFloorOfCumulativeBytes(t *testing.T) {
 	res := &countingReservation{}
-	obs := router.NewGrowthObserver(res)
+	obs := router.NewGrowthObserver(res, 0)
 
-	// 100 deltas of 3 bytes each = 300 bytes. Per-chunk floor(3/4)=0 would total 0;
-	// cumulative floor(300/4)=75.
+	// 100 deltas of 3 bytes each = 300 bytes; cumulative ceil(300/3.2) = 94
+	// at the cold-start ratio (the legacy floor(300/4) was 75).
 	for i := 0; i < 100; i++ {
 		obs("abc")
 	}
-	if res.grown != 75 {
-		t.Errorf("cumulative growth must be floor(300/4)=75, got %d", res.grown)
+	if res.grown != 94 {
+		t.Errorf("cumulative growth must be ceil(300/3.2)=94, got %d", res.grown)
+	}
+}
+
+// TestGrowthObserver_LearnedRatioFlooredAtLegacy: a ratio learned from prose
+// below 1/4 never grows a reservation slower than the legacy estimate.
+func TestGrowthObserver_LearnedRatioFlooredAtLegacy(t *testing.T) {
+	res := &countingReservation{}
+	router.NewGrowthObserver(res, 0.1)(string(make([]byte, 400)))
+	if res.grown != 100 {
+		t.Errorf("growth at a 0.1 ratio = %d, want the 1/4 floor: 100", res.grown)
+	}
+}
+
+// TestMeter_NoUsageDigitStreamUsesCalibratedRatio: the HAI-758 stream, 19,268
+// bytes of digits with no usage object, was billed floor(19268/4)+4 = 4,821
+// tokens; the calibrated estimator gives ceil(19268/3.2) = 6,022.
+func TestMeter_NoUsageDigitStreamUsesCalibratedRatio(t *testing.T) {
+	m := router.NewSSETokenMeter()
+	const total = 19268
+	for written := 0; written < total; {
+		n := min(100, total-written)
+		chunk := strings.Repeat("0123456789", 10)[:n]
+		_, _ = m.Write([]byte(`data: {"choices":[{"delta":{"content":"` + chunk + `"}}]}` + "\n\n"))
+		written += n
+	}
+	_, _ = m.Write([]byte("data: [DONE]\n\n"))
+	_, completion := m.Tokens(reqWithPrompt())
+	if completion == 4821 {
+		t.Fatal("completion = 4821: the legacy floor(bytes/4)+4 estimate")
+	}
+	if completion != 6022 {
+		t.Fatalf("completion = %d, want ceil(19268/3.2) = 6022", completion)
+	}
+}
+
+// TestMeter_NoUsagePromptIsAdmissionEstimate: the prompt of a stream without
+// usage is the estimate admission charged; without one (0) it falls back to
+// the request messages, and a nil request does not panic.
+func TestMeter_NoUsagePromptIsAdmissionEstimate(t *testing.T) {
+	m := router.NewSSETokenMeter()
+	m.SetEstimates(19, 0)
+	_, _ = m.Write([]byte("data: [DONE]\n\n"))
+	if p, _ := m.Tokens(reqWithPrompt()); p != 19 {
+		t.Fatalf("prompt = %d, want the admission estimate 19", p)
+	}
+	fallback := router.NewSSETokenMeter()
+	want := domain.EstimateTokens(domain.GetMessageSlice(reqWithPrompt().Messages))
+	if p, _ := fallback.Tokens(reqWithPrompt()); p != want {
+		t.Fatalf("prompt without an admission estimate = %d, want %d", p, want)
+	}
+	if p, _ := fallback.Tokens(nil); p != 0 {
+		t.Fatalf("prompt with a nil request = %d, want 0", p)
 	}
 }
 

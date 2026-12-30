@@ -72,7 +72,8 @@ func TestDrainStream_BillingCutWritesBillingFrame(t *testing.T) {
 }
 
 // TestContentObserver_ReportsProgress: streamed content reaches the billing
-// meter as a growing token estimate (~4 bytes per token).
+// meter as a growing token estimate at the calibrated completion ratio (the
+// cold-start 1/3.2 tokens per byte, rounded up), not the legacy bytes/4.
 func TestContentObserver_ReportsProgress(t *testing.T) {
 	m := &recordingMeter{}
 	pending := newDrainPending()
@@ -81,13 +82,13 @@ func TestContentObserver_ReportsProgress(t *testing.T) {
 	if obs == nil {
 		t.Fatal("no observer with a billing meter")
 	}
-	obs("abc")      // 3 bytes: 0 tokens
-	obs("defgh")    // 8 bytes: 2
-	obs("ijklmnop") // 16 bytes: 4
+	obs("abc")      // 3 bytes: ceil(3/3.2) = 1
+	obs("defgh")    // 8 bytes: ceil(8/3.2) = 3
+	obs("ijklmnop") // 16 bytes: ceil(16/3.2) = 5
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.progress) != 2 || m.progress[0] != 2 || m.progress[1] != 4 {
-		t.Fatalf("progress = %v, want [2 4]", m.progress)
+	if len(m.progress) != 3 || m.progress[0] != 1 || m.progress[1] != 3 || m.progress[2] != 5 {
+		t.Fatalf("progress = %v, want [1 3 5]", m.progress)
 	}
 	if contentObserver(newDrainPending()) != nil {
 		t.Fatal("observer set with neither a reservation nor a meter")

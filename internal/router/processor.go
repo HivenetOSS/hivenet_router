@@ -24,6 +24,7 @@ import (
 	"hivenet_router/internal/policy"
 	"hivenet_router/internal/prefixhash"
 	"hivenet_router/internal/provider"
+	"hivenet_router/internal/tokenizer"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -746,29 +747,10 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		return nil, 0, NotSent(fmt.Errorf("missing request"))
 	}
 
-	// The path this attempt forwards to: embeddings and rerank by capability,
-	// otherwise the handler's path (e.g. "/v1/messages" for the Anthropic
-	// passthrough), defaulting to chat completions.
-	forwardPath := pending.Path
-	switch {
-	case pending.Capability == domain.CapabilityEmbedding:
-		forwardPath = "/v1/embeddings"
-	case pending.Capability == domain.CapabilityReranker:
-		forwardPath = "/v1/rerank"
-	case forwardPath == "":
-		forwardPath = "/v1/chat/completions"
-	}
-
-	// Salt per attempt, for the engine this attempt lands on: a retry or a
-	// fallback step may reach a different engine. RawBytes is shared by every
-	// attempt and is never modified.
-	body := pending.Request.RawBytes
-	if p.salter != nil {
-		salted, err := p.salter.Apply(body, engine, forwardPath, pending.TenantID)
-		if err != nil {
-			return nil, 0, NotSent(domain.NewRouterError(domain.ErrCodeRequestInvalid, "Invalid request body: "+err.Error(), domain.SourceRouter))
-		}
-		body = salted
+	forwardPath := forwardPathFor(pending)
+	body, err := p.upstreamBody(pending, engine, forwardPath)
+	if err != nil {
+		return nil, 0, NotSent(domain.NewRouterError(domain.ErrCodeRequestInvalid, "Invalid request body: "+err.Error(), domain.SourceRouter))
 	}
 
 	// AddrInfo carries the peer ID only — no dial addresses. The stream is opened
@@ -983,12 +965,11 @@ func (p *RequestProcessor) forwardToAgent(parentCtx context.Context, agent *doma
 		deferCancel = false
 		pr, pw := io.Pipe()
 		pending.StreamDone = make(chan struct{})
-		meter := NewSSETokenMeter()
 		// Grow the occupancy reservation as undeclared output streams so the
 		// budget reflects live footprint (a no-op for a declared request, which
 		// reserved its max_tokens up front). Runs before pw.Close(), so all
 		// growth lands before the handler releases the reservation.
-		meter.SetContentObserver(contentObserver(pending))
+		meter := newStreamMeter(pending)
 		// RTT is time-to-first-byte (headers already received above). Token-bearing
 		// metrics are recorded by drainStream once the stream completes; here we
 		// only mark the request as routed. The in-flight slot stays held until the
@@ -1149,7 +1130,13 @@ func (p *RequestProcessor) drainStream(
 	// line writer forwards whole lines only, so a stream cut mid-line never
 	// leaves a half event in front of the terminal error frame.
 	var srcErr error
-	out := &lineWriter{w: pw}
+	var client io.Writer = pw
+	if hideInjectedUsage(pending) {
+		// The router asked for the usage chunk, the client did not: the meter
+		// reads it from the tee below, the client never sees it.
+		client = &usageChunkFilter{w: pw}
+	}
+	out := &lineWriter{w: client}
 	_, copyErr := io.Copy(out, &errCaptureReader{r: io.TeeReader(resp.Body, meter), e: &srcErr})
 	meter.Flush()
 
@@ -1401,27 +1388,40 @@ func billingCutFrame(path, reason string) string {
 	return "data: {\"error\":{\"code\":\"" + string(domain.ErrCodeInsufficientCredits) + "\",\"message\":\"" + msg + "\",\"type\":\"billing_error\"}}\n\n"
 }
 
+// newStreamMeter returns the token meter of pending's stream: seeded with the
+// admission estimates, growing the occupancy reservation as undeclared output
+// streams (a no-op for a declared request, which reserved its max_tokens up
+// front) and reporting the output to billing.
+func newStreamMeter(pending *domain.PendingRequest) *SSETokenMeter {
+	meter := NewSSETokenMeter()
+	meter.SetEstimates(pending.EstimatedInputTokens, pending.TokensPerByte)
+	meter.SetContentObserver(contentObserver(pending))
+	return meter
+}
+
 // contentObserver returns the meter's content callback for pending: it grows
 // the occupancy reservation and reports streamed output to billing. nil when
 // neither is in use.
 func contentObserver(pending *domain.PendingRequest) func(delta string) {
 	var grow func(string)
 	if pending.Reservation != nil {
-		grow = NewGrowthObserver(pending.Reservation)
+		grow = NewGrowthObserver(pending.Reservation, pending.TokensPerByte)
 	}
 	u := pending.Usage
 	if u == nil {
 		return grow
 	}
+	ratio := tokenizer.CompletionRatio(pending.TokensPerByte)
 	var bytesSoFar, tokensSoFar int
 	return func(delta string) {
 		if grow != nil {
 			grow(delta)
 		}
-		// same estimate as the reservation: ~4 bytes per token; the final
-		// record carries the backend's exact count when it sends one
+		// same estimate as the reservation (the calibrated completion
+		// ratio); the final record carries the backend's exact count when
+		// it sends one
 		bytesSoFar += len(delta)
-		if tokens := bytesSoFar / 4; tokens > tokensSoFar {
+		if tokens := tokenizer.TokensForBytes(bytesSoFar, ratio); tokens > tokensSoFar {
 			tokensSoFar = tokens
 			u.Track(tokens)
 		}

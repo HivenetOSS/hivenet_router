@@ -157,6 +157,12 @@ type PendingRequest struct {
 	// the backend reports the exact prompt_tokens.
 	EstimatedInputTokens int
 
+	// TokensPerByte is the model's tokens-per-byte ratio at admission, the
+	// one EstimatedInputTokens was computed with. The processor estimates
+	// streamed output with it when the backend reports no usage. 0 means
+	// unknown (the cold-start ratio is used).
+	TokensPerByte float64
+
 	// ReservedInputTokens is the input estimate the occupancy reservation was
 	// charged: EstimatedInputTokens with the images' upper bound instead of
 	// their point estimate. 0 means EstimatedInputTokens.

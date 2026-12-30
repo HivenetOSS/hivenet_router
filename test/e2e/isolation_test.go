@@ -601,7 +601,8 @@ func startEngineAgent(t *testing.T, rcfg *config.Config, backendURL string, engi
 // tenant's: chat (streaming and not), Anthropic messages, embeddings and
 // rerank. Two keys of one tenant share the salt; two tenants never do. A
 // cache_salt sent by the client (escaped spellings included) is replaced,
-// and the rest of the body is unchanged; one sent twice, which two readers
+// and the rest of the body is unchanged (a streaming chat also carries
+// stream_options.include_usage, which the router adds); one sent twice, which two readers
 // could pick differently, is refused before routing.
 // An agent whose engine has no salt support gets no cache_salt at all.
 func TestIsolation_CacheSaltPerTenant(t *testing.T) {
@@ -698,6 +699,10 @@ func TestIsolation_CacheSaltPerTenant(t *testing.T) {
 				_ = json.Unmarshal([]byte(c.body), &sent)
 				delete(sent, "cache_salt")
 				delete(got, "cache_salt")
+				if sent["stream"] == true && c.path == "/v1/chat/completions" {
+					// The router asks a streaming chat for exact usage.
+					sent["stream_options"] = map[string]any{"include_usage": true}
+				}
 				if !reflect.DeepEqual(got, sent) {
 					t.Errorf("%s: body changed beyond cache_salt:\n got  %v\n sent %v", name, got, sent)
 				}
