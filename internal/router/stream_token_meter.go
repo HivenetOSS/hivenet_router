@@ -97,7 +97,11 @@ func NewGrowthObserver(res domain.Reservation, tokensPerByte float64) func(delta
 // SetEstimates gives the meter the request's admission estimates: prompt, the
 // prompt tokens admission charged, and tokensPerByte, the model's ratio. A
 // stream without backend usage reports that prompt and estimates its
-// completion at the calibrated ratio. 0 for either means unknown.
+// completion at the calibrated ratio. 0 for either means unknown. prompt
+// includes the images' point estimate on a multimodal request, on purpose:
+// admission charged it, the non-exact Ticket.Finish already kept that value
+// over the text-only count, and an estimated prompt never teaches the text or
+// image ratios (learnInputTokens learns from exact usage only).
 func (m *SSETokenMeter) SetEstimates(prompt int, tokensPerByte float64) {
 	m.promptEstimate, m.ratio = prompt, tokensPerByte
 }

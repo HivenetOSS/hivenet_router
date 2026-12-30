@@ -192,3 +192,102 @@ func TestShutdownFrameDialects(t *testing.T) {
 		t.Fatalf("openai shutdown frame = %q", f)
 	}
 }
+
+// shutdownStreamBody runs one stream that sends prefix and then stalls,
+// shuts the server down, and returns what the client received.
+func shutdownStreamBody(t *testing.T, prefix string) string {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	forceClosedAt.Store(0)
+	t.Cleanup(func() { forceClosedAt.Store(0) })
+	h := &Handlers{}
+	srv := NewServer(h, "0", nil, nil, nil, metrics.NewRouterMetrics(), nil, 0)
+	started := make(chan struct{})
+	engine := gin.New()
+	engine.GET("/stream", func(c *gin.Context) {
+		pr, pw := io.Pipe()
+		pending := domain.NewPendingRequest("req-boundary", &domain.ChatRequest{Stream: true}, time.Minute)
+		go func() {
+			// Sends prefix, then stalls until the handler closes the pipe.
+			_, _ = io.WriteString(pw, prefix)
+			close(started)
+		}()
+		resp := &domain.ChatResponse{Body: pr, HttpHeaders: http.Header{"Content-Type": []string{"text/event-stream"}}}
+		h.writeSuccessResponse(c, pending, pending.Request, reqMeta{}, resp)
+	})
+	srv.httpServer.Handler = engine
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.httpServer.Serve(ln) }()
+	body := make(chan string, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/stream")
+		if err != nil {
+			body <- "error: " + err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		body <- string(b)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream never started")
+	}
+	time.Sleep(20 * time.Millisecond) // let the prefix reach the client
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	select {
+	case got := <-body:
+		return got
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never finished reading")
+	}
+	return ""
+}
+
+// TestShutdownFrameStartsFreshEvent: wherever the stream stopped (between
+// events, after a complete line inside an event, or mid-line), the shutdown
+// frame arrives as its own SSE event: never glued onto a partial line, never
+// merged into the event the client was reading.
+func TestShutdownFrameStartsFreshEvent(t *testing.T) {
+	frame := shutdownFrame("")
+	for _, tc := range []struct{ name, prefix, sep string }{
+		{"between events", "data: {\"a\":1}\n\n", ""},
+		{"after a complete line", "event: message\n", "\n"},
+		{"mid line", "data: {\"choices\":[{\"del", "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shutdownStreamBody(t, tc.prefix)
+			if want := tc.prefix + tc.sep + frame; got != want {
+				t.Fatalf("client body = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestSSETailWriterEventBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		writes []string
+		want   string
+	}{
+		{nil, ""},
+		{[]string{"data: a\n\n"}, ""},
+		{[]string{"data: a\n", "\n"}, ""},
+		{[]string{"data: a\n"}, "\n"},
+		{[]string{"data: a"}, "\n\n"},
+		{[]string{"data: a\n\n", "d"}, "\n\n"},
+	} {
+		tw := &sseTailWriter{w: io.Discard}
+		for _, w := range tc.writes {
+			_, _ = tw.Write([]byte(w))
+		}
+		if got := tw.eventBoundary(); got != tc.want {
+			t.Errorf("writes %q: boundary %q, want %q", tc.writes, got, tc.want)
+		}
+	}
+}

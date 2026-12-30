@@ -4,6 +4,7 @@
 package api
 
 import (
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -80,4 +81,39 @@ func shutdownFrame(path string) string {
 	}
 	return "data: {\"error\":{\"code\":\"" + string(domain.ErrCodeServerShuttingDown) + "\",\"message\":\"" + msg + "\",\"type\":\"server_error\"}}\n\n" +
 		"data: [DONE]\n\n"
+}
+
+// sseTailWriter forwards writes and remembers the last two bytes written, so
+// the shutdown frame can start a new SSE event wherever the copy stopped.
+type sseTailWriter struct {
+	w    io.Writer
+	tail [2]byte
+	n    int
+}
+
+func (t *sseTailWriter) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if n >= 2 {
+		t.tail = [2]byte{p[n-2], p[n-1]}
+	} else if n == 1 {
+		t.tail = [2]byte{t.tail[1], p[0]}
+	}
+	t.n += n
+	return n, err
+}
+
+// eventBoundary returns what must precede a new SSE event so it is not merged
+// into the one the client is reading: nothing at the start or after a blank
+// line, a newline after a complete line, and two after a partial line (the
+// copy can stop mid-line when a line spans reads), which ends that line and
+// its event before the frame.
+func (t *sseTailWriter) eventBoundary() string {
+	switch {
+	case t.n == 0 || t.tail == [2]byte{'\n', '\n'}:
+		return ""
+	case t.tail[1] == '\n':
+		return "\n"
+	default:
+		return "\n\n"
+	}
 }

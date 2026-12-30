@@ -1464,12 +1464,13 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 		resp.Body.Close()
 	})
 	defer unregister()
-	_, err := io.Copy(dst, resp.Body)
+	tracked := &sseTailWriter{w: dst}
+	_, err := io.Copy(tracked, resp.Body)
 	// Stopped mid-stream: a stream that ended on its own before the stop
 	// (err nil) is complete and gets no frame.
 	stopped := err != nil && shutdownCut.Load()
 	if stopped {
-		_, _ = io.WriteString(dst, "\n"+shutdownFrame(pending.Path))
+		_, _ = io.WriteString(dst, tracked.eventBoundary()+shutdownFrame(pending.Path))
 	}
 	unregister() // the frame is written: Shutdown may close the connection
 	if err != nil && pending.StreamDone != nil {
