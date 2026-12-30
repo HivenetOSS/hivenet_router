@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"hivenet_router/internal/admission"
@@ -560,8 +561,11 @@ func (h *Handlers) Passthrough(c *gin.Context) {
 	pending.Scope = requestScope(c)
 	pending.Pool = requestPool(c)
 	pending.ExternalFallback = requestExternalFallback(c)
-	pending.Path = path                           // forward to the backend's native endpoint at this path
-	pending.EstimatedInputTokens = inputEstimate  // same value ITPM was charged, for its true-up
+	pending.Path = path                          // forward to the backend's native endpoint at this path
+	pending.EstimatedInputTokens = inputEstimate // same value ITPM was charged, for its true-up
+	if h.estimator != nil {
+		pending.TokensPerByte = h.estimator.RatioFor(req.Model) // streamed output is estimated at it without usage
+	}
 	pending.ReservedInputTokens = reserveEstimate // what the occupancy reservation was charged, for its true-up
 	pending.EstimatedImageTokens = imagePoint
 	pending.DailyHold = hold // the daily budgets' hold, settled after the response
@@ -1452,10 +1456,27 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	if flusher, ok := c.Writer.(http.Flusher); ok {
 		dst = &sseFlushingWriter{ResponseWriter: c.Writer, flusher: flusher}
 	}
-	if _, err := io.Copy(dst, resp.Body); err != nil && pending.StreamDone != nil {
-		// The client went away: the copy returned before the processor stored
-		// the final totals. Close the pipe so its goroutine stops, then wait
-		// for the totals: the tokens the client received are billed.
+	// A graceful shutdown ends the stream through stop: the copy returns, and
+	// the client gets a terminal frame before its connection is closed.
+	var shutdownCut atomic.Bool
+	unregister := registerStream(func() {
+		shutdownCut.Store(true)
+		resp.Body.Close()
+	})
+	defer unregister()
+	_, err := io.Copy(dst, resp.Body)
+	// Stopped mid-stream: a stream that ended on its own before the stop
+	// (err nil) is complete and gets no frame.
+	stopped := err != nil && shutdownCut.Load()
+	if stopped {
+		_, _ = io.WriteString(dst, "\n"+shutdownFrame(pending.Path))
+	}
+	unregister() // the frame is written: Shutdown may close the connection
+	if err != nil && pending.StreamDone != nil {
+		// The client went away (or the router stopped the stream): the copy
+		// returned before the processor stored the final totals. Close the
+		// pipe so its goroutine stops, then wait for the totals: the tokens
+		// the client received are billed.
 		resp.Body.Close()
 		select {
 		case <-pending.StreamDone:
@@ -1475,6 +1496,11 @@ func (h *Handlers) writeSuccessResponse(c *gin.Context, pending *domain.PendingR
 	c.Set(ctxKeyUsageExact, pending.StreamedPromptExact.Load() && pending.StreamedCompletionExact.Load())
 	if r, _ := pending.StreamTruncated.Load().(string); r != "" {
 		c.Set(ctxKeyStreamTruncated, r)
+	}
+	if stopped {
+		// The router stopped the stream: interrupted/shutdown, whatever the
+		// processor saw of the closed pipe.
+		c.Set(ctxKeyStreamTruncated, billing.ReasonShutdown)
 	}
 	if ct := pending.StreamedCompletionTokens.Load(); ct > 0 {
 		c.Set(auditKeyOutputTokens, ct)

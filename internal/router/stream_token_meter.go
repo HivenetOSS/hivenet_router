@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"hivenet_router/internal/domain"
+	"hivenet_router/internal/tokenizer"
 )
 
 // SSETokenMeter estimates the token usage of a streamed (SSE) chat response
@@ -60,6 +61,13 @@ type SSETokenMeter struct {
 	// parsed. It lets the occupancy budget grow an undeclared request's footprint
 	// live, before the stream's total is known. Never called after the stream ends.
 	onContent func(delta string)
+
+	// promptEstimate is the prompt estimate admission charged (0: unknown),
+	// reported as the prompt of a stream without usage so admission and the
+	// stream audit agree. ratio is the model's admission tokens-per-byte
+	// ratio (0: unknown), which a completion without usage is estimated at.
+	promptEstimate int
+	ratio          float64
 }
 
 // NewSSETokenMeter returns an empty meter ready to be wired into an io.TeeReader.
@@ -68,20 +76,35 @@ func NewSSETokenMeter() *SSETokenMeter {
 }
 
 // NewGrowthObserver returns an SSE content observer that grows res as output
-// streams. It charges the increase in floor(cumulativeBytes/4) rather than
-// summing floor(len(delta)/4) per chunk: the per-chunk form drops up to ~1 token
-// on every delta, so a stream split into many small pieces would badly
-// under-count its footprint. res must be non-nil.
-func NewGrowthObserver(res domain.Reservation) func(delta string) {
+// streams, at the calibrated completion ratio for tokensPerByte (the model's
+// admission ratio; 0 for unknown, see tokenizer.CompletionRatio). It charges
+// the increase in the cumulative estimate rather than summing a per-chunk
+// estimate: a per-chunk form rounds every delta, so a stream split into many
+// small pieces would badly mis-count its footprint. res must be non-nil.
+func NewGrowthObserver(res domain.Reservation, tokensPerByte float64) func(delta string) {
+	ratio := tokenizer.CompletionRatio(tokensPerByte)
 	var bytesSoFar, tokensSoFar int
 	return func(delta string) {
 		bytesSoFar += len(delta)
-		tokens := bytesSoFar / 4
+		tokens := tokenizer.TokensForBytes(bytesSoFar, ratio)
 		if tokens > tokensSoFar {
 			res.Grow(tokens - tokensSoFar)
 			tokensSoFar = tokens
 		}
 	}
+}
+
+// SetEstimates gives the meter the request's admission estimates: prompt, the
+// prompt tokens admission charged, and tokensPerByte, the model's ratio. A
+// stream without backend usage reports that prompt and estimates its
+// completion at the calibrated ratio. 0 for either means unknown.
+func (m *SSETokenMeter) SetEstimates(prompt int, tokensPerByte float64) {
+	m.promptEstimate, m.ratio = prompt, tokensPerByte
+}
+
+// estimatedCompletion is the completion estimate from the streamed text.
+func (m *SSETokenMeter) estimatedCompletion() int {
+	return tokenizer.TokensForBytes(m.content.Len(), tokenizer.CompletionRatio(m.ratio))
 }
 
 // SetContentObserver registers a callback invoked with each streamed delta's
@@ -288,7 +311,8 @@ func (m *SSETokenMeter) SawTerminal() bool { return m.sawTerminal }
 
 // Tokens returns the prompt and completion token counts for the stream. It
 // prefers the backend-reported usage (exact) and otherwise estimates: prompt
-// from the original request messages, completion from the accumulated deltas.
+// from the admission estimate (SetEstimates; the request messages when it is
+// unknown), completion from the accumulated deltas at the calibrated ratio.
 // Until the closing usage arrives the completion is the larger of the
 // backend's running count and the estimate from the text delivered, so a
 // stream cut early is billed for what the client received.
@@ -298,15 +322,18 @@ func (m *SSETokenMeter) Tokens(req *domain.ChatRequest) (prompt, completion int)
 			return m.usagePrompt, m.usageCompletion
 		}
 		if !m.sawTerminal {
-			return m.usagePrompt, max(m.usageCompletion, domain.EstimateTokens([]string{m.content.String()}))
+			return m.usagePrompt, max(m.usageCompletion, m.estimatedCompletion())
 		}
 		return m.usagePrompt, m.usageCompletion
 	}
-	if req != nil {
+	switch {
+	case m.promptEstimate > 0:
+		// The estimate admission charged: one estimate per request.
+		prompt = m.promptEstimate
+	case req != nil:
 		prompt = domain.EstimateTokens(domain.GetMessageSlice(req.Messages))
 	}
-	completion = domain.EstimateTokens([]string{m.content.String()})
-	return prompt, completion
+	return prompt, m.estimatedCompletion()
 }
 
 // raiseCached records an Anthropic cache_read_input_tokens value. The count is
