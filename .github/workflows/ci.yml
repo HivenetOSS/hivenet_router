@@ -117,7 +117,7 @@ jobs:
           fi
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           # Pinned for reproducible CI; bump intentionally (v2 matches .golangci.yml).
           # v2.15.0: first version that decodes Go 1.27.3 export data.
