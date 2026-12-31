@@ -423,18 +423,28 @@ func (s *Server) Start() error {
 	return err
 }
 
+// streamStopWait bounds how long Shutdown waits for the active SSE streams to
+// write their terminal frame before it force-closes the connections.
+const streamStopWait = 1 * time.Second
+
 // Shutdown stops accepting new requests and waits for in-flight requests to
 // finish (bounded by ctx). Call it before SyncAuditLog so every request that
 // was served has written its audit line. Long-lived SSE streams do not become
-// idle, so once ctx expires the remaining connections are force-closed; their
-// handlers return (the request context is cancelled) and still write their
+// idle, so once ctx expires each active stream is ended with a terminal frame,
+// then the remaining connections are force-closed; their handlers return (the request context is cancelled) and still write their
 // audit line.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s.httpServer == nil {
 		return nil
 	}
 	if err := s.httpServer.Shutdown(ctx); err != nil {
+		// Marked first: a stream the frames below do not reach in time is
+		// still classified as cut by the shutdown.
 		forceClosedAt.Store(time.Now().UnixNano())
+		// End the active SSE streams with a terminal frame (and [DONE] on
+		// OpenAI streams) so their clients see a retryable error, not a
+		// silently cut answer.
+		stopStreams(streamStopWait)
 		_ = s.httpServer.Close()
 		// Wait briefly for the cancelled handlers to run their deferred audit
 		// write before the caller closes the audit writer.

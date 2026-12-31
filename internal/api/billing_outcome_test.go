@@ -60,6 +60,7 @@ func TestBillingOutcomeStreamTruncation(t *testing.T) {
 		{streamCutByDeadline, billing.OutcomeAborted, billing.ReasonTimeout},
 		{"upstream_error", billing.OutcomeInterrupted, "upstream_error"},
 		{"missing_terminal", billing.OutcomeInterrupted, "missing_terminal"},
+		{billing.ReasonShutdown, billing.OutcomeInterrupted, billing.ReasonShutdown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.truncated, func(t *testing.T) {
